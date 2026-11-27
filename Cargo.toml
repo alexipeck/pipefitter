@@ -34,3 +34,6 @@ required-features = ["feeder"]
 
 [dev-dependencies]
 serde_json = "1.0.145"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

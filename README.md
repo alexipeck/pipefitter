@@ -110,3 +110,81 @@ The runnable example in [examples/external_node_pipeline.rs](examples/external_n
 ```bash
 cargo run --release --example external_node_pipeline
 ```
+
+## Epoch mode, panics, bounded links, affinity and fixed mode
+
+All of this is opt-in; graphs that use none of it behave as before.
+
+### Tags and stoppers
+
+Epoch mode lets several groups of items ("epochs", one simulation tick each, for example) flow through one graph at once without mixing, with results that are bit-identical whatever the worker count or interleaving. Enable it with `builder.enable_epochs()`. Using `ordered_node`, `epoch_join` or a zip enables it too.
+
+```rust
+let mut builder = PipelineGraphBuilder::<f64, MyError>::new();
+builder.enable_epochs();
+let input = builder.input();
+let a = builder.add_node(input, node("work", Work).scalable_threads(1, 8));
+let sums = builder.add_node(a, ordered_node("sum", EpochSum));
+let piper = Piper::start(config, builder.finish(sums))?;
+
+let mut sender = piper.epoch_sender()?;        // one per pipeline
+let mut receiver = piper.epoch_receiver();     // ordered output
+for tick in 0..ticks {
+    for x in inputs(tick) {
+        sender.send(x)?;                       // Tag { epoch: tick, seq: 0, 1, ... }
+    }
+    sender.close_epoch(tick)?;                 // the stopper
+}
+let (epoch, items) = receiver.recv_epoch()?;   // epoch 0, items in seq order
+```
+
+- Items carry `Tag { epoch, seq }`. Nodes read it with `ctx.tag()` / `ctx.epoch()`. Outputs inherit the input's epoch. The k-th output of an input with seq `s` gets seq `s * n + k`, where `n` is the node's `max_outputs_per_item(n)` (default 1; emitting more is an error). On a join link it is then folded with the producer index, so seqs stay unique. `ctx.emit_with_seq(out, seq)` sets the seq explicitly.
+- `close_epoch(k)` is the stopper. Epochs start at 0 and close in order. Stoppers are per-link, per-epoch atomic counters (items in flight minus producer closes), not messages, so they work across forks, joins and scaling. A node closes epoch k downstream only after every one of its workers has finished every item of k. Up to `epoch_window(n)` epochs (default 64) are in flight at once; the sender waits beyond that.
+- `EpochReceiver` yields `EpochEvent::Item { tag, value }` in `(seq, producer)` order, then `EpochEvent::EndOfEpoch { epoch }`, epochs in increasing order. The plain `receiver()` still works and skips the end-of-epoch markers.
+- Untagged items (the plain `sender()`) still flow as before in an epoch-mode graph.
+- The tag lives in the same allocation as the item, so a tagged item allocates nothing extra. The hot path uses atomics only.
+- Not supported in epoch mode (rejected at `start`): external nodes and feeder links.
+
+### Epoch nodes
+
+| Constructor | Behaviour |
+|---|---|
+| `ordered_node(name, node)` | One state shared by all workers. Epochs are applied in increasing order, and items within an epoch in `(seq, producer)` order (`.commutative()` allows arrival order). `Node::end_epoch(state, epoch, ctx)` (a default no-op on the `Node` trait) runs after each epoch's last item, so the node can emit a per-epoch result. Its outputs get seq `END_EPOCH_SEQ_BASE + k`. With `finish_with_state`, `join()` returns the single state. |
+| `epoch_join::<T, E>(name)` | Placed after a join link (`[a, b] -> j`). Releases epoch k once every producer closed it, sorted by `(seq, producer index)` and renumbered `0..n`. Seq comes first so the order does not depend on which branch of a work-sharing fork took an item. |
+| `epoch_join_by_input::<T, E>(name)` | The same, sorted by `(producer index, seq)`, for joins of different streams. The producer index is the producing node's rank in graph order. |
+| `builder.add_epoch_zip2(a, b, name)` / `add_epoch_zip3(a, b, c, name)` | Emits `(A, B)` / `(A, B, C)` once per epoch from exactly one item of each input (anything else is a `PiperError::Epoch`). Each input must be the output of one managed node and feed nothing else. |
+
+Branches of a fork that later join must use the same `max_outputs_per_item`, so their seqs agree.
+
+Notes:
+
+- **Where release work runs.** An epoch is released inline by whichever thread completes it on the input link. That can be a worker of the node itself, a worker of an upstream node, or the thread calling `close_epoch`. So `ordered_node`'s `process`/`end_epoch` for a released epoch, and an `epoch_join`/zip release, can run on that thread. Their `core_affinity` and worker count do not govern that work. With a bounded link downstream, do not close epochs and drain the output on the same thread.
+- **Seq values after a join.** The order of items is the same on every run. But after a join link, the seq values of a plain node's outputs fold in the producer index, so they depend on which fork branch delivered each item. `epoch_join` renumbers them `0..n`; do that before anything that keys on `ctx.tag()`.
+
+### Panics
+
+Every `process`, `init`, `cleanup`, merge and `end_epoch` call runs under `catch_unwind`. A panic shuts the pipeline down, and `join()` returns `PiperError::NodePanicked { node, worker, epoch, message }`. Before this change a panic left `join()` hanging.
+
+### Scaling floor
+
+Auto-scaling never retires a node's last worker, so a node with an open epoch always keeps a worker to finish it. Scaling is otherwise unchanged.
+
+### Bounded links
+
+`builder.bounded_link(link, capacity)` gives a link a capacity. Senders block while it is full, which gives backpressure, and they give up on abort. Links are unbounded by default. If the output link is bounded, keep draining it: a graceful `join()` waits for the graph to drain, so with a full output and no reader it waits forever.
+
+### Core affinity
+
+`node(...).core_affinity([2, 3])` pins every worker running that node to those CPUs, using `sched_setaffinity` on Linux; on other systems it does nothing. Workers are pooled, so a worker pins itself each time it is assigned to the node and clears the pin when it moves to a node without affinity.
+
+### Fixed mode
+
+`builder.fixed_mode()` turns off auto-scaling and spare parked workers. It also stops the supervisor's periodic sampling: the supervisor sleeps until a worker event or a shutdown. Each node runs its starting worker count. Combine it with `fixed_threads(n)` for the lowest overhead. Because nothing is sampled, telemetry rates and queue trends stay at zero, and a weighted branch routes on queue lengths that are never updated.
+
+### Benchmark
+
+```bash
+cargo run --release --example epoch_bench
+```
+
+This runs a 3-stage graph with 1 and with 8 workers per stage, untagged and tagged. It reports throughput (items/s) and round-trip p50/p99.

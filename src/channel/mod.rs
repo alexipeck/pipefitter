@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +133,36 @@ mod backend {
                 || self.endpoints.is_terminated()
                 || self.inner.is_closed()
         }
+
+        /// Sends `value`, blocking while a bounded channel is full, until it is
+        /// sent or `cancel` becomes true (checked at least every `poll`).
+        pub fn send_cancellable(
+            &self,
+            value: T,
+            cancel: &AtomicBool,
+            poll: Duration,
+        ) -> Result<(), SendError> {
+            let mut slot = Some(value);
+            let mut spins = 0u32;
+            loop {
+                match self.inner.try_send_option(&mut slot) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(_) => return Err(SendError),
+                }
+                if cancel.load(Ordering::Acquire) {
+                    return Err(SendError);
+                }
+                spins = spins.saturating_add(1);
+                if spins < 64 {
+                    std::hint::spin_loop();
+                } else if spins < 128 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(poll.min(Duration::from_micros(50)));
+                }
+            }
+        }
     }
 
     pub struct Receiver<T> {
@@ -212,6 +242,21 @@ mod backend {
         }
     }
 
+    pub fn bounded<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
+        let (inner_tx, inner_rx) = kanal::bounded::<T>(capacity);
+        let endpoints = EndpointCounts::new();
+        (
+            Sender {
+                inner: inner_tx,
+                endpoints: endpoints.shared(),
+            },
+            Receiver {
+                inner: inner_rx,
+                endpoints,
+            },
+        )
+    }
+
     pub fn unbounded<T>() -> (Sender<T>, Receiver<T>) {
         let (inner_tx, inner_rx) = kanal::unbounded::<T>();
         let endpoints = EndpointCounts::new();
@@ -260,6 +305,33 @@ mod backend {
 
         pub fn is_closed(&self) -> bool {
             self.endpoints.receivers() == 0 || self.endpoints.is_terminated()
+        }
+
+        /// Sends `value`, blocking while a bounded channel is full, until it is
+        /// sent or `cancel` becomes true (checked at least every `poll`).
+        pub fn send_cancellable(
+            &self,
+            value: T,
+            cancel: &AtomicBool,
+            poll: Duration,
+        ) -> Result<(), SendError> {
+            let mut value = match self.inner.try_send(value) {
+                Ok(()) => return Ok(()),
+                Err(crossbeam_channel::TrySendError::Full(value)) => value,
+                Err(crossbeam_channel::TrySendError::Disconnected(_)) => return Err(SendError),
+            };
+            loop {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(SendError);
+                }
+                match self.inner.send_timeout(value, poll) {
+                    Ok(()) => return Ok(()),
+                    Err(crossbeam_channel::SendTimeoutError::Timeout(returned)) => value = returned,
+                    Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {
+                        return Err(SendError);
+                    }
+                }
+            }
         }
     }
 
@@ -321,6 +393,21 @@ mod backend {
         }
     }
 
+    pub fn bounded<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
+        let (inner_tx, inner_rx) = crossbeam_channel::bounded::<T>(capacity);
+        let endpoints = EndpointCounts::new();
+        (
+            Sender {
+                inner: inner_tx,
+                endpoints: endpoints.shared(),
+            },
+            Receiver {
+                inner: inner_rx,
+                endpoints,
+            },
+        )
+    }
+
     pub fn unbounded<T>() -> (Sender<T>, Receiver<T>) {
         let (inner_tx, inner_rx) = crossbeam_channel::unbounded::<T>();
         let endpoints = EndpointCounts::new();
@@ -337,7 +424,7 @@ mod backend {
     }
 }
 
-pub use backend::{Receiver, Sender, unbounded};
+pub use backend::{Receiver, Sender, bounded, unbounded};
 
 #[cfg(test)]
 mod tests {

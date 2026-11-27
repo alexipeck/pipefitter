@@ -19,7 +19,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
+mod affinity;
 pub mod channel;
+mod epoch;
+pub use epoch::{EpochEvent, EpochReceiver, EpochSendError, EpochSender, Tag};
+use epoch::{EpochPort, EpochRuntime, TagAccess, Tagged};
 pub use parking_lot;
 pub use piper_macros::pipeline;
 
@@ -86,6 +90,25 @@ pub enum PiperError<E: Debug + Display = String> {
 
     #[error("Piper telemetry failure: {message}")]
     Telemetry { message: String },
+
+    /// A node's `process`, `init`, `cleanup` or merge call panicked. `epoch`
+    /// is the epoch of the item being processed, when it was tagged.
+    #[error("node `{node}` panicked in worker `{worker}` (epoch {epoch:?}): {message}")]
+    NodePanicked {
+        node: String,
+        worker: String,
+        epoch: Option<u64>,
+        message: String,
+    },
+
+    /// An epoch-mode protocol error (for example a zip that did not get
+    /// exactly one item per input in an epoch).
+    #[error("epoch error in node `{node}` (epoch {epoch:?}): {message}")]
+    Epoch {
+        node: String,
+        epoch: Option<u64>,
+        message: String,
+    },
 }
 
 #[derive(Clone)]
@@ -510,9 +533,8 @@ where
     pub fn recv(&self) -> std::result::Result<In, RecvOutputError> {
         let input = self.input.recv().map_err(|_| RecvOutputError::Closed)?;
         self.input_stats.drains.fetch_add(1, Ordering::Relaxed);
-        input
-            .downcast::<In>()
-            .map(|value| *value)
+        epoch::unpack::<In>(input)
+            .map(|(value, _)| value)
             .map_err(|_| RecvOutputError::TypeMismatch)
     }
 
@@ -525,9 +547,8 @@ where
                 LinkRecvError::Closed => RecvOutputError::Closed,
             })?;
         self.input_stats.drains.fetch_add(1, Ordering::Relaxed);
-        input
-            .downcast::<In>()
-            .map(|value| *value)
+        epoch::unpack::<In>(input)
+            .map(|(value, _)| value)
             .map_err(|_| RecvOutputError::TypeMismatch)
     }
 
@@ -538,9 +559,8 @@ where
             Err(LinkTryRecvError::Closed) => return Err(TryRecvOutputError::Closed),
         };
         self.input_stats.drains.fetch_add(1, Ordering::Relaxed);
-        input
-            .downcast::<In>()
-            .map(|value| *value)
+        epoch::unpack::<In>(input)
+            .map(|(value, _)| value)
             .map_err(|_| TryRecvOutputError::TypeMismatch)
     }
 
@@ -644,40 +664,53 @@ where
     Out: Send + 'static,
 {
     pub fn recv(&self) -> std::result::Result<Out, RecvOutputError> {
-        let output = self.inner.recv().map_err(|_| RecvOutputError::Closed)?;
-        self.stats.drains.fetch_add(1, Ordering::Relaxed);
-        output
-            .downcast::<Out>()
-            .map(|value| *value)
-            .map_err(|_| RecvOutputError::TypeMismatch)
+        loop {
+            let output = self.inner.recv().map_err(|_| RecvOutputError::Closed)?;
+            if epoch::is_marker(&output) {
+                continue;
+            }
+            self.stats.drains.fetch_add(1, Ordering::Relaxed);
+            return epoch::unpack::<Out>(output)
+                .map(|(value, _)| value)
+                .map_err(|_| RecvOutputError::TypeMismatch);
+        }
     }
 
     pub fn recv_timeout(&self, duration: Duration) -> std::result::Result<Out, RecvOutputError> {
-        let output = self
-            .inner
-            .recv_timeout(duration)
-            .map_err(|error| match error {
-                LinkRecvError::Timeout => RecvOutputError::Timeout,
-                LinkRecvError::Closed => RecvOutputError::Closed,
-            })?;
-        self.stats.drains.fetch_add(1, Ordering::Relaxed);
-        output
-            .downcast::<Out>()
-            .map(|value| *value)
-            .map_err(|_| RecvOutputError::TypeMismatch)
+        let deadline = Instant::now() + duration;
+        loop {
+            let output = self
+                .inner
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|error| match error {
+                    LinkRecvError::Timeout => RecvOutputError::Timeout,
+                    LinkRecvError::Closed => RecvOutputError::Closed,
+                })?;
+            if epoch::is_marker(&output) {
+                continue;
+            }
+            self.stats.drains.fetch_add(1, Ordering::Relaxed);
+            return epoch::unpack::<Out>(output)
+                .map(|(value, _)| value)
+                .map_err(|_| RecvOutputError::TypeMismatch);
+        }
     }
 
     pub fn try_recv(&self) -> std::result::Result<Out, TryRecvOutputError> {
-        let output = match self.inner.try_recv() {
-            Ok(output) => output,
-            Err(LinkTryRecvError::Empty) => return Err(TryRecvOutputError::Empty),
-            Err(LinkTryRecvError::Closed) => return Err(TryRecvOutputError::Closed),
-        };
-        self.stats.drains.fetch_add(1, Ordering::Relaxed);
-        output
-            .downcast::<Out>()
-            .map(|value| *value)
-            .map_err(|_| TryRecvOutputError::TypeMismatch)
+        loop {
+            let output = match self.inner.try_recv() {
+                Ok(output) => output,
+                Err(LinkTryRecvError::Empty) => return Err(TryRecvOutputError::Empty),
+                Err(LinkTryRecvError::Closed) => return Err(TryRecvOutputError::Closed),
+            };
+            if epoch::is_marker(&output) {
+                continue;
+            }
+            self.stats.drains.fetch_add(1, Ordering::Relaxed);
+            return epoch::unpack::<Out>(output)
+                .map(|(value, _)| value)
+                .map_err(|_| TryRecvOutputError::TypeMismatch);
+        }
     }
 }
 
@@ -792,6 +825,11 @@ where
     shutdown: Arc<AtomicBool>,
     abort: Arc<AtomicBool>,
     internal_failure: channel::Sender<InternalFailure>,
+    epoch: Option<EpochPort>,
+    input_meta: epoch::ItemMeta,
+    emit_index: u64,
+    seq_base: Option<u64>,
+    failure: Option<String>,
     _marker: PhantomData<fn(E)>,
 }
 
@@ -800,8 +838,113 @@ where
     Out: Send + 'static,
     E: Debug + Display + Send + 'static,
 {
+    /// Sends `output` downstream. In epoch mode the output inherits the input
+    /// item's epoch, and its seq is derived from the input's seq and this
+    /// call's index within the `process` call (see `max_outputs_per_item`).
+    #[inline]
     pub fn emit(&mut self, output: Out) {
-        match self.output.send(Box::new(output) as Message) {
+        let Some((tag, src)) = self.input_meta else {
+            self.send_message(Box::new(output));
+            return;
+        };
+        let k = self.emit_index;
+        self.emit_index += 1;
+        if let Some(base) = self.seq_base {
+            self.emit_tagged(
+                output,
+                Tag {
+                    epoch: tag.epoch,
+                    seq: base.saturating_add(k),
+                },
+            );
+            return;
+        }
+        let Some(port) = self.epoch.as_ref() else {
+            self.failure = Some("tagged item reached a node outside epoch mode".to_string());
+            return;
+        };
+        if k >= port.fanout {
+            self.failure = Some(format!(
+                "node emitted more than {} outputs for one tagged input; raise max_outputs_per_item",
+                port.fanout
+            ));
+            return;
+        }
+        let Some(seq) = epoch::derive_seq(tag.seq, k, port.fanout, port.in_producers, src) else {
+            self.failure = Some(
+                "derived seq overflowed u64; resequence with epoch_join or use emit_with_seq"
+                    .to_string(),
+            );
+            return;
+        };
+        self.emit_tagged(
+            output,
+            Tag {
+                epoch: tag.epoch,
+                seq,
+            },
+        );
+    }
+
+    /// Like `emit`, but with an explicit seq (the epoch is still inherited).
+    /// Untagged inputs emit an untagged output.
+    pub fn emit_with_seq(&mut self, output: Out, seq: u64) {
+        match self.input_meta {
+            None => self.send_message(Box::new(output)),
+            Some((tag, _)) => {
+                self.emit_index += 1;
+                self.emit_tagged(
+                    output,
+                    Tag {
+                        epoch: tag.epoch,
+                        seq,
+                    },
+                )
+            }
+        }
+    }
+
+    /// The tag of the item being processed (`None` for untagged items).
+    pub fn tag(&self) -> Option<Tag> {
+        self.input_meta.map(|(tag, _)| tag)
+    }
+
+    /// The epoch of the item being processed (`None` for untagged items).
+    pub fn epoch(&self) -> Option<u64> {
+        self.input_meta.map(|(tag, _)| tag.epoch)
+    }
+
+    #[inline]
+    pub(crate) fn begin_item(&mut self, meta: epoch::ItemMeta) {
+        self.input_meta = meta;
+        self.emit_index = 0;
+        self.seq_base = None;
+    }
+
+    pub(crate) fn begin_end_epoch(&mut self, epoch: u64) {
+        self.input_meta = Some((Tag { epoch, seq: 0 }, 0));
+        self.emit_index = 0;
+        self.seq_base = Some(END_EPOCH_SEQ_BASE);
+    }
+
+    #[inline]
+    pub(crate) fn emit_tagged(&mut self, output: Out, tag: Tag) {
+        let Some(port) = self.epoch.as_ref() else {
+            self.failure = Some("tagged item reached a node outside epoch mode".to_string());
+            return;
+        };
+        port.rt.add_item(port.out_link, tag.epoch);
+        let src = port.out_src;
+        self.send_message(Box::new(Tagged {
+            tag,
+            src,
+            value: output,
+        }));
+    }
+
+    #[inline]
+    fn send_message(&mut self, message: Message) {
+        match self.output.send(message) {
             Ok(()) => {
                 self.output_stats.arrivals.fetch_add(1, Ordering::Relaxed);
             }
@@ -852,7 +995,23 @@ pub trait Node: Send + Sync + 'static {
     fn cleanup(&self, _state: Self::State) -> std::result::Result<(), Self::Error> {
         Ok(())
     }
+
+    /// Epoch mode, `ordered_node` only: called once per epoch, in epoch
+    /// order, after the node applied the epoch's last item (also for an epoch
+    /// with no items). Outputs emitted here carry the epoch and seq
+    /// `2^63 + k`, so they sort after the epoch's per-item outputs.
+    fn end_epoch(
+        &self,
+        _state: &mut Self::State,
+        _epoch: u64,
+        _ctx: &mut NodeContext<Self::Output, Self::Error>,
+    ) -> std::result::Result<(), Self::Error> {
+        Ok(())
+    }
 }
+
+/// Seq base of outputs emitted from `Node::end_epoch`.
+pub const END_EPOCH_SEQ_BASE: u64 = 1 << 63;
 
 trait DynNode<E>: Send + Sync
 where
@@ -860,12 +1019,20 @@ where
 {
     fn init_box(&self) -> std::result::Result<Box<dyn Any + Send>, NodeFailure<E>>;
 
+    /// Builds the typed `NodeContext` a worker reuses for every item.
+    fn make_context(
+        &self,
+        ctx: RuntimeNodeContext,
+    ) -> std::result::Result<Box<dyn Any + Send>, NodeFailure<E>>;
+
+    /// Processes one item. Returns the item's epoch when it was tagged, so the
+    /// worker can mark it finished on the input link.
     fn process_box(
         &self,
         state: &mut dyn Any,
         input: Message,
-        ctx: RuntimeNodeContext,
-    ) -> std::result::Result<(), NodeFailure<E>>;
+        ctx: &mut dyn Any,
+    ) -> std::result::Result<Option<u64>, NodeFailure<E>>;
 
     fn cleanup_box(&self, state: Box<dyn Any + Send>) -> std::result::Result<(), NodeFailure<E>>;
 
@@ -882,6 +1049,30 @@ where
     fn can_merge_state(&self) -> bool {
         false
     }
+
+    /// Buffering nodes (ordered state, epoch join, zip) release whole epochs.
+    fn epoch_hook(&self) -> Option<Arc<dyn epoch::EpochHook>> {
+        None
+    }
+
+    /// Gives a buffering node the context it emits released epochs through.
+    fn bind_epoch(
+        &self,
+        _ctx: RuntimeNodeContext,
+        _node_index: usize,
+        _commutative: bool,
+    ) -> std::result::Result<(), NodeFailure<E>> {
+        Ok(())
+    }
+
+    /// True when the node keeps one state shared by all workers.
+    fn has_shared_state(&self) -> bool {
+        false
+    }
+
+    fn take_shared_state(&self) -> Option<Box<dyn Any + Send>> {
+        None
+    }
 }
 
 struct RuntimeNodeContext {
@@ -891,6 +1082,100 @@ struct RuntimeNodeContext {
     shutdown: Arc<AtomicBool>,
     abort: Arc<AtomicBool>,
     internal_failure: channel::Sender<InternalFailure>,
+    epoch: Option<EpochPort>,
+}
+
+fn build_context<Out, E>(
+    ctx: RuntimeNodeContext,
+) -> std::result::Result<NodeContext<Out, E>, NodeFailure<E>>
+where
+    Out: Send + 'static,
+    E: Debug + Display + Send + 'static,
+{
+    let output_acquire = match ctx.output_acquire {
+        Some(acquire) => Some(
+            Arc::downcast::<Arc<AcquireFn<Out>>>(acquire)
+                .map_err(|_| NodeFailure::Internal("node output factory type mismatch".to_string()))?
+                .as_ref()
+                .clone(),
+        ),
+        None => None,
+    };
+    Ok(NodeContext {
+        output: ctx.output,
+        output_stats: ctx.output_stats,
+        output_acquire,
+        shutdown: ctx.shutdown,
+        abort: ctx.abort,
+        internal_failure: ctx.internal_failure,
+        epoch: ctx.epoch,
+        input_meta: None,
+        emit_index: 0,
+        seq_base: None,
+        failure: None,
+        _marker: PhantomData,
+    })
+}
+
+#[inline]
+fn process_typed<S>(
+    stage: &S,
+    state: &mut dyn Any,
+    input: Message,
+    ctx: &mut dyn Any,
+) -> std::result::Result<Option<u64>, NodeFailure<S::Error>>
+where
+    S: Node,
+{
+    let state = state
+        .downcast_mut::<S::State>()
+        .ok_or_else(|| NodeFailure::Internal("node state type mismatch".to_string()))?;
+    let ctx = ctx
+        .downcast_mut::<NodeContext<S::Output, S::Error>>()
+        .ok_or_else(|| NodeFailure::Internal("node context type mismatch".to_string()))?;
+    let (input, meta) = epoch::unpack::<S::Input>(input)
+        .map_err(|_| NodeFailure::Internal("node input type mismatch".to_string()))?;
+    ctx.begin_item(meta);
+    let epoch = meta.map(|(tag, _)| tag.epoch);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        stage.process(state, input, ctx)
+    })) {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return Err(NodeFailure::Process(error)),
+        Err(payload) => {
+            return Err(NodeFailure::Panic {
+                message: panic_payload_to_string(payload),
+                epoch,
+            });
+        }
+    }
+    if let Some(message) = ctx.failure.take() {
+        return Err(NodeFailure::Epoch { epoch, message });
+    }
+    Ok(epoch)
+}
+
+fn init_typed<S>(stage: &S) -> std::result::Result<Box<dyn Any + Send>, NodeFailure<S::Error>>
+where
+    S: Node,
+{
+    epoch::guard_user(None, || stage.init())?
+        .map(|state| Box::new(state) as Box<dyn Any + Send>)
+        .map_err(NodeFailure::Init)
+}
+
+fn cleanup_typed<S>(
+    stage: &S,
+    state: Box<dyn Any + Send>,
+) -> std::result::Result<(), NodeFailure<S::Error>>
+where
+    S: Node,
+{
+    let state = state
+        .downcast::<S::State>()
+        .map(|state| *state)
+        .map_err(|_| NodeFailure::Internal("node cleanup state type mismatch".to_string()))?;
+    epoch::guard_user(None, || stage.cleanup(state))?.map_err(NodeFailure::Cleanup)
 }
 
 struct NodeAdapter<S>
@@ -905,59 +1190,30 @@ where
     S: Node,
 {
     fn init_box(&self) -> std::result::Result<Box<dyn Any + Send>, NodeFailure<S::Error>> {
-        self.stage
-            .init()
-            .map(|state| Box::new(state) as Box<dyn Any + Send>)
-            .map_err(NodeFailure::Init)
+        init_typed(&self.stage)
+    }
+
+    fn make_context(
+        &self,
+        ctx: RuntimeNodeContext,
+    ) -> std::result::Result<Box<dyn Any + Send>, NodeFailure<S::Error>> {
+        Ok(Box::new(build_context::<S::Output, S::Error>(ctx)?))
     }
 
     fn process_box(
         &self,
         state: &mut dyn Any,
         input: Message,
-        ctx: RuntimeNodeContext,
-    ) -> std::result::Result<(), NodeFailure<S::Error>> {
-        let state = state
-            .downcast_mut::<S::State>()
-            .ok_or_else(|| NodeFailure::Internal("node state type mismatch".to_string()))?;
-        let input = input
-            .downcast::<S::Input>()
-            .map(|input| *input)
-            .map_err(|_| NodeFailure::Internal("node input type mismatch".to_string()))?;
-        let output_acquire = match ctx.output_acquire {
-            Some(acquire) => Some(
-                Arc::downcast::<Arc<AcquireFn<S::Output>>>(acquire)
-                    .map_err(|_| {
-                        NodeFailure::Internal("node output factory type mismatch".to_string())
-                    })?
-                    .as_ref()
-                    .clone(),
-            ),
-            None => None,
-        };
-        let mut ctx = NodeContext {
-            output: ctx.output,
-            output_stats: ctx.output_stats,
-            output_acquire,
-            shutdown: ctx.shutdown,
-            abort: ctx.abort,
-            internal_failure: ctx.internal_failure,
-            _marker: PhantomData,
-        };
-        self.stage
-            .process(state, input, &mut ctx)
-            .map_err(NodeFailure::Process)
+        ctx: &mut dyn Any,
+    ) -> std::result::Result<Option<u64>, NodeFailure<S::Error>> {
+        process_typed(&self.stage, state, input, ctx)
     }
 
     fn cleanup_box(
         &self,
         state: Box<dyn Any + Send>,
     ) -> std::result::Result<(), NodeFailure<S::Error>> {
-        let state = state
-            .downcast::<S::State>()
-            .map(|state| *state)
-            .map_err(|_| NodeFailure::Internal("node cleanup state type mismatch".to_string()))?;
-        self.stage.cleanup(state).map_err(NodeFailure::Cleanup)
+        cleanup_typed(&self.stage, state)
     }
 }
 
@@ -982,59 +1238,30 @@ where
         + 'static,
 {
     fn init_box(&self) -> std::result::Result<Box<dyn Any + Send>, NodeFailure<S::Error>> {
-        self.stage
-            .init()
-            .map(|state| Box::new(state) as Box<dyn Any + Send>)
-            .map_err(NodeFailure::Init)
+        init_typed(&self.stage)
+    }
+
+    fn make_context(
+        &self,
+        ctx: RuntimeNodeContext,
+    ) -> std::result::Result<Box<dyn Any + Send>, NodeFailure<S::Error>> {
+        Ok(Box::new(build_context::<S::Output, S::Error>(ctx)?))
     }
 
     fn process_box(
         &self,
         state: &mut dyn Any,
         input: Message,
-        ctx: RuntimeNodeContext,
-    ) -> std::result::Result<(), NodeFailure<S::Error>> {
-        let state = state
-            .downcast_mut::<S::State>()
-            .ok_or_else(|| NodeFailure::Internal("node state type mismatch".to_string()))?;
-        let input = input
-            .downcast::<S::Input>()
-            .map(|input| *input)
-            .map_err(|_| NodeFailure::Internal("node input type mismatch".to_string()))?;
-        let output_acquire = match ctx.output_acquire {
-            Some(acquire) => Some(
-                Arc::downcast::<Arc<AcquireFn<S::Output>>>(acquire)
-                    .map_err(|_| {
-                        NodeFailure::Internal("node output factory type mismatch".to_string())
-                    })?
-                    .as_ref()
-                    .clone(),
-            ),
-            None => None,
-        };
-        let mut ctx = NodeContext {
-            output: ctx.output,
-            output_stats: ctx.output_stats,
-            output_acquire,
-            shutdown: ctx.shutdown,
-            abort: ctx.abort,
-            internal_failure: ctx.internal_failure,
-            _marker: PhantomData,
-        };
-        self.stage
-            .process(state, input, &mut ctx)
-            .map_err(NodeFailure::Process)
+        ctx: &mut dyn Any,
+    ) -> std::result::Result<Option<u64>, NodeFailure<S::Error>> {
+        process_typed(&self.stage, state, input, ctx)
     }
 
     fn cleanup_box(
         &self,
         state: Box<dyn Any + Send>,
     ) -> std::result::Result<(), NodeFailure<S::Error>> {
-        let state = state
-            .downcast::<S::State>()
-            .map(|state| *state)
-            .map_err(|_| NodeFailure::Internal("node cleanup state type mismatch".to_string()))?;
-        self.stage.cleanup(state).map_err(NodeFailure::Cleanup)
+        cleanup_typed(&self.stage, state)
     }
 
     fn merge_box(
@@ -1049,7 +1276,7 @@ where
             .downcast::<S::State>()
             .map(|source| *source)
             .map_err(|_| NodeFailure::Internal("node merge source state type mismatch".to_string()))?;
-        (self.merge)(target, source).map_err(NodeFailure::Merge)
+        epoch::guard_user(None, || (self.merge)(target, source))?.map_err(NodeFailure::Merge)
     }
 
     fn can_merge_state(&self) -> bool {
@@ -1132,7 +1359,26 @@ where
     output_acquire_builder: Option<Arc<dyn OutputAcquireBuilder + Send + Sync>>,
     is_anchor: bool,
     thread_hints: ThreadPolicyHints,
+    options: NodeOptions,
     _marker: PhantomData<fn(In) -> Out>,
+}
+
+/// Per-node options that are not thread policy.
+#[derive(Clone, Debug)]
+struct NodeOptions {
+    core_affinity: Option<Arc<[usize]>>,
+    fanout: u64,
+    commutative: bool,
+}
+
+impl Default for NodeOptions {
+    fn default() -> Self {
+        Self {
+            core_affinity: None,
+            fanout: 1,
+            commutative: false,
+        }
+    }
 }
 
 impl<In, Out, E> NodeSpec<In, Out, E>
@@ -1174,6 +1420,35 @@ where
 
     pub fn fixed_threads(mut self, fixed_threads: usize) -> Self {
         self.thread_hints.fixed_threads = Some(fixed_threads);
+        self
+    }
+
+    /// Pins every worker thread that runs this node to these CPU ids (Linux,
+    /// `sched_setaffinity`; a no-op on other systems). Workers are pooled, so
+    /// a worker pins itself each time it is assigned to this node and clears
+    /// the pin when it moves to a node without affinity.
+    pub fn core_affinity(mut self, cpus: impl IntoIterator<Item = usize>) -> Self {
+        let cpus: Vec<usize> = cpus.into_iter().collect();
+        self.options.core_affinity = if cpus.is_empty() {
+            None
+        } else {
+            Some(cpus.into())
+        };
+        self
+    }
+
+    /// Epoch mode: the most outputs one tagged input may emit (default 1).
+    /// The k-th output of an input with seq `s` gets seq `s * n + k` (then
+    /// folded with the producer index when the input link is a join).
+    pub fn max_outputs_per_item(mut self, n: u64) -> Self {
+        self.options.fanout = n.max(1);
+        self
+    }
+
+    /// Epoch mode, ordered nodes: items within an epoch may be applied in
+    /// arrival order (epochs are still applied in increasing order).
+    pub fn commutative(mut self) -> Self {
+        self.options.commutative = true;
         self
     }
 }
@@ -1244,6 +1519,72 @@ where
         output_acquire_builder: None,
         is_anchor: false,
         thread_hints: ThreadPolicyHints::default(),
+        options: NodeOptions::default(),
+        _marker: PhantomData,
+    }
+}
+
+/// Epoch mode: a stateful node with one state shared by all its workers.
+/// Workers only buffer tagged items; once an epoch is complete on the input,
+/// its items are applied in `(seq, producer)` order, epochs in increasing
+/// order (`.commutative()` relaxes the order within an epoch). Untagged items
+/// are applied on arrival. With `return_state`, `join()` returns the one state.
+pub fn ordered_node<S>(name: impl Into<String>, stage_impl: S) -> NodeSpec<S::Input, S::Output, S::Error>
+where
+    S: Node,
+{
+    let name = name.into();
+    NodeSpec {
+        stage: Arc::new(epoch::OrderedAdapter {
+            core: Arc::new(epoch::OrderedNode::new(name.clone(), stage_impl)),
+        }),
+        name,
+        output_acquire_builder: None,
+        is_anchor: false,
+        thread_hints: ThreadPolicyHints::default(),
+        options: NodeOptions::default(),
+        _marker: PhantomData,
+    }
+}
+
+/// Epoch mode: a same-type join. Put it after a join link (`[a, b] -> j`).
+/// It releases epoch k once every producer closed k, sorted by
+/// `(seq, producer index)`, renumbered `seq = 0..n`, epochs in order.
+/// Sorting by seq first keeps the order independent of fork routing.
+/// Untagged items pass straight through.
+pub fn epoch_join<T, E>(name: impl Into<String>) -> NodeSpec<T, T, E>
+where
+    T: Send + 'static,
+    E: Debug + Display + Send + 'static,
+{
+    epoch_join_impl(name.into(), false)
+}
+
+/// Like [`epoch_join`], but sorted by `(producer index, seq)`: all items of
+/// input 0, then input 1, ... Use it when the inputs are different streams,
+/// not branches of a work-sharing fork.
+pub fn epoch_join_by_input<T, E>(name: impl Into<String>) -> NodeSpec<T, T, E>
+where
+    T: Send + 'static,
+    E: Debug + Display + Send + 'static,
+{
+    epoch_join_impl(name.into(), true)
+}
+
+fn epoch_join_impl<T, E>(name: String, by_input: bool) -> NodeSpec<T, T, E>
+where
+    T: Send + 'static,
+    E: Debug + Display + Send + 'static,
+{
+    NodeSpec {
+        stage: Arc::new(epoch::EpochJoinAdapter {
+            core: Arc::new(epoch::EpochJoinNode::<T, E>::new(name.clone(), by_input)),
+        }),
+        name,
+        output_acquire_builder: None,
+        is_anchor: false,
+        thread_hints: ThreadPolicyHints::default(),
+        options: NodeOptions::default(),
         _marker: PhantomData,
     }
 }
@@ -1269,6 +1610,7 @@ where
         output_acquire_builder: None,
         is_anchor: false,
         thread_hints: ThreadPolicyHints::default(),
+        options: NodeOptions::default(),
         _marker: PhantomData,
     }
 }
@@ -1460,12 +1802,23 @@ enum NodeFailure<E> {
     Cleanup(E),
     Merge(E),
     Internal(String),
+    Panic {
+        message: String,
+        epoch: Option<u64>,
+    },
+    Epoch {
+        epoch: Option<u64>,
+        message: String,
+    },
 }
 
 enum InternalFailure {
     Internal { message: String },
     Telemetry { message: String },
     External { node: String, error: Message },
+    /// A failure in code run outside the worker loop (epoch hooks); `failure`
+    /// is a boxed `NodeFailure<E>`.
+    Node { node: String, failure: Message },
 }
 
 impl InternalFailure {
@@ -1593,6 +1946,11 @@ struct LinkSender {
 #[derive(Clone)]
 enum LinkSenderInner {
     Standard(channel::Sender<Message>),
+    /// A bounded link: sends block while full and give up on abort.
+    Bounded {
+        sender: channel::Sender<Message>,
+        cancel: Arc<AtomicBool>,
+    },
     #[cfg(feature = "feeder")]
     Feeder(feeder::FeederTx<Message>),
 }
@@ -1601,6 +1959,9 @@ impl LinkSender {
     fn send(&self, message: Message) -> std::result::Result<(), ()> {
         match &self.inner {
             LinkSenderInner::Standard(sender) => sender.send(message).map_err(|_| ()),
+            LinkSenderInner::Bounded { sender, cancel } => sender
+                .send_cancellable(message, cancel, BOUNDED_SEND_POLL)
+                .map_err(|_| ()),
             #[cfg(feature = "feeder")]
             LinkSenderInner::Feeder(tx) => tx.send(message).map_err(|_| ()),
         }
@@ -1609,6 +1970,7 @@ impl LinkSender {
     fn is_closed(&self) -> bool {
         match &self.inner {
             LinkSenderInner::Standard(sender) => sender.is_closed(),
+            LinkSenderInner::Bounded { sender, .. } => sender.is_closed(),
             #[cfg(feature = "feeder")]
             LinkSenderInner::Feeder(_) => false,
         }
@@ -1824,10 +2186,17 @@ impl LinkReceiver {
     }
 }
 
+const BOUNDED_SEND_POLL: Duration = Duration::from_millis(5);
+
 enum LinkKind {
     Standard {
         sender: Option<channel::Sender<Message>>,
         receiver: channel::Receiver<Message>,
+    },
+    Bounded {
+        sender: Option<channel::Sender<Message>>,
+        receiver: channel::Receiver<Message>,
+        cancel: Arc<AtomicBool>,
     },
     #[cfg(feature = "feeder")]
     Feeder {
@@ -1850,6 +2219,12 @@ impl Link {
                     sender.as_ref().expect("standard sender exists").clone(),
                 ),
             },
+            LinkKind::Bounded { sender, cancel, .. } => LinkSender {
+                inner: LinkSenderInner::Bounded {
+                    sender: sender.as_ref().expect("bounded sender exists").clone(),
+                    cancel: Arc::clone(cancel),
+                },
+            },
             #[cfg(feature = "feeder")]
             LinkKind::Feeder { feeder, .. } => LinkSender {
                 inner: LinkSenderInner::Feeder(
@@ -1861,9 +2236,11 @@ impl Link {
 
     fn make_input(&self) -> LinkReceiver {
         match &self.kind {
-            LinkKind::Standard { receiver, .. } => LinkReceiver {
-                inner: LinkReceiverInner::Standard(receiver.clone()),
-            },
+            LinkKind::Standard { receiver, .. } | LinkKind::Bounded { receiver, .. } => {
+                LinkReceiver {
+                    inner: LinkReceiverInner::Standard(receiver.clone()),
+                }
+            }
             #[cfg(feature = "feeder")]
             LinkKind::Feeder {
                 feeder, low, high, ..
@@ -1879,7 +2256,7 @@ impl Link {
 
     fn close(&mut self) {
         match &mut self.kind {
-            LinkKind::Standard { sender, .. } => {
+            LinkKind::Standard { sender, .. } | LinkKind::Bounded { sender, .. } => {
                 sender.take();
             }
             #[cfg(feature = "feeder")]
@@ -1891,7 +2268,7 @@ impl Link {
 
     fn abort(&mut self) {
         match &mut self.kind {
-            LinkKind::Standard { sender, .. } => {
+            LinkKind::Standard { sender, .. } | LinkKind::Bounded { sender, .. } => {
                 sender.take();
             }
             #[cfg(feature = "feeder")]
@@ -1903,7 +2280,9 @@ impl Link {
 
     fn queue_len(&self) -> Option<usize> {
         match &self.kind {
-            LinkKind::Standard { receiver, .. } => Some(receiver.len()),
+            LinkKind::Standard { receiver, .. } | LinkKind::Bounded { receiver, .. } => {
+                Some(receiver.len())
+            }
             #[cfg(feature = "feeder")]
             LinkKind::Feeder { .. } => None,
         }
@@ -1981,7 +2360,20 @@ where
     state_return: Option<StateReturnConfig>,
     #[cfg(feature = "feeder")]
     feeder_links: HashMap<usize, FeederLinkConfig>,
+    extras: GraphExtras,
     _marker: PhantomData<fn(In) -> Out>,
+}
+
+/// Opt-in graph settings beyond the original builder.
+#[derive(Clone, Debug, Default)]
+struct GraphExtras {
+    bounded_links: Vec<(usize, usize)>,
+    fixed_mode: bool,
+    epochs: bool,
+    epoch_window: Option<usize>,
+    /// `(from_link, zip_link, input index)`: the producer of `from_link`
+    /// writes into `zip_link` as producer `input index`.
+    zip_aliases: Vec<(usize, usize, u32)>,
 }
 
 pub struct PipelineGraphWithState<In, Out, State, E = String, const MERGE: bool = false>
@@ -2010,6 +2402,7 @@ where
     external_count: usize,
     #[cfg(feature = "feeder")]
     feeder_links: HashMap<usize, FeederLinkConfig>,
+    extras: GraphExtras,
     _marker: PhantomData<fn(In)>,
 }
 
@@ -2025,6 +2418,7 @@ where
             external_count: 0,
             #[cfg(feature = "feeder")]
             feeder_links: HashMap::new(),
+            extras: GraphExtras::default(),
             _marker: PhantomData,
         }
     }
@@ -2080,6 +2474,8 @@ where
             output_links: vec![output.index],
             weighted_branch_config: None,
             external_index: None,
+            options: stage.options,
+            tag_access: None,
         });
     }
 
@@ -2118,6 +2514,8 @@ where
             output_links: vec![left.index, right.index],
             weighted_branch_config: Some(config),
             external_index: None,
+            options: NodeOptions::default(),
+            tag_access: Some(TagAccess::of::<T>()),
         });
     }
 
@@ -2160,6 +2558,8 @@ where
             output_links: vec![output.index],
             weighted_branch_config: None,
             external_index: Some(token.index),
+            options: NodeOptions::default(),
+            tag_access: None,
         });
         token
     }
@@ -2210,6 +2610,8 @@ where
             output_links: vec![output.index],
             weighted_branch_config: None,
             external_index: Some(token.index),
+            options: NodeOptions::default(),
+            tag_access: None,
         });
         token
     }
@@ -2220,6 +2622,123 @@ where
         T: Send + 'static,
     {
         self.feeder_links.insert(link.index(), config);
+    }
+
+    /// Gives `link` a capacity: producers block while it is full
+    /// (backpressure) and give up on abort. Links are unbounded by default.
+    pub fn bounded_link<T>(&mut self, link: GraphLink<T>, capacity: usize)
+    where
+        T: Send + 'static,
+    {
+        self.extras.bounded_links.retain(|(index, _)| *index != link.index);
+        self.extras.bounded_links.push((link.index, capacity));
+    }
+
+    /// Fixed mode: no auto-scaling, no parked spare workers, and no periodic
+    /// sampling; the supervisor only wakes for worker events and shutdown.
+    /// Every node runs its starting worker count (`fixed_threads(n)`,
+    /// `scalable_threads(initial, _)`'s initial, or 1).
+    pub fn fixed_mode(&mut self) -> &mut Self {
+        self.extras.fixed_mode = true;
+        self
+    }
+
+    /// Enables epoch mode (tags, stoppers, ordered release). Using an epoch
+    /// node (`ordered_node`, `epoch_join`, a zip) enables it too.
+    pub fn enable_epochs(&mut self) -> &mut Self {
+        self.extras.epochs = true;
+        self
+    }
+
+    /// How many epochs may be in flight at once (default 64, rounded up to a
+    /// power of two). The source waits when it would exceed it.
+    pub fn epoch_window(&mut self, epochs: usize) -> &mut Self {
+        self.extras.epoch_window = Some(epochs);
+        self
+    }
+
+    /// Epoch mode: pairs one item of `a` with one item of `b` per epoch and
+    /// emits `(A, B)` once both inputs closed the epoch. `a` and `b` must each
+    /// be the output of exactly one managed node and feed nothing else.
+    pub fn add_epoch_zip2<A, B>(
+        &mut self,
+        a: GraphLink<A>,
+        b: GraphLink<B>,
+        name: impl Into<String>,
+    ) -> GraphLink<(A, B)>
+    where
+        A: Send + 'static,
+        B: Send + 'static,
+    {
+        let name = name.into();
+        let core = epoch::EpochZipNode::<(A, B), E>::new(
+            name.clone(),
+            2,
+            epoch::read2::<A, B>,
+            epoch::assemble2::<A, B>,
+        );
+        self.add_zip_node(name, Arc::new(epoch::EpochZipAdapter { core: Arc::new(core) }), &[a.index, b.index])
+    }
+
+    /// Epoch mode: like [`Self::add_epoch_zip2`] for three inputs.
+    pub fn add_epoch_zip3<A, B, C>(
+        &mut self,
+        a: GraphLink<A>,
+        b: GraphLink<B>,
+        c: GraphLink<C>,
+        name: impl Into<String>,
+    ) -> GraphLink<(A, B, C)>
+    where
+        A: Send + 'static,
+        B: Send + 'static,
+        C: Send + 'static,
+    {
+        let name = name.into();
+        let core = epoch::EpochZipNode::<(A, B, C), E>::new(
+            name.clone(),
+            3,
+            epoch::read3::<A, B, C>,
+            epoch::assemble3::<A, B, C>,
+        );
+        self.add_zip_node(
+            name,
+            Arc::new(epoch::EpochZipAdapter { core: Arc::new(core) }),
+            &[a.index, b.index, c.index],
+        )
+    }
+
+    fn add_zip_node<Out>(
+        &mut self,
+        name: String,
+        stage: Arc<dyn DynNode<E>>,
+        inputs: &[usize],
+    ) -> GraphLink<Out>
+    where
+        Out: Send + 'static,
+    {
+        let zip_input = self.link::<()>().index;
+        let output = self.link::<Out>();
+        for (side, &input) in inputs.iter().enumerate() {
+            self.extras.zip_aliases.push((input, zip_input, side as u32));
+        }
+        self.extras.epochs = true;
+        self.nodes.push(GraphNodeSpec {
+            name,
+            stage: Some(stage),
+            output_acquire_builder: None,
+            is_anchor: false,
+            thread_hints: ThreadPolicyHints {
+                fixed_threads: Some(1),
+                ..ThreadPolicyHints::default()
+            },
+            input_link: zip_input,
+            output_links: vec![output.index],
+            weighted_branch_config: None,
+            external_index: None,
+            options: NodeOptions::default(),
+            tag_access: None,
+        });
+        output
     }
 
     pub fn finish<Out>(self, output: GraphLink<Out>) -> PipelineGraph<In, Out, E>
@@ -2235,6 +2754,7 @@ where
             state_return: None,
             #[cfg(feature = "feeder")]
             feeder_links: self.feeder_links,
+            extras: self.extras,
             _marker: PhantomData,
         }
     }
@@ -2299,6 +2819,8 @@ where
     output_links: Vec<usize>,
     weighted_branch_config: Option<SingleThreadWeightedBranchConfig>,
     external_index: Option<usize>,
+    options: NodeOptions,
+    tag_access: Option<TagAccess>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2403,6 +2925,9 @@ where
     internal_failure: channel::Sender<InternalFailure>,
     stats: Arc<WorkerStats>,
     return_state_on_exit: bool,
+    input_link: usize,
+    epoch_port: Option<EpochPort>,
+    core_affinity: Option<Arc<[usize]>>,
 }
 
 struct MergeRequest {
@@ -2429,6 +2954,19 @@ struct WeightedBranchAssignment {
     poll_interval: Duration,
     internal_failure: channel::Sender<InternalFailure>,
     stats: Arc<WorkerStats>,
+    epoch: Option<BranchEpoch>,
+}
+
+/// Epoch bookkeeping for a weighted branch, which forwards type-erased items.
+struct BranchEpoch {
+    rt: Arc<EpochRuntime>,
+    access: TagAccess,
+    input_link: usize,
+    in_producers: u64,
+    left_link: usize,
+    right_link: usize,
+    left_src: u32,
+    right_src: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2985,6 +3523,8 @@ where
     supervisor: Option<JoinHandle<Result<SupervisorResult, E>>>,
     external_nodes: Vec<Option<UntypedExternalNode>>,
     state_return_stage: Option<Arc<dyn DynNode<E>>>,
+    epoch: Option<Arc<EpochRuntime>>,
+    wake: channel::Sender<WorkerEvent<E>>,
 }
 
 impl<In, Out, E> Piper<In, Out, E>
@@ -3002,13 +3542,43 @@ where
             input_link,
             output_link,
             link_count,
-            nodes: stages,
+            nodes: mut stages,
             external_count,
             state_return,
             #[cfg(feature = "feeder")]
             feeder_links,
+            extras,
             ..
         } = graph;
+
+        // Zip inputs: the producer of each zip input link writes straight into
+        // the zip's own link, as producer `input index`.
+        let mut src_overrides: Vec<(usize, usize, u32)> = Vec::new();
+        for &(from, to, side) in &extras.zip_aliases {
+            if from == input_link || from == output_link {
+                return Err(PiperError::InvalidGraph {
+                    message: "epoch zip inputs must be node outputs, not `input` or `output`"
+                        .to_string(),
+                });
+            }
+            let producers: Vec<usize> = stages
+                .iter()
+                .enumerate()
+                .filter_map(|(index, stage)| stage.output_links.contains(&from).then_some(index))
+                .collect();
+            if producers.len() != 1 || stages.iter().any(|stage| stage.input_link == from) {
+                return Err(PiperError::InvalidGraph {
+                    message: "each epoch zip input must be produced by exactly one node and feed nothing else"
+                        .to_string(),
+                });
+            }
+            for link in &mut stages[producers[0]].output_links {
+                if *link == from {
+                    *link = to;
+                }
+            }
+            src_overrides.push((producers[0], to, side));
+        }
 
         if input_link >= link_count || output_link >= link_count {
             return Err(PiperError::InvalidGraph {
@@ -3118,8 +3688,20 @@ where
 
         let mut links = Vec::with_capacity(link_count);
         for link_index in 0..link_count {
+            let bounded = extras
+                .bounded_links
+                .iter()
+                .find(|(index, _)| *index == link_index)
+                .map(|(_, capacity)| *capacity);
             #[cfg(feature = "feeder")]
-            let kind = if let Some(cfg) = feeder_links.get(&link_index) {
+            let kind = if let Some(capacity) = bounded {
+                if feeder_links.contains_key(&link_index) {
+                    return Err(PiperError::InvalidGraph {
+                        message: format!("link {link_index} cannot be both bounded and feeder"),
+                    });
+                }
+                bounded_link_kind(capacity, &abort)?
+            } else if let Some(cfg) = feeder_links.get(&link_index) {
                 let feeder = feeder::Feeder::<Message>::builder()
                     .scheduler_threads(cfg.scheduler_threads)
                     .build();
@@ -3136,8 +3718,9 @@ where
                 }
             };
             #[cfg(not(feature = "feeder"))]
-            let kind = {
-                let _ = link_index;
+            let kind = if let Some(capacity) = bounded {
+                bounded_link_kind(capacity, &abort)?
+            } else {
                 let (sender, receiver) = channel::unbounded::<Message>();
                 LinkKind::Standard {
                     sender: Some(sender),
@@ -3154,6 +3737,107 @@ where
         let output_receiver = links[output_link].make_input();
         let input_stats = Arc::clone(&links[input_link].stats);
         let output_stats = Arc::clone(&links[output_link].stats);
+
+        for &(index, _) in &extras.bounded_links {
+            if index >= link_count {
+                return Err(PiperError::InvalidGraph {
+                    message: format!("bounded link {index} is outside the graph"),
+                });
+            }
+        }
+
+        // Producers of each link, in node order; a producer's rank is its
+        // `src` (input index) on that link.
+        let mut link_producers = vec![Vec::<usize>::new(); link_count];
+        for (index, stage) in stages.iter().enumerate() {
+            for &link in &stage.output_links {
+                link_producers[link].push(index);
+            }
+        }
+        let src_of = |node: usize, link: usize| -> u32 {
+            if let Some(&(_, _, side)) = src_overrides
+                .iter()
+                .find(|(producer, to, _)| *producer == node && *to == link)
+            {
+                return side;
+            }
+            link_producers[link]
+                .iter()
+                .position(|&producer| producer == node)
+                .unwrap_or(0) as u32
+        };
+        let link_producer_count = |link: usize| -> usize {
+            link_producers[link].len() + usize::from(link == input_link)
+        };
+        let mut node_extras: Vec<NodeExtra> = stages
+            .iter()
+            .enumerate()
+            .map(|(index, stage)| NodeExtra {
+                core_affinity: stage.options.core_affinity.clone(),
+                epoch_port: None,
+                out_srcs: stage
+                    .output_links
+                    .iter()
+                    .map(|&link| src_of(index, link))
+                    .collect(),
+                in_producers: link_producer_count(stage.input_link) as u64,
+                fanout: stage.options.fanout,
+                commutative: stage.options.commutative,
+                tag_access: stage.tag_access,
+            })
+            .collect();
+        let epochs_enabled = extras.epochs
+            || stages.iter().any(|stage| {
+                stage
+                    .stage
+                    .as_ref()
+                    .is_some_and(|stage| stage.epoch_hook().is_some())
+            });
+        if epochs_enabled {
+            if stages.iter().any(|stage| stage.external_index.is_some()) {
+                return Err(PiperError::InvalidGraph {
+                    message: "epoch mode does not support external nodes".to_string(),
+                });
+            }
+            #[cfg(feature = "feeder")]
+            if !feeder_links.is_empty() {
+                return Err(PiperError::InvalidGraph {
+                    message: "epoch mode does not support feeder links".to_string(),
+                });
+            }
+            for stage in &stages {
+                if link_producer_count(stage.input_link) == 0 {
+                    return Err(PiperError::InvalidGraph {
+                        message: format!(
+                            "epoch mode: node `{}` reads a link nothing writes to",
+                            stage.name
+                        ),
+                    });
+                }
+            }
+            for link in 0..link_count {
+                if link != output_link
+                    && !link_producers[link].is_empty()
+                    && !stages.iter().any(|stage| stage.input_link == link)
+                {
+                    return Err(PiperError::InvalidGraph {
+                        message: format!("epoch mode: link {link} is written to but never read"),
+                    });
+                }
+            }
+        }
+        let epoch_link_specs: Vec<epoch::EpochLinkSpec> = (0..link_count)
+            .map(|link| epoch::EpochLinkSpec {
+                producers: link_producer_count(link),
+                consumers: stages
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, stage)| (stage.input_link == link).then_some(index))
+                    .collect(),
+            })
+            .collect();
+        let epoch_node_outputs: Vec<Vec<usize>> =
+            stages.iter().map(|stage| stage.output_links.clone()).collect();
 
         let runtime_stages: Vec<_> = stages
             .into_iter()
@@ -3276,9 +3960,74 @@ where
             output_link,
         )?;
 
+        let epoch_rt = if epochs_enabled {
+            let hooks = runtime_stages
+                .iter()
+                .map(|stage| stage.stage.as_ref().and_then(|stage| stage.epoch_hook()))
+                .collect();
+            let rt = Arc::new(EpochRuntime::new(
+                extras.epoch_window.unwrap_or(64),
+                epoch_link_specs,
+                epoch_node_outputs,
+                hooks,
+                input_link,
+                output_link,
+                links[output_link].make_output(),
+                Arc::clone(&abort),
+                Arc::clone(&shutdown),
+            ));
+            for (index, stage) in runtime_stages.iter().enumerate() {
+                let out_link = stage.output_links[0];
+                let port = EpochPort {
+                    rt: Arc::clone(&rt),
+                    out_link,
+                    out_src: node_extras[index].out_srcs[0],
+                    in_producers: node_extras[index].in_producers,
+                    fanout: node_extras[index].fanout,
+                };
+                if rt.has_hook(index) {
+                    let stage_impl = stage.stage.as_ref().expect("hooked node is managed");
+                    let bound = stage_impl.bind_epoch(
+                        RuntimeNodeContext {
+                            output: links[out_link].make_output(),
+                            output_stats: Arc::clone(&links[out_link].stats),
+                            output_acquire: stage.output_acquire.clone(),
+                            shutdown: Arc::clone(&shutdown),
+                            abort: Arc::clone(&abort),
+                            internal_failure: internal_failure_sender.clone(),
+                            epoch: Some(port.clone()),
+                        },
+                        index,
+                        node_extras[index].commutative,
+                    );
+                    if let Err(failure) = bound {
+                        rt.release_all();
+                        return Err(node_failure_to_piper_error_for(
+                            &stage.name,
+                            stage.name.clone(),
+                            failure,
+                        ));
+                    }
+                }
+                node_extras[index].epoch_port = Some(port);
+            }
+            Some(rt)
+        } else {
+            None
+        };
+
+        let (worker_event_sender, worker_event_receiver) = channel::unbounded::<WorkerEvent<E>>();
+        let wake = worker_event_sender.clone();
         let supervisor_snapshot = Arc::clone(&snapshot);
         let supervisor_shutdown = Arc::clone(&shutdown);
         let supervisor_abort = Arc::clone(&abort);
+        let supervisor_extras = SupervisorExtras {
+            node_extras,
+            epoch: epoch_rt.clone(),
+            fixed_mode: extras.fixed_mode,
+            worker_event_sender,
+            worker_event_receiver,
+        };
         let (startup_ready_tx, startup_ready_rx) = channel::unbounded();
         let supervisor = thread::Builder::new()
             .name("piper-supervisor".to_string())
@@ -3296,16 +4045,25 @@ where
                     internal_failure_receiver,
                     csv_recorder,
                     startup_ready_tx,
+                    supervisor_extras,
                 )
             })
-            .map_err(|source| PiperError::SpawnFailed {
-                worker: "piper-supervisor".to_string(),
-                source,
+            .map_err(|source| {
+                if let Some(rt) = &epoch_rt {
+                    rt.release_all();
+                }
+                PiperError::SpawnFailed {
+                    worker: "piper-supervisor".to_string(),
+                    source,
+                }
             })?;
         if startup_ready_rx
             .recv_timeout(Duration::from_secs(10))
             .is_err()
         {
+            if let Some(rt) = &epoch_rt {
+                rt.release_all();
+            }
             return Err(PiperError::Internal {
                 worker: "piper-supervisor".to_string(),
                 message: "initial workers were not ready before startup completed".to_string(),
@@ -3330,7 +4088,50 @@ where
             supervisor: Some(supervisor),
             external_nodes,
             state_return_stage,
+            epoch: epoch_rt,
+            wake,
         })
+    }
+
+    /// Epoch mode: the sender that tags items and closes epochs. There is one
+    /// per pipeline; a second call fails. Plain `sender()` keeps working for
+    /// untagged items.
+    pub fn epoch_sender(&self) -> Result<EpochSender<In>, E> {
+        let rt = self.epoch.as_ref().ok_or_else(|| PiperError::InvalidGraph {
+            message: "epoch mode is not enabled (call enable_epochs() on the builder)".to_string(),
+        })?;
+        if !rt.take_sender_slot() {
+            return Err(PiperError::InvalidGraph {
+                message: "the epoch sender was already taken".to_string(),
+            });
+        }
+        Ok(EpochSender {
+            rt: Arc::clone(rt),
+            inner: self.sender.inner.clone(),
+            stats: Arc::clone(&self.sender.stats),
+            shutdown: Arc::clone(&self.shutdown),
+            epoch: 0,
+            seq: 0,
+            acquired: false,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Epoch mode: an ordered receiver on the pipeline output. Use one ordered
+    /// receiver and do not also drain the plain receiver.
+    pub fn epoch_receiver(&self) -> EpochReceiver<Out> {
+        EpochReceiver {
+            inner: self.receiver.inner.clone(),
+            stats: Arc::clone(&self.receiver.stats),
+            pending: Default::default(),
+            gate: epoch::EpochGateHandle::new(),
+            ready: Default::default(),
+        }
+    }
+
+    /// Epochs opened by the source and not yet complete at the output.
+    pub fn open_epochs(&self) -> usize {
+        self.epoch.as_ref().map_or(0, |rt| rt.open_epochs())
     }
 
     pub fn sender(&self) -> PiperSender<In> {
@@ -3343,10 +4144,12 @@ where
 
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
+        let _ = self.wake.send(WorkerEvent::Stopped);
     }
 
     pub fn abort(&self) {
         self.abort.store(true, Ordering::Release);
+        let _ = self.wake.send(WorkerEvent::Stopped);
     }
 
     pub fn get_telemetry(&self) -> PiperSnapshot {
@@ -3506,9 +4309,60 @@ where
         self.inner.take_external_node(token)
     }
 
+    pub fn epoch_sender(&self) -> Result<EpochSender<In>, E> {
+        self.inner.epoch_sender()
+    }
+
+    pub fn epoch_receiver(&self) -> EpochReceiver<Out> {
+        self.inner.epoch_receiver()
+    }
+
+    pub fn open_epochs(&self) -> usize {
+        self.inner.open_epochs()
+    }
+
     pub fn join(self) -> Result<Vec<State>, E> {
         self.inner.join_returned_states()
     }
+}
+
+fn bounded_link_kind<E>(capacity: usize, abort: &Arc<AtomicBool>) -> Result<LinkKind, E>
+where
+    E: Debug + Display + Send + 'static,
+{
+    if capacity == 0 {
+        return Err(PiperError::InvalidGraph {
+            message: "bounded link capacity must be at least 1".to_string(),
+        });
+    }
+    let (sender, receiver) = channel::bounded::<Message>(capacity);
+    Ok(LinkKind::Bounded {
+        sender: Some(sender),
+        receiver,
+        cancel: Arc::clone(abort),
+    })
+}
+
+#[derive(Clone)]
+struct NodeExtra {
+    core_affinity: Option<Arc<[usize]>>,
+    epoch_port: Option<EpochPort>,
+    out_srcs: Vec<u32>,
+    in_producers: u64,
+    fanout: u64,
+    commutative: bool,
+    tag_access: Option<TagAccess>,
+}
+
+struct SupervisorExtras<E>
+where
+    E: Debug + Display + Send + 'static,
+{
+    node_extras: Vec<NodeExtra>,
+    epoch: Option<Arc<EpochRuntime>>,
+    fixed_mode: bool,
+    worker_event_sender: channel::Sender<WorkerEvent<E>>,
+    worker_event_receiver: channel::Receiver<WorkerEvent<E>>,
 }
 
 impl<In, Out, State, E> PiperWithState<In, Out, State, E, true>
@@ -3546,6 +4400,41 @@ where
         },
         NodeFailure::Internal(message) => PiperError::Internal {
             worker: worker.to_string(),
+            message,
+        },
+        NodeFailure::Panic { message, epoch } => PiperError::NodePanicked {
+            node: worker.to_string(),
+            worker: worker.to_string(),
+            epoch,
+            message,
+        },
+        NodeFailure::Epoch { epoch, message } => PiperError::Epoch {
+            node: worker.to_string(),
+            epoch,
+            message,
+        },
+    }
+}
+
+fn node_failure_to_piper_error_for<E>(node: &str, worker: String, failure: NodeFailure<E>) -> PiperError<E>
+where
+    E: Debug + Display + Send + 'static,
+{
+    match failure {
+        NodeFailure::Init(error) => PiperError::UserInit { worker, error },
+        NodeFailure::Process(error) => PiperError::UserProcess { worker, error },
+        NodeFailure::Cleanup(error) => PiperError::UserCleanup { worker, error },
+        NodeFailure::Merge(error) => PiperError::UserMerge { worker, error },
+        NodeFailure::Internal(message) => PiperError::Internal { worker, message },
+        NodeFailure::Panic { message, epoch } => PiperError::NodePanicked {
+            node: node.to_string(),
+            worker,
+            epoch,
+            message,
+        },
+        NodeFailure::Epoch { epoch, message } => PiperError::Epoch {
+            node: node.to_string(),
+            epoch,
             message,
         },
     }
@@ -4251,11 +5140,21 @@ fn run_supervisor<E>(
     internal_failure_receiver: channel::Receiver<InternalFailure>,
     mut csv_recorder: Option<TelemetryLogRecorder>,
     startup_ready_tx: channel::Sender<()>,
+    extras: SupervisorExtras<E>,
 ) -> Result<SupervisorResult, E>
 where
     E: Debug + Display + Send + 'static,
 {
-    let (worker_event_sender, worker_event_receiver) = channel::unbounded::<WorkerEvent<E>>();
+    let SupervisorExtras {
+        node_extras,
+        epoch: epoch_rt,
+        fixed_mode,
+        worker_event_sender,
+        worker_event_receiver,
+    } = extras;
+    let mut first_event: Option<WorkerEvent<E>> = None;
+    let mut epoch_released = vec![false; stages.len()];
+    let mut marker_released = false;
     let mut workers = Vec::new();
     let mut active_by_node = vec![Vec::<usize>::new(); stages.len()];
     let mut parked = Vec::new();
@@ -4300,6 +5199,8 @@ where
                 &abort,
                 &internal_failure_sender,
                 &link_queue_lens,
+                &node_extras,
+                &epoch_rt,
                 &mut workers,
                 &mut active_by_node,
             )?;
@@ -4321,6 +5222,8 @@ where
                 &abort,
                 &internal_failure_sender,
                 &link_queue_lens,
+                &node_extras,
+                &epoch_rt,
                 &mut workers,
                 &mut active_by_node,
             )?;
@@ -4328,7 +5231,11 @@ where
         }
     }
 
-    let parked_target = parked_worker_target(&stages);
+    let parked_target = if fixed_mode {
+        0
+    } else {
+        parked_worker_target(&stages)
+    };
     for _ in 0..parked_target {
         let name = format!("piper-worker-{}", workers.len());
         let worker_id = spawn_worker(&mut workers, worker_event_sender.clone(), &name)?;
@@ -4354,7 +5261,9 @@ where
 
     loop {
         drain_worker_events(
+            first_event.take(),
             &worker_event_receiver,
+            &stages,
             &mut workers,
             &mut active_by_node,
             &mut parked,
@@ -4382,28 +5291,47 @@ where
                 }
                 supervisor_holds_links = false;
             }
+            // Epoch hooks hold output senders; drop them once their node has
+            // no workers left, so downstream links can terminate.
+            if let Some(rt) = &epoch_rt {
+                for node_index in 0..stages.len() {
+                    if !epoch_released[node_index] && active_by_node[node_index].is_empty() {
+                        rt.release_node(node_index);
+                        epoch_released[node_index] = true;
+                    }
+                }
+                if !marker_released
+                    && producer_nodes(&stages, output_link).all(|node| epoch_released[node])
+                {
+                    rt.release_marker();
+                    marker_released = true;
+                }
+            }
         }
 
-        let now = Instant::now();
-        let sample_elapsed = now
-            .duration_since(last_sample_at)
-            .max(Duration::from_micros(1));
-        last_sample_at = now;
-        sample_links(&links, sample_elapsed, &mut link_controls);
-        for (index, link) in links.iter().enumerate() {
-            link_queue_lens[index].store(link.queue_len().unwrap_or(0), Ordering::Relaxed);
+        if !fixed_mode {
+            let now = Instant::now();
+            let sample_elapsed = now
+                .duration_since(last_sample_at)
+                .max(Duration::from_micros(1));
+            last_sample_at = now;
+            sample_links(&links, sample_elapsed, &mut link_controls);
+            for (index, link) in links.iter().enumerate() {
+                link_queue_lens[index].store(link.queue_len().unwrap_or(0), Ordering::Relaxed);
+            }
+            collect_node_samples(
+                &workers,
+                &active_by_node,
+                &link_controls,
+                &stages,
+                &mut controls,
+                sample_elapsed,
+            );
+            update_desired_workers(&link_controls, &active_by_node, &stages, &mut controls);
         }
-        collect_node_samples(
-            &workers,
-            &active_by_node,
-            &link_controls,
-            &stages,
-            &mut controls,
-            sample_elapsed,
-        );
-        update_desired_workers(&link_controls, &active_by_node, &stages, &mut controls);
 
-        if !shutdown.load(Ordering::Acquire)
+        if !fixed_mode
+            && !shutdown.load(Ordering::Acquire)
             && !abort.load(Ordering::Acquire)
             && stored_failure.is_none()
             && pending_scale.is_none()
@@ -4436,6 +5364,8 @@ where
                             &abort,
                             &internal_failure_sender,
                             &link_queue_lens,
+                            &node_extras,
+                            &epoch_rt,
                             &mut workers,
                             &mut active_by_node,
                         )?;
@@ -4451,6 +5381,10 @@ where
                             parked.push(worker_id);
                         }
                     }
+                    // Scaling floor: never retire a node's last worker. A node
+                    // with an open epoch must keep a worker to finish it.
+                    ScaleOperation::Remove { node_index, .. }
+                        if active_by_node[node_index].len() <= 1 => {}
                     ScaleOperation::Remove {
                         node_index,
                         worker_id,
@@ -4519,7 +5453,42 @@ where
             break;
         }
 
-        thread::sleep(config.sample_interval);
+        if fixed_mode {
+            // No sampling: wait for a worker event (or a wake from
+            // shutdown/abort), with a timeout as a safety net.
+            first_event = worker_event_receiver
+                .recv_timeout(FIXED_MODE_IDLE_WAIT)
+                .ok();
+        } else {
+            thread::sleep(config.sample_interval);
+        }
+    }
+
+    if let Some(rt) = &epoch_rt {
+        rt.release_all();
+    }
+    let graceful = stored_failure.is_none() && !abort.load(Ordering::Acquire);
+    for stage in &stages {
+        let Some(stage_impl) = stage.stage.as_ref() else {
+            continue;
+        };
+        if !stage_impl.has_shared_state() {
+            continue;
+        }
+        if let Some(state) = stage_impl.take_shared_state() {
+            if !graceful {
+                continue;
+            }
+            if stage.return_state_on_exit {
+                returned_states.push(state);
+            } else if let Err(failure) = stage_impl.cleanup_box(state) {
+                stored_failure = Some(node_failure_to_piper_error_for(
+                    &stage.name,
+                    stage.name.clone(),
+                    failure,
+                ));
+            }
+        }
     }
 
     for worker_id in parked.drain(..) {
@@ -4571,7 +5540,7 @@ fn drain_internal_failures<E>(
     E: Debug + Display + Send + 'static,
 {
     while let Ok(failure) = receiver.try_recv() {
-        *stored_failure = Some(match failure {
+        let failure = match failure {
             InternalFailure::Internal { message } => PiperError::Internal {
                 worker: "piper-supervisor".to_string(),
                 message,
@@ -4587,10 +5556,22 @@ fn drain_internal_failures<E>(
                     message: format!("external node `{node}` reported an invalid error type"),
                 },
             },
-        });
+            InternalFailure::Node { node, failure } => match failure.downcast::<NodeFailure<E>>() {
+                Ok(failure) => {
+                    node_failure_to_piper_error_for(&node, format!("{node} (epoch release)"), *failure)
+                }
+                Err(_) => PiperError::Internal {
+                    worker: "piper-supervisor".to_string(),
+                    message: format!("node `{node}` reported an invalid failure type"),
+                },
+            },
+        };
+        *stored_failure = Some(failure);
         abort.store(true, Ordering::Release);
     }
 }
+
+const FIXED_MODE_IDLE_WAIT: Duration = Duration::from_millis(50);
 
 struct SupervisorResult {
     returned_states: Vec<Message>,
@@ -4661,6 +5642,8 @@ fn assign_worker<E>(
     abort: &Arc<AtomicBool>,
     internal_failure: &channel::Sender<InternalFailure>,
     link_queue_lens: &[Arc<AtomicUsize>],
+    node_extras: &[NodeExtra],
+    epoch_rt: &Option<Arc<EpochRuntime>>,
     workers: &mut [WorkerSlot<E>],
     active_by_node: &mut [Vec<usize>],
 ) -> Result<(), E>
@@ -4692,6 +5675,19 @@ where
             poll_interval: config.poll_interval,
             internal_failure: internal_failure.clone(),
             stats: Arc::clone(&workers[worker_id].stats),
+            epoch: match (epoch_rt, node_extras[node_index].tag_access) {
+                (Some(rt), Some(access)) => Some(BranchEpoch {
+                    rt: Arc::clone(rt),
+                    access,
+                    input_link: stage.input_link,
+                    in_producers: node_extras[node_index].in_producers,
+                    left_link,
+                    right_link,
+                    left_src: node_extras[node_index].out_srcs[0],
+                    right_src: node_extras[node_index].out_srcs[1],
+                }),
+                _ => None,
+            },
         };
         workers[worker_id].active_node = Some(node_index);
         workers[worker_id].retire = Some(retire);
@@ -4734,6 +5730,9 @@ where
         internal_failure: internal_failure.clone(),
         stats: Arc::clone(&workers[worker_id].stats),
         return_state_on_exit: stage.return_state_on_exit,
+        input_link: stage.input_link,
+        epoch_port: node_extras[node_index].epoch_port.clone(),
+        core_affinity: node_extras[node_index].core_affinity.clone(),
     };
     workers[worker_id].active_node = Some(node_index);
     workers[worker_id].retire = Some(retire);
@@ -4758,14 +5757,44 @@ fn worker_loop<E>(
     E: Debug + Display + Send + 'static,
 {
     while let Ok(command) = command_receiver.recv() {
-        match command {
+        // Safety net: a panic anywhere in an assignment fails the pipeline
+        // instead of killing the thread silently (which used to hang join()).
+        let (node_index, result) = match command {
             WorkerCommand::Run(assignment) => {
-                run_assignment(worker_id, &worker_name, assignment, &event_sender);
+                let node_index = assignment.node_index;
+                (
+                    node_index,
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_assignment(worker_id, &worker_name, assignment, &event_sender)
+                    })),
+                )
             }
             WorkerCommand::RunWeightedBranch(assignment) => {
-                run_weighted_branch_assignment(worker_id, &worker_name, assignment, &event_sender);
+                let node_index = assignment.node_index;
+                (
+                    node_index,
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_weighted_branch_assignment(
+                            worker_id,
+                            &worker_name,
+                            assignment,
+                            &event_sender,
+                        )
+                    })),
+                )
             }
             WorkerCommand::Stop => break,
+        };
+        if let Err(payload) = result {
+            let _ = event_sender.send(WorkerEvent::Failed {
+                worker_id,
+                node_index,
+                worker: worker_name.clone(),
+                failure: NodeFailure::Panic {
+                    message: panic_payload_to_string(payload),
+                    epoch: None,
+                },
+            });
         }
     }
     let _ = event_sender.send(WorkerEvent::Stopped);
@@ -4795,6 +5824,30 @@ fn run_assignment<E>(
             }
         },
     };
+
+    affinity::apply(assignment.core_affinity.as_deref());
+    let mut ctx = match assignment.stage.make_context(RuntimeNodeContext {
+        output: assignment.output.clone(),
+        output_stats: Arc::clone(&assignment.output_stats),
+        output_acquire: assignment.output_acquire.clone(),
+        shutdown: Arc::clone(&assignment.shutdown),
+        abort: Arc::clone(&assignment.abort),
+        internal_failure: assignment.internal_failure.clone(),
+        epoch: assignment.epoch_port.clone(),
+    }) {
+        Ok(ctx) => ctx,
+        Err(failure) => {
+            let _ = event_sender.send(WorkerEvent::Failed {
+                worker_id,
+                node_index,
+                worker: worker_name.to_string(),
+                failure,
+            });
+            return;
+        }
+    };
+    let epoch_rt = assignment.epoch_port.as_ref().map(|port| Arc::clone(&port.rt));
+    let input_link = assignment.input_link;
 
     let _ = event_sender.send(WorkerEvent::Started { worker_id });
 
@@ -4839,29 +5892,31 @@ fn run_assignment<E>(
                     .input_stats
                     .drains
                     .fetch_add(1, Ordering::Relaxed);
-                let ctx = RuntimeNodeContext {
-                    output: assignment.output.clone(),
-                    output_stats: Arc::clone(&assignment.output_stats),
-                    output_acquire: assignment.output_acquire.clone(),
-                    shutdown: Arc::clone(&assignment.shutdown),
-                    abort: Arc::clone(&assignment.abort),
-                    internal_failure: assignment.internal_failure.clone(),
-                };
                 let process_started = Instant::now();
-                let result = assignment.stage.process_box(state.as_mut(), input, ctx);
+                let result = assignment
+                    .stage
+                    .process_box(state.as_mut(), input, ctx.as_mut());
+                match result {
+                    Ok(None) => {}
+                    Ok(Some(epoch)) => {
+                        if let Some(rt) = &epoch_rt {
+                            rt.finish(input_link, epoch);
+                        }
+                    }
+                    Err(failure) => {
+                        let _ = event_sender.send(WorkerEvent::Failed {
+                            worker_id,
+                            node_index,
+                            worker: worker_name.to_string(),
+                            failure,
+                        });
+                        return;
+                    }
+                }
                 assignment.stats.process_nanos.fetch_add(
                     duration_nanos_u64(process_started.elapsed()),
                     Ordering::Relaxed,
                 );
-                if let Err(failure) = result {
-                    let _ = event_sender.send(WorkerEvent::Failed {
-                        worker_id,
-                        node_index,
-                        worker: worker_name.to_string(),
-                        failure,
-                    });
-                    return;
-                }
                 assignment
                     .stats
                     .processed_items
@@ -4898,9 +5953,12 @@ fn run_assignment<E>(
         }
     }
 
+    drop(ctx);
     match exit {
         WorkerExit::Abort => {}
-        WorkerExit::Graceful if assignment.return_state_on_exit => {
+        WorkerExit::Graceful
+            if assignment.return_state_on_exit && !assignment.stage.has_shared_state() =>
+        {
             let _ = event_sender.send(WorkerEvent::Parked {
                 worker_id,
                 node_index,
@@ -4993,6 +6051,7 @@ fn run_weighted_branch_assignment<E>(
     E: Debug + Display + Send + 'static,
 {
     let node_index = assignment.node_index;
+    affinity::apply(None);
     let _ = event_sender.send(WorkerEvent::Started { worker_id });
     let mut last_controller_sample =
         Instant::now() - assignment.sample_interval - Duration::from_micros(1);
@@ -5039,7 +6098,35 @@ fn run_weighted_branch_assignment<E>(
                     (&assignment.right_output, &assignment.right_output_stats)
                 };
 
-                match output.send(message) {
+                let mut message = message;
+                let mut finished_epoch = None;
+                if let Some(branch) = &assignment.epoch {
+                    if let Some((tag, src)) = (branch.access.read)(&*message) {
+                        let (link, out_src) = if route_left {
+                            (branch.left_link, branch.left_src)
+                        } else {
+                            (branch.right_link, branch.right_src)
+                        };
+                        let seq = epoch::derive_seq(tag.seq, 0, 1, branch.in_producers, src)
+                            .unwrap_or(tag.seq);
+                        (branch.access.write)(
+                            &mut *message,
+                            Tag {
+                                epoch: tag.epoch,
+                                seq,
+                            },
+                            out_src,
+                        );
+                        branch.rt.add_item(link, tag.epoch);
+                        finished_epoch = Some(tag.epoch);
+                    }
+                }
+
+                let sent = output.send(message);
+                if let (Some(branch), Some(epoch)) = (&assignment.epoch, finished_epoch) {
+                    branch.rt.finish(branch.input_link, epoch);
+                }
+                match sent {
                     Ok(()) => {
                         output_stats.arrivals.fetch_add(1, Ordering::Relaxed);
                         assignment
@@ -5092,7 +6179,9 @@ fn run_weighted_branch_assignment<E>(
 
 #[allow(clippy::too_many_arguments)]
 fn drain_worker_events<E>(
+    first: Option<WorkerEvent<E>>,
     receiver: &channel::Receiver<WorkerEvent<E>>,
+    stages: &[RuntimeNode<E>],
     workers: &mut [WorkerSlot<E>],
     active_by_node: &mut [Vec<usize>],
     parked: &mut Vec<usize>,
@@ -5104,7 +6193,8 @@ fn drain_worker_events<E>(
 ) where
     E: Debug + Display + Send + 'static,
 {
-    while let Ok(event) = receiver.try_recv() {
+    let mut first = first;
+    while let Some(event) = first.take().or_else(|| receiver.try_recv().ok()) {
         match event {
             WorkerEvent::Started { worker_id, .. } => {
                 if matches!(
@@ -5238,13 +6328,11 @@ fn drain_worker_events<E>(
                     *pending_scale = None;
                 }
                 abort.store(true, Ordering::Release);
-                *stored_failure = Some(match failure {
-                    NodeFailure::Init(error) => PiperError::UserInit { worker, error },
-                    NodeFailure::Process(error) => PiperError::UserProcess { worker, error },
-                    NodeFailure::Cleanup(error) => PiperError::UserCleanup { worker, error },
-                    NodeFailure::Merge(error) => PiperError::UserMerge { worker, error },
-                    NodeFailure::Internal(message) => PiperError::Internal { worker, message },
-                });
+                let node = stages
+                    .get(node_index)
+                    .map(|stage| stage.name.as_str())
+                    .unwrap_or("unknown");
+                *stored_failure = Some(node_failure_to_piper_error_for(node, worker, failure));
             }
             WorkerEvent::Stopped => {}
         }
