@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 mod affinity;
+mod cputime;
+mod flow;
 pub mod channel;
 mod message;
 use message::Message;
@@ -1958,6 +1960,11 @@ enum LinkSenderInner {
 }
 
 impl LinkSender {
+    /// Whether a send can be held up by a full link.
+    fn can_block(&self) -> bool {
+        !matches!(self.inner, LinkSenderInner::Standard(_))
+    }
+
     fn send(&self, message: Message) -> std::result::Result<(), ()> {
         match &self.inner {
             LinkSenderInner::Standard(sender) => sender.send(message).map_err(|_| ()),
@@ -2537,6 +2544,7 @@ where
 struct GraphExtras {
     bounded_links: Vec<(usize, usize)>,
     fixed_mode: bool,
+    flow_scaling: bool,
     epochs: bool,
     epoch_window: Option<usize>,
     /// `(from_link, zip_link, input index)`: the producer of `from_link`
@@ -2808,6 +2816,23 @@ where
     /// `scalable_threads(initial, _)`'s initial, or 1).
     pub fn fixed_mode(&mut self) -> &mut Self {
         self.extras.fixed_mode = true;
+        self
+    }
+
+    /// Flow scaling (experimental, opt-in): no anchors are needed. Every node
+    /// without `fixed_threads` scales, and worker counts for the whole graph
+    /// are worked out together from each node's measured rate per worker and
+    /// outputs per input. The budget is processor time (one core's worth per
+    /// core), so a node that mostly waits can be given many threads; the
+    /// worker cap (`PiperConfig::global_worker_cap`, by default 16 per core
+    /// in this mode) is only a safety limit.
+    ///
+    /// `fixed_threads`, `max_threads` and `initial_threads` are kept. An
+    /// `anchor(..)` marker has no effect in this mode. Processor time is
+    /// measured on unix; elsewhere every node is treated as computing all of
+    /// its time, so a waiting node gets no more threads than there are cores.
+    pub fn flow_scaling(&mut self) -> &mut Self {
+        self.extras.flow_scaling = true;
         self
     }
 
@@ -3403,8 +3428,20 @@ impl RetireControl {
 
 #[derive(Default)]
 struct WorkerStats {
+    /// Wall time spent on items, without time held up by a full output link.
     process_nanos: AtomicU64,
     wait_nanos: AtomicU64,
+    /// Wall time held up sending into a full bounded output link.
+    blocked_nanos: AtomicU64,
+    /// Processor time the worker thread used (processing and waiting alike).
+    /// Published less often than the counters above, so it comes with the
+    /// items of the same stretch.
+    cpu_nanos: AtomicU64,
+    cpu_items: AtomicU64,
+    /// One run of items measured on both clocks since the last collection:
+    /// nanoseconds per item the worker was off the processors while working
+    /// on them, plus one (zero means no sample).
+    off_cpu_sample: AtomicU64,
     processed_items: AtomicU64,
     /// Bumped by the supervisor each time it collects these stats, so the
     /// worker publishes what it has before the next collection.
@@ -3415,6 +3452,10 @@ impl WorkerStats {
     fn reset(&self) {
         self.process_nanos.store(0, Ordering::Relaxed);
         self.wait_nanos.store(0, Ordering::Relaxed);
+        self.blocked_nanos.store(0, Ordering::Relaxed);
+        self.cpu_nanos.store(0, Ordering::Relaxed);
+        self.cpu_items.store(0, Ordering::Relaxed);
+        self.off_cpu_sample.store(0, Ordering::Relaxed);
         self.processed_items.store(0, Ordering::Relaxed);
     }
 }
@@ -3456,6 +3497,21 @@ struct NodeControl {
     desired_workers: usize,
     backlog_seconds: f64,
     last_sample_processed: u64,
+    last_sample_cpu_nanos: u64,
+    last_sample_cpu_items: u64,
+    /// This sample's per-worker measurements of time off the processors per
+    /// item, in nanoseconds.
+    off_cpu_samples: Vec<u64>,
+    /// Time the node's workers were occupied (not waiting for input, not held
+    /// up by a full output link) and the items they finished, both as
+    /// decaying sums. Their ratio is the time a worker is taken up per item,
+    /// and unlike `service_time_ewma` it also counts items still in progress,
+    /// such as those of workers queueing for a lock.
+    occupied_nanos: f64,
+    occupied_items: f64,
+    /// The last ratio of the two that was backed by at least one item, in
+    /// seconds; zero until there is one. Kept while the node is idle.
+    occupied_service_secs: f64,
     scaling_state: NodeScalingState,
     settling: bool,
     settle_samples: u32,
@@ -3469,6 +3525,9 @@ struct NodeControl {
 struct NodeSample {
     process_nanos: u64,
     wait_nanos: u64,
+    blocked_nanos: u64,
+    cpu_nanos: u64,
+    cpu_items: u64,
     processed_items: u64,
 }
 
@@ -3476,6 +3535,8 @@ struct NodeSample {
 struct LinkControl {
     last_arrivals: u64,
     last_drains: u64,
+    /// Arrivals during the last sample.
+    delta_arrivals: u64,
     len: usize,
     previous_len: usize,
     smoothed_len: f64,
@@ -3490,6 +3551,7 @@ impl Default for LinkControl {
         Self {
             last_arrivals: 0,
             last_drains: 0,
+            delta_arrivals: 0,
             len: 0,
             previous_len: 0,
             smoothed_len: 0.0,
@@ -3579,6 +3641,12 @@ where
             desired_workers: 1,
             backlog_seconds: 0.0,
             last_sample_processed: 0,
+            last_sample_cpu_nanos: 0,
+            last_sample_cpu_items: 0,
+            off_cpu_samples: Vec::new(),
+            occupied_nanos: 0.0,
+            occupied_items: 0.0,
+            occupied_service_secs: 0.0,
             scaling_state: NodeScalingState::Eligible,
             settling: false,
             settle_samples: 0,
@@ -3590,13 +3658,21 @@ where
         .collect()
 }
 
-fn resolve_global_worker_cap(configured: Option<usize>, node_count: usize, required_base: usize) -> usize {
+fn resolve_global_worker_cap(
+    configured: Option<usize>,
+    node_count: usize,
+    required_base: usize,
+    flow_scaling: bool,
+) -> usize {
     let available = thread::available_parallelism()
         .map(|value| value.get())
         .unwrap_or(1)
         .max(1);
+    // Flow scaling budgets processor time, so its thread cap is only a
+    // safety limit and leaves room for nodes that mostly wait.
+    let per_core = if flow_scaling { FLOW_THREADS_PER_CORE } else { 2 };
     configured
-        .unwrap_or_else(|| available.saturating_mul(2).max(node_count))
+        .unwrap_or_else(|| available.saturating_mul(per_core).max(node_count))
         .max(node_count)
         .max(required_base)
 }
@@ -4014,8 +4090,13 @@ where
             .into_iter()
             .enumerate()
             .map(|(index, stage)| {
-                let thread_policy =
-                    resolve_thread_policy(stage.is_anchor, stage.thread_hints)?;
+                // Under flow scaling an anchor marker by itself changes
+                // nothing: the node scales like any other. Explicit thread
+                // hints on it still apply.
+                let thread_policy = resolve_thread_policy(
+                    stage.is_anchor && !(extras.flow_scaling && !extras.fixed_mode),
+                    stage.thread_hints,
+                )?;
                 let is_external = stage.external_index.is_some();
                 Ok(RuntimeNode {
                     name: stage.name,
@@ -4058,6 +4139,7 @@ where
             config.global_worker_cap,
             runtime_stages.len(),
             required_base,
+            extras.flow_scaling && !extras.fixed_mode,
         );
 
         let snapshot = Arc::new(RwLock::new(PiperSnapshot {
@@ -4196,6 +4278,7 @@ where
             node_extras,
             epoch: epoch_rt.clone(),
             fixed_mode: extras.fixed_mode,
+            flow_scaling: extras.flow_scaling,
             worker_event_sender,
             worker_event_receiver,
         };
@@ -4532,6 +4615,7 @@ where
     node_extras: Vec<NodeExtra>,
     epoch: Option<Arc<EpochRuntime>>,
     fixed_mode: bool,
+    flow_scaling: bool,
     worker_event_sender: channel::Sender<WorkerEvent<E>>,
     worker_event_receiver: channel::Receiver<WorkerEvent<E>>,
 }
@@ -5320,6 +5404,7 @@ where
         node_extras,
         epoch: epoch_rt,
         fixed_mode,
+        flow_scaling,
         worker_event_sender,
         worker_event_receiver,
     } = extras;
@@ -5335,8 +5420,26 @@ where
         .collect();
     let mut controls = build_node_controls(&stages);
     let required_base = required_base_workers(&stages);
-    let global_worker_cap =
-        resolve_global_worker_cap(config.global_worker_cap, stages.len(), required_base);
+    let flow_scaling = flow_scaling && !fixed_mode;
+    let global_worker_cap = resolve_global_worker_cap(
+        config.global_worker_cap,
+        stages.len(),
+        required_base,
+        flow_scaling,
+    );
+    let flow_topology = flow::Topology::new(
+        &stages
+            .iter()
+            .map(|stage| (stage.input_link, stage.output_links.clone()))
+            .collect::<Vec<_>>(),
+        links.len(),
+        output_link,
+    );
+    let mut flow_state = flow::State::new(stages.len(), links.len());
+    let flow_cpu_budget = thread::available_parallelism()
+        .map(|value| value.get())
+        .unwrap_or(1) as f64
+        * FLOW_CPU_BUDGET_PER_CORE;
     let mut pending_scale = None;
     let mut stored_failure = None;
     let mut returned_states = Vec::new();
@@ -5440,6 +5543,7 @@ where
             &mut parked,
             &mut controls,
             &mut pending_scale,
+            &shutdown,
             &abort,
             &mut stored_failure,
             &mut returned_states,
@@ -5499,6 +5603,18 @@ where
                 sample_elapsed,
             );
             update_desired_workers(&link_controls, &active_by_node, &stages, &mut controls);
+            if flow_scaling {
+                update_flow_targets(
+                    &flow_topology,
+                    &mut flow_state,
+                    &link_controls,
+                    &active_by_node,
+                    &mut controls,
+                    flow_cpu_budget,
+                    global_worker_cap,
+                    now,
+                );
+            }
         }
 
         if !fixed_mode
@@ -5507,15 +5623,62 @@ where
             && stored_failure.is_none()
             && pending_scale.is_none()
         {
-            if let Some(operation) = choose_scale_operation(
-                &link_controls,
-                &active_by_node,
-                &mut controls,
-                &stages,
-                output_link,
-                global_worker_cap,
-            ) {
+            let operation = if flow_scaling {
+                choose_flow_operation(
+                    &active_by_node,
+                    &controls,
+                    &mut flow_state,
+                    global_worker_cap,
+                    Instant::now(),
+                )
+            } else {
+                choose_scale_operation(
+                    &link_controls,
+                    &active_by_node,
+                    &mut controls,
+                    &stages,
+                    output_link,
+                    global_worker_cap,
+                )
+            };
+            if let Some(operation) = operation {
                 match operation {
+                    ScaleOperation::AddMany { node_index, count } => {
+                        let before = active_by_node[node_index].len();
+                        for _ in 0..count {
+                            let worker_id = match parked.pop() {
+                                Some(worker_id) => worker_id,
+                                None => {
+                                    let name = format!("piper-worker-{}", workers.len());
+                                    spawn_worker(&mut workers, worker_event_sender.clone(), &name)?
+                                }
+                            };
+                            assign_worker(
+                                worker_id,
+                                node_index,
+                                &stages,
+                                &links,
+                                &config,
+                                input_link,
+                                &shutdown,
+                                &abort,
+                                &internal_failure_sender,
+                                &link_queue_lens,
+                                &node_extras,
+                                &epoch_rt,
+                                &mut workers,
+                                &mut active_by_node,
+                            )?;
+                        }
+                        flow_state.workers_added(
+                            node_index,
+                            before,
+                            occupied_service_secs(&controls[node_index]),
+                            Instant::now(),
+                        );
+                        record_node_operation(&mut controls, node_index, ScaleDirection::Add);
+                        mark_node_settling(&mut controls, node_index);
+                    }
                     ScaleOperation::Add { node_index } => {
                         let worker_id = match parked.pop() {
                             Some(worker_id) => worker_id,
@@ -5996,19 +6159,41 @@ struct WorkTiming<'a> {
     run_len: u64,
     /// `stats.collections` when the last span was closed.
     collections: u64,
+    /// Thread processor time already published.
+    cpu_mark: u64,
+    /// Spans closed so far, up to `EAGER_CPU_SPANS`.
+    spans: u8,
+    /// Items since the processor time was last published.
+    cpu_items: u64,
+    /// Thread processor time at the start of the current run, when this run
+    /// is the one being measured on both clocks.
+    sample_start: Option<u64>,
+    /// Whether sends into the node's output can be held up by a full link.
+    output_can_block: bool,
 }
 
 impl<'a> WorkTiming<'a> {
     const MAX_RUN_LEN: u64 = 16;
     const TARGET_SPAN_NANOS: u64 = 8_000;
+    /// A new worker publishes its processor time with each of its first
+    /// spans, so the supervisor's first sample of it has both clocks.
+    const EAGER_CPU_SPANS: u8 = 4;
 
-    fn new(stats: &'a WorkerStats) -> Self {
+    fn new(stats: &'a WorkerStats, output_can_block: bool) -> Self {
+        // Blocked-send time from an earlier assignment on this thread is not
+        // this assignment's.
+        let _ = channel::take_blocked_send_nanos();
         Self {
             stats,
             mark: Instant::now(),
             items: 0,
             run_len: 1,
             collections: stats.collections.load(Ordering::Relaxed),
+            cpu_mark: cputime::thread_nanos().unwrap_or(0),
+            spans: 0,
+            cpu_items: 0,
+            sample_start: None,
+            output_can_block,
         }
     }
 
@@ -6026,15 +6211,65 @@ impl<'a> WorkTiming<'a> {
     fn close_work(&mut self) {
         let now = Instant::now();
         let nanos = duration_nanos_u64(now.duration_since(self.mark));
+        // Time held up by a full output link is not work: the node could have
+        // gone faster had the link had room.
+        let nanos = if self.output_can_block {
+            let blocked = channel::take_blocked_send_nanos().min(nanos);
+            if blocked > 0 {
+                self.stats.blocked_nanos.fetch_add(blocked, Ordering::Relaxed);
+            }
+            nanos - blocked
+        } else {
+            nanos
+        };
+        if let Some(start) = self.sample_start.take() {
+            if let Some(cpu) = cputime::thread_nanos() {
+                let off_cpu = nanos.saturating_sub(cpu.saturating_sub(start)) / self.items;
+                self.stats
+                    .off_cpu_sample
+                    .store(off_cpu.saturating_add(1), Ordering::Relaxed);
+            }
+        }
         self.stats.process_nanos.fetch_add(nanos, Ordering::Relaxed);
         self.stats
             .processed_items
             .fetch_add(self.items, Ordering::Relaxed);
+        self.cpu_items += self.items;
         let per_item = (nanos / self.items).max(1);
         self.run_len = (Self::TARGET_SPAN_NANOS / per_item).clamp(1, Self::MAX_RUN_LEN);
         self.items = 0;
         self.mark = now;
-        self.collections = self.stats.collections.load(Ordering::Relaxed);
+        self.sync_collection();
+    }
+
+    /// Once per supervisor collection: publishes the thread's processor time.
+    /// Reading that clock is a system call, so it is not done per run.
+    #[inline]
+    fn sync_collection(&mut self) {
+        let collections = self.stats.collections.load(Ordering::Relaxed);
+        if collections != self.collections {
+            self.collections = collections;
+            self.publish_cpu();
+        } else if self.spans < Self::EAGER_CPU_SPANS {
+            self.spans += 1;
+            self.publish_cpu();
+        }
+    }
+
+    fn publish_cpu(&mut self) {
+        if let Some(cpu) = cputime::thread_nanos() {
+            self.stats
+                .cpu_nanos
+                .fetch_add(cpu.saturating_sub(self.cpu_mark), Ordering::Relaxed);
+            self.stats
+                .cpu_items
+                .fetch_add(self.cpu_items, Ordering::Relaxed);
+            self.cpu_mark = cpu;
+            self.cpu_items = 0;
+            // A run starts where this is called from, so it can be the one
+            // measured on both clocks.
+            self.sample_start = Some(cpu);
+        }
     }
 
     /// Call before blocking for an item (and before leaving the loop).
@@ -6042,6 +6277,8 @@ impl<'a> WorkTiming<'a> {
     fn before_wait(&mut self) {
         if self.items > 0 {
             self.close_work();
+        } else {
+            self.sample_start = None;
         }
     }
 
@@ -6054,6 +6291,13 @@ impl<'a> WorkTiming<'a> {
             Ordering::Relaxed,
         );
         self.mark = now;
+        self.sync_collection();
+    }
+
+    /// Call when the assignment ends.
+    fn finish(&mut self) {
+        self.before_wait();
+        self.publish_cpu();
     }
 }
 
@@ -6109,7 +6353,7 @@ fn run_assignment<E>(
     let _ = event_sender.send(WorkerEvent::Started { worker_id });
 
     let mut exit = WorkerExit::Graceful;
-    let mut timing = WorkTiming::new(&assignment.stats);
+    let mut timing = WorkTiming::new(&assignment.stats, assignment.output.can_block());
 
     loop {
         if assignment.abort.load(Ordering::Acquire) {
@@ -6117,22 +6361,26 @@ fn run_assignment<E>(
             break;
         }
 
-        if let Err(failure) = drain_merge_requests(
-            worker_id,
-            node_index,
-            assignment.stage.as_ref(),
-            state.as_mut(),
-            &assignment.merge_pending,
-            &assignment.merge_requests,
-            event_sender,
-        ) {
-            let _ = event_sender.send(WorkerEvent::Failed {
+        // Checked for every item, so only a read here: the flag is set after
+        // its request was sent, and the drain clears it before reading them.
+        if assignment.merge_pending.load(Ordering::Acquire) {
+            if let Err(failure) = drain_merge_requests(
                 worker_id,
                 node_index,
-                worker: worker_name.to_string(),
-                failure,
-            });
-            return;
+                assignment.stage.as_ref(),
+                state.as_mut(),
+                &assignment.merge_pending,
+                &assignment.merge_requests,
+                event_sender,
+            ) {
+                let _ = event_sender.send(WorkerEvent::Failed {
+                    worker_id,
+                    node_index,
+                    worker: worker_name.to_string(),
+                    failure,
+                });
+                return;
+            }
         }
 
         if let Some(retire) = assignment.retire.take_request() {
@@ -6200,7 +6448,30 @@ fn run_assignment<E>(
         }
         timing.item_done();
     }
-    timing.before_wait();
+    timing.finish();
+
+    // A state handed over by a retiring worker may have arrived after the
+    // last look at the top of the loop. Take it in before this worker's own
+    // state is returned or cleaned up, or it would be lost.
+    if matches!(exit, WorkerExit::Graceful) {
+        if let Err(failure) = drain_merge_requests(
+            worker_id,
+            node_index,
+            assignment.stage.as_ref(),
+            state.as_mut(),
+            &assignment.merge_pending,
+            &assignment.merge_requests,
+            event_sender,
+        ) {
+            let _ = event_sender.send(WorkerEvent::Failed {
+                worker_id,
+                node_index,
+                worker: worker_name.to_string(),
+                failure,
+            });
+            return;
+        }
+    }
 
     drop(ctx);
     match exit {
@@ -6264,9 +6535,7 @@ fn drain_merge_requests<E>(
 where
     E: Debug + Display + Send + 'static,
 {
-    if !merge_pending.swap(false, Ordering::AcqRel) {
-        return Ok(());
-    }
+    merge_pending.store(false, Ordering::Release);
 
     loop {
         let request = match merge_requests.try_recv() {
@@ -6435,6 +6704,7 @@ fn drain_worker_events<E>(
     parked: &mut Vec<usize>,
     controls: &mut [NodeControl],
     pending_scale: &mut Option<PendingScale>,
+    shutdown: &Arc<AtomicBool>,
     abort: &Arc<AtomicBool>,
     stored_failure: &mut Option<PiperError<E>>,
     returned_states: &mut Vec<BoxedAny>,
@@ -6500,6 +6770,35 @@ fn drain_worker_events<E>(
                             });
                             continue;
                         };
+                        // Once shutdown is under way the target may leave
+                        // before it sees a merge request, or be gone already.
+                        // The state is then finished here: kept with the
+                        // returned states where states are returned, cleaned
+                        // up otherwise.
+                        if shutdown.load(Ordering::Acquire)
+                            || workers[*target_worker_id].merge_sender.is_none()
+                        {
+                            // A worker that retired sent its state before
+                            // it reported in. One that left because of the
+                            // shutdown instead has dealt with its own state,
+                            // and its end of the channel is gone.
+                            if let Ok(state) = receiver.recv() {
+                                let stage = &stages[*node_index];
+                                if stage.return_state_on_exit {
+                                    returned_states.push(state);
+                                } else if let Some(stage_impl) = stage.stage.as_ref() {
+                                    if let Err(failure) = stage_impl.cleanup_box(state) {
+                                        abort.store(true, Ordering::Release);
+                                        *stored_failure = Some(node_failure_to_piper_error(
+                                            "piper-supervisor",
+                                            failure,
+                                        ));
+                                    }
+                                }
+                            }
+                            *pending_scale = None;
+                            continue;
+                        }
                         let Some(sender) = workers[*target_worker_id].merge_sender.as_ref() else {
                             abort.store(true, Ordering::Release);
                             *stored_failure = Some(PiperError::Internal {
@@ -6638,6 +6937,9 @@ const STABLE_RATE_RATIO: f64 = 0.12;
 const FAST_RATE_RATIO: f64 = 0.45;
 const RUNAWAY_RATE_RATIO: f64 = 0.85;
 const SETTLE_SAMPLES: u32 = 2;
+/// Share of the occupied-time sums kept from one sample to the next.
+const OCCUPIED_KEEP: f64 = 0.7;
+const SETTLE_IDLE_SAMPLES: u32 = 20;
 const DEFAULT_BACKLOG_DRAIN_SECS: f64 = 1.0;
 
 fn sample_links(links: &[Link], elapsed: Duration, controls: &mut [LinkControl]) {
@@ -6655,6 +6957,7 @@ fn sample_links(links: &[Link], elapsed: Duration, controls: &mut [LinkControl])
 
         controls[index].last_arrivals = arrivals;
         controls[index].last_drains = drains;
+        controls[index].delta_arrivals = delta_arrivals;
         controls[index].previous_len = previous_len;
         controls[index].len = len;
         controls[index].arrival_rate =
@@ -6739,23 +7042,47 @@ fn collect_node_samples<E>(
     let now = Instant::now();
     for (node_index, worker_ids) in active_by_node.iter().enumerate() {
         let mut sample = NodeSample::default();
+        controls[node_index].off_cpu_samples.clear();
         for worker_id in worker_ids {
             let stats = &workers[*worker_id].stats;
+            match stats.off_cpu_sample.swap(0, Ordering::Relaxed) {
+                0 => {}
+                sampled => controls[node_index].off_cpu_samples.push(sampled - 1),
+            }
             sample.process_nanos += stats.process_nanos.swap(0, Ordering::Relaxed);
             sample.wait_nanos += stats.wait_nanos.swap(0, Ordering::Relaxed);
+            sample.blocked_nanos += stats.blocked_nanos.swap(0, Ordering::Relaxed);
+            sample.cpu_nanos += stats.cpu_nanos.swap(0, Ordering::Relaxed);
+            sample.cpu_items += stats.cpu_items.swap(0, Ordering::Relaxed);
             sample.processed_items += stats.processed_items.swap(0, Ordering::Relaxed);
             stats.collections.fetch_add(1, Ordering::Relaxed);
         }
 
         let control = &mut controls[node_index];
         control.last_sample_processed = sample.processed_items;
+        control.last_sample_cpu_nanos = sample.cpu_nanos;
+        control.last_sample_cpu_items = sample.cpu_items;
+        if !control.settling {
+            let window = worker_ids.len() as f64 * duration_nanos_u64(sample_elapsed) as f64;
+            let idle = sample.wait_nanos.saturating_add(sample.blocked_nanos) as f64;
+            control.occupied_nanos = control.occupied_nanos * OCCUPIED_KEEP + (window - idle);
+            control.occupied_items =
+                control.occupied_items * OCCUPIED_KEEP + sample.processed_items as f64;
+            if control.occupied_items >= 1.0 && control.occupied_nanos > 0.0 {
+                control.occupied_service_secs =
+                    control.occupied_nanos / control.occupied_items / 1e9;
+            }
+        }
         control.processed_count = control
             .processed_count
             .saturating_add(sample.processed_items);
 
-        let total_nanos = sample.process_nanos.saturating_add(sample.wait_nanos);
+        // A worker held up by a full output link is still occupied, so that
+        // time counts as busy; it is only kept out of the service time.
+        let occupied_nanos = sample.process_nanos.saturating_add(sample.blocked_nanos);
+        let total_nanos = occupied_nanos.saturating_add(sample.wait_nanos);
         if total_nanos > 0 {
-            control.busy_ratio = sample.process_nanos as f64 / total_nanos as f64;
+            control.busy_ratio = occupied_nanos as f64 / total_nanos as f64;
         }
 
         if sample.processed_items > 0 && sample.process_nanos > 0 {
@@ -6768,7 +7095,11 @@ fn collect_node_samples<E>(
         if control.settling {
             control.settle_samples = control.settle_samples.saturating_add(1);
             control.settle_observed_work |= sample.processed_items > 0;
-            if control.settle_samples >= SETTLE_SAMPLES && control.settle_observed_work {
+            // A node that has had nothing to do since the change counts as
+            // settled after a while, or it could never give workers back.
+            if control.settle_samples >= SETTLE_SAMPLES
+                && (control.settle_observed_work || control.settle_samples >= SETTLE_IDLE_SAMPLES)
+            {
                 control.settling = false;
                 control.scaling_state = NodeScalingState::Eligible;
             }
@@ -6785,10 +7116,7 @@ fn collect_node_samples<E>(
             let underutilized = control.backlog_seconds <= policy.low_queue_seconds
                 && control.busy_ratio < policy.underutilized_busy_ratio;
             if underutilized {
-                let entry = control.scale_down_eligible_since.get_or_insert(now);
-                if now.duration_since(*entry) < policy.scale_down_after {
-                    let _ = sample_elapsed;
-                }
+                control.scale_down_eligible_since.get_or_insert(now);
             } else {
                 control.scale_down_eligible_since = None;
             }
@@ -6863,6 +7191,12 @@ enum ScaleOperation {
     Add {
         node_index: usize,
     },
+    /// Flow scaling: several workers at once, without waiting for each to
+    /// report that it started.
+    AddMany {
+        node_index: usize,
+        count: usize,
+    },
     Remove {
         node_index: usize,
         worker_id: Option<usize>,
@@ -6914,6 +7248,210 @@ where
     }
 
     choose_scale_down_operation(links, active_by_node, controls, nodes, output_link)
+}
+
+/// Threads per core allowed by default under flow scaling.
+const FLOW_THREADS_PER_CORE: usize = 16;
+/// Processor time flow scaling may plan for, per core. Measured at 1.2: 1%
+/// more throughput for 14% more worker-seconds.
+const FLOW_CPU_BUDGET_PER_CORE: f64 = 1.0;
+/// How busy flow scaling aims to keep workers when processors are not the
+/// limit. Lower buys latency with workers: on a paced load with a threefold
+/// step, 0.5 held the 99th percentile at 0.3 ms for 18% more worker-seconds
+/// than 0.7, which let it reach 3 to 8 ms.
+const FLOW_TARGET_UTILIZATION: f64 = 0.7;
+/// Flow scaling never gives a second worker to a node faster than this. Zero:
+/// in measurement even nodes of a quarter microsecond per item gained from a
+/// second worker (a four-node chain of them ran 8% faster at two workers
+/// each), and the processor budget already keeps their counts low.
+const FLOW_MIN_SCALE_SERVICE: Duration = Duration::ZERO;
+/// Most workers flow scaling adds to one node in one tick.
+const FLOW_MAX_ADD: usize = 32;
+const FLOW_SCALE_DOWN_AFTER: Duration = Duration::from_millis(500);
+/// Flow scaling sizes a node to work its queue off in this long. It is kept
+/// shorter than the scale-down hold so that a node finishing a backlog is not
+/// slowed down for the last of it.
+const FLOW_DRAIN_SECS: f64 = 0.25;
+
+/// Flow scaling: measures, plans the whole graph and stores each node's
+/// target in `desired_workers`.
+#[allow(clippy::too_many_arguments)]
+fn update_flow_targets(
+    topology: &flow::Topology,
+    state: &mut flow::State,
+    links: &[LinkControl],
+    active_by_node: &[Vec<usize>],
+    controls: &mut [NodeControl],
+    cpu_budget: f64,
+    thread_cap: usize,
+    now: Instant,
+) {
+    for (node, control) in controls.iter().enumerate() {
+        state.observe_node(
+            node,
+            flow::NodeSampleInput {
+                workers: active_by_node[node].len(),
+                items: control.last_sample_processed,
+                cpu_nanos: control.last_sample_cpu_nanos,
+                cpu_items: control.last_sample_cpu_items,
+                service_secs: occupied_service_secs(control),
+                settling: control.settling,
+            },
+            now,
+        );
+        state.observe_off_cpu(node, &control.off_cpu_samples);
+    }
+    for (link, control) in links.iter().enumerate() {
+        let produced_from: u64 = topology
+            .producers(link)
+            .iter()
+            .filter(|producer| !controls[**producer].is_external)
+            .map(|producer| controls[*producer].last_sample_processed)
+            .sum();
+        state.observe_link(link, control.delta_arrivals, produced_from);
+    }
+
+    let limits: Vec<flow::NodeLimits> = controls
+        .iter()
+        .enumerate()
+        .map(|(node, control)| {
+            let (min, max) = if control.is_weighted_branch {
+                (1, 1)
+            } else {
+                match control.thread_policy {
+                    ResolvedThreadPolicy::Fixed(count) => (count, count),
+                    ResolvedThreadPolicy::Scalable(policy) => (1, policy.max_threads),
+                    ResolvedThreadPolicy::ImplicitSupport => (1, thread_cap),
+                }
+            };
+            let max = match state.ceiling(node) {
+                Some(ceiling) => max.min(ceiling.max(min)),
+                None => max,
+            };
+            flow::NodeLimits {
+                managed: !control.is_external,
+                min,
+                max,
+            }
+        })
+        .collect();
+    let node_rates: Vec<flow::NodeRates> = controls
+        .iter()
+        .enumerate()
+        .map(|(node, control)| flow::NodeRates {
+            service_secs: state.planning_service_secs(node, occupied_service_secs(control)),
+            cpu_secs: state.cpu_secs(node, occupied_service_secs(control)),
+            active: active_by_node[node].len(),
+            drain_secs: match control.thread_policy {
+                ResolvedThreadPolicy::Scalable(policy) => policy.low_queue_seconds,
+                _ => FLOW_DRAIN_SECS,
+            },
+        })
+        .collect();
+    let link_rates: Vec<flow::LinkRates> = links
+        .iter()
+        .enumerate()
+        .map(|(link, control)| flow::LinkRates {
+            backlog: effective_backlog_len(control),
+            arrival_rate: control.arrival_rate.max(0.0),
+            ratio: state.ratio(link),
+        })
+        .collect();
+    let plan = flow::plan(
+        topology,
+        &limits,
+        &node_rates,
+        &link_rates,
+        &flow::Params {
+            cpu_budget,
+            thread_cap,
+            utilization: FLOW_TARGET_UTILIZATION,
+            min_scale_service_secs: FLOW_MIN_SCALE_SERVICE.as_secs_f64(),
+        },
+    );
+    for (node, control) in controls.iter_mut().enumerate() {
+        if !control.is_external {
+            control.desired_workers = plan.targets[node];
+        }
+    }
+}
+
+/// Seconds a worker of the node is taken up per item, zero while unknown.
+fn occupied_service_secs(control: &NodeControl) -> f64 {
+    control.occupied_service_secs
+}
+
+/// Flow scaling: one step from the current worker counts toward the targets.
+fn choose_flow_operation(
+    active_by_node: &[Vec<usize>],
+    controls: &[NodeControl],
+    state: &mut flow::State,
+    thread_cap: usize,
+    now: Instant,
+) -> Option<ScaleOperation> {
+    // The node furthest above its target, and whether it has been above it
+    // long enough to shrink without being asked to make room.
+    let mut most_over: Option<(usize, usize, bool)> = None;
+    for (node, control) in controls.iter().enumerate() {
+        let active = active_by_node[node].len();
+        let over = active > control.desired_workers.max(1);
+        let hold = match control.thread_policy {
+            ResolvedThreadPolicy::Scalable(policy) => policy.scale_down_after,
+            _ => FLOW_SCALE_DOWN_AFTER,
+        };
+        let ripe = state.over_target(node, over, hold, now) || state.shrink_now(node, active);
+        if over && node_can_scale(control) {
+            let excess = active - control.desired_workers.max(1);
+            if most_over.is_none_or(|(_, most, _)| excess > most) {
+                most_over = Some((node, excess, ripe));
+            }
+        }
+    }
+
+    // The node furthest below its target, relative to that target.
+    let mut most_under: Option<(usize, f64)> = None;
+    for (node, control) in controls.iter().enumerate() {
+        let active = active_by_node[node].len();
+        if active >= control.desired_workers
+            || !node_can_scale(control)
+            || state.growth_on_hold(node)
+        {
+            continue;
+        }
+        let filled = active as f64 / control.desired_workers as f64;
+        if most_under.is_none_or(|(_, least)| filled < least) {
+            most_under = Some((node, filled));
+        }
+    }
+
+    if let Some((node, _)) = most_under {
+        let room = thread_cap.saturating_sub(active_worker_count(active_by_node));
+        if room == 0 {
+            // Make room first, without waiting out the hold.
+            return most_over.map(|(node_index, _, _)| ScaleOperation::Remove {
+                node_index,
+                worker_id: None,
+            });
+        }
+        let gap = controls[node].desired_workers - active_by_node[node].len();
+        return Some(ScaleOperation::AddMany {
+            node_index: node,
+            // At most a quadrupling per step, so one bad estimate cannot
+            // flood a node with workers.
+            count: gap
+                .min((active_by_node[node].len() * 3).max(3))
+                .min(room)
+                .min(FLOW_MAX_ADD),
+        });
+    }
+
+    match most_over {
+        Some((node_index, _, true)) => Some(ScaleOperation::Remove {
+            node_index,
+            worker_id: None,
+        }),
+        _ => None,
+    }
 }
 
 fn downstream_blocks_scale_up<E>(
@@ -7416,6 +7954,12 @@ mod tests {
             desired_workers: 1,
             backlog_seconds: 0.0,
             last_sample_processed: 0,
+            last_sample_cpu_nanos: 0,
+            last_sample_cpu_items: 0,
+            off_cpu_samples: Vec::new(),
+            occupied_nanos: 0.0,
+            occupied_items: 0.0,
+            occupied_service_secs: 0.0,
             scaling_state: NodeScalingState::Eligible,
             settling: false,
             settle_samples: 0,

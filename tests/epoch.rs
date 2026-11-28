@@ -101,8 +101,16 @@ fn scaling(workers: usize) -> NodeScalePolicy {
 
 /// Returns the per-epoch sum bits and the most workers any node had.
 fn run_fork_join(workers: usize) -> (Vec<u64>, usize) {
+    run_fork_join_with(workers, false)
+}
+
+/// The same graph under the default scaler or under flow scaling.
+fn run_fork_join_with(workers: usize, flow_scaling: bool) -> (Vec<u64>, usize) {
     let mut builder = PipelineGraphBuilder::<f64, TestError>::new();
     builder.enable_epochs();
+    if flow_scaling {
+        builder.flow_scaling();
+    }
     let input = builder.input();
     let prepared = builder.add_node(input, node("prepare", Transform).with_scale_policy(scaling(workers)));
     let joined = builder.link::<f64>();
@@ -156,6 +164,19 @@ fn fork_join_epoch_sums_are_bit_identical_across_runs_and_worker_counts() {
             assert!(most > 1, "auto-scaling never added a worker (workers = {workers})");
         }
     }
+}
+
+#[test]
+fn fork_join_epoch_sums_are_bit_identical_under_flow_scaling() {
+    let (reference, _) = run_fork_join(1);
+    let mut most = 0;
+    for _ in 0..20 {
+        let (bits, max_threads) = run_fork_join_with(8, true);
+        assert_eq!(bits, reference);
+        most = most.max(max_threads);
+    }
+    assert!(most <= 8);
+    assert!(most > 1, "flow scaling never added a worker");
 }
 
 struct SlowTag;

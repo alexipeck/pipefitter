@@ -181,6 +181,33 @@ Auto-scaling never retires a node's last worker, so a node with an open epoch al
 
 `builder.fixed_mode()` turns off auto-scaling and spare parked workers. It also stops the supervisor's periodic sampling: the supervisor sleeps until a worker event or a shutdown. Each node runs its starting worker count. Combine it with `fixed_threads(n)` for the lowest overhead. Because nothing is sampled, telemetry rates and queue trends stay at zero, and a weighted branch routes on queue lengths that are never updated.
 
+### Flow scaling (experimental)
+
+`builder.flow_scaling()` switches the graph to a scaler that needs no anchor. Every node without `fixed_threads` scales, and the worker counts of all nodes are worked out together each sample:
+
+1. From the sources forward, how many items per second each node would have to process, using each node's measured outputs per input. Queued items count as demand.
+2. From the outputs backward, so that no node is asked to feed a limited node (`max_threads`, `fixed_threads`) faster than it can take.
+3. Each node's demand becomes a worker count from its measured time per item.
+4. If that needs more than the budget, every node's demand is cut by one common factor until it fits. The bottleneck gets what it needs and the rest get just enough to keep it fed.
+
+The budget is processor time (one core's worth per core), not threads. A cheap node that holds a thread but uses 3% of a core is charged 3%, and a node that mostly waits on I/O can be given many more threads than there are cores. `PiperConfig::global_worker_cap` still applies, and defaults to 16 per core in this mode.
+
+A node that waits is grown one step at a time, and each step is checked: if more workers did not make it faster (the service behind it is saturated, say), the node gets a ceiling for a while. Before the ceiling is believed, half of the node's workers are taken away again to see whether it really is no slower without them.
+
+What stays the same: `fixed_threads`, `max_threads`, `initial_threads`, state merge on scale-down, epoch mode, weighted branches (one worker) and external nodes. An `anchor(..)` marker has no effect in this mode. The mode is not available through the `pipeline!` macro.
+
+Limits to know about:
+
+- Processor time per thread is measured on unix only. Elsewhere every node is treated as computing all of its time, so a waiting node gets no more threads than there are cores.
+- Items that take longer than a scheduler time slice cannot be told apart from waiting when the machine is crowded.
+- A node whose workers queue for one lock is not reliably caught. In the benchmark's `locked` workload the lock is unfair, the starved workers rarely finish an item, and the node is treated as computing: it gets up to its share of the processor budget (about as many workers as the default scaler gives it) where one worker would do.
+- Growing a waiting node takes a few checked steps, about 0.3 s to reach 80 threads in the benchmark.
+- Measured on one 10-core macOS machine only. The numbers are in `docs/journal/LEDGER.md`; `examples/scaler_bench.rs` reruns them.
+
+```bash
+cargo run --release --example scaler_bench -- two_heavy flow
+```
+
 ### Benchmark
 
 ```bash

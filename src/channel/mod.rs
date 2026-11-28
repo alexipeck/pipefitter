@@ -36,6 +36,34 @@ impl std::fmt::Display for RecvError {
 
 impl std::error::Error for RecvError {}
 
+thread_local! {
+    static BLOCKED_SEND_NANOS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Measures how long the current thread is held up sending into a full
+/// bounded channel. The clock is only read once a send has found the channel
+/// full, so sends that go straight through cost nothing extra.
+pub(crate) struct BlockedSend(std::time::Instant);
+
+impl BlockedSend {
+    pub(crate) fn start() -> Self {
+        Self(std::time::Instant::now())
+    }
+}
+
+impl Drop for BlockedSend {
+    fn drop(&mut self) {
+        let nanos = u64::try_from(self.0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        BLOCKED_SEND_NANOS.with(|total| total.set(total.get().saturating_add(nanos)));
+    }
+}
+
+/// Time the current thread spent held up in `send_cancellable` since the last
+/// call.
+pub(crate) fn take_blocked_send_nanos() -> u64 {
+    BLOCKED_SEND_NANOS.with(|total| total.replace(0))
+}
+
 #[derive(Clone)]
 struct EndpointCounts {
     senders: Arc<AtomicUsize>,
@@ -144,6 +172,7 @@ mod backend {
         ) -> Result<(), SendError> {
             let mut slot = Some(value);
             let mut spins = 0u32;
+            let mut blocked = None;
             loop {
                 match self.inner.try_send_option(&mut slot) {
                     Ok(true) => return Ok(()),
@@ -153,6 +182,7 @@ mod backend {
                 if cancel.load(Ordering::Acquire) {
                     return Err(SendError);
                 }
+                blocked.get_or_insert_with(super::BlockedSend::start);
                 spins = spins.saturating_add(1);
                 if spins < 64 {
                     std::hint::spin_loop();
@@ -320,6 +350,7 @@ mod backend {
                 Err(crossbeam_channel::TrySendError::Full(value)) => value,
                 Err(crossbeam_channel::TrySendError::Disconnected(_)) => return Err(SendError),
             };
+            let _blocked = super::BlockedSend::start();
             loop {
                 if cancel.load(Ordering::Acquire) {
                     return Err(SendError);

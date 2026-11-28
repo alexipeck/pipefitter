@@ -1,2 +1,7 @@
 term	category	expansion	description	source
+anchor	project		A node marked with anchor(..). Under the default scaler it is the node that scales on its own queue, and the only kind that gives a worker up when the worker cap is reached; other nodes follow it.	src/lib.rs
+ceiling	project		Under flow scaling: a temporary limit on a node's workers, set when added workers did not make the node faster (its workers wait on each other or for a processor). It expires and is probed again.	src/flow.rs
+flow scaling	project		Opt-in scaler (PipelineGraphBuilder::flow_scaling) that needs no anchor: each tick it works out worker counts for the whole graph together, from each node's measured rate per worker and outputs per input, within a budget counted in processor time rather than threads.	src/flow.rs
 hop	metric	one link traversal	One item crossing one link: a send by the upstream endpoint plus a receive by the downstream one. Per-item channel costs are quoted per hop.	
+oracle	method		In scaler benchmarks: the best fixed worker allocation for a workload, found by sweeping fixed_threads counts in fixed mode. Scalers are judged by how close they get to it.	examples/scaler_bench.rs
+worker-seconds	metric		Sum over a run of active workers times elapsed time: what a run cost in threads held, whether or not they were busy.	examples/scaler_bench.rs

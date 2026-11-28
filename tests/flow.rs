@@ -1,0 +1,471 @@
+//! Flow scaling (`PipelineGraphBuilder::flow_scaling`): anchor-free scaling.
+
+use piper::{
+    IntoNodeSpec, Node, NodeContext, NodeSpec, PipelineGraphBuilder, Piper, PiperConfig, PiperWithState,
+    RecvOutputError, inline_node, node_with_state_merge,
+};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn config(cap: Option<usize>) -> PiperConfig {
+    PiperConfig {
+        sample_interval: Duration::from_millis(2),
+        poll_interval: Duration::from_millis(1),
+        global_worker_cap: cap,
+        csv_telemetry: None,
+    }
+}
+
+fn cores() -> usize {
+    thread::available_parallelism().map(|v| v.get()).unwrap_or(1)
+}
+
+/// Uses a processor for about `micros`.
+fn compute(micros: u64) {
+    let until = Instant::now() + Duration::from_micros(micros);
+    let mut acc = 1u64;
+    while Instant::now() < until {
+        acc = std::hint::black_box(acc.wrapping_mul(0x9e37_79b1_85eb_ca87) ^ 3);
+    }
+}
+
+fn computing(name: &str, micros: u64) -> NodeSpec<u64, u64, String> {
+    inline_node(
+        name,
+        || -> Result<(), String> { Ok(()) },
+        move |_state: &mut (), item: u64, ctx: &mut NodeContext<u64, String>| {
+            if micros > 0 {
+                compute(micros);
+            }
+            ctx.emit(item);
+            Ok(())
+        },
+    )
+    .into_node_spec()
+}
+
+fn sleeping(name: &str, micros: u64) -> NodeSpec<u64, u64, String> {
+    inline_node(
+        name,
+        || -> Result<(), String> { Ok(()) },
+        move |_state: &mut (), item: u64, ctx: &mut NodeContext<u64, String>| {
+            thread::sleep(Duration::from_micros(micros));
+            ctx.emit(item);
+            Ok(())
+        },
+    )
+    .into_node_spec()
+}
+
+/// Watches worker counts while a pipeline runs.
+struct Watch {
+    stop: Arc<AtomicBool>,
+    handle: thread::JoinHandle<Observed>,
+}
+
+#[derive(Default)]
+struct Observed {
+    peak: Vec<usize>,
+    low: Vec<usize>,
+    peak_total: usize,
+}
+
+impl Watch {
+    fn start(piper: &Arc<Piper<u64, u64, String>>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = {
+            let piper = Arc::clone(piper);
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                let mut seen = Observed::default();
+                while !stop.load(Ordering::Acquire) {
+                    let snapshot = piper.get_telemetry();
+                    if seen.peak.is_empty() {
+                        seen.peak = vec![0; snapshot.nodes.len()];
+                        seen.low = vec![usize::MAX; snapshot.nodes.len()];
+                    }
+                    for node in &snapshot.nodes {
+                        seen.peak[node.index] = seen.peak[node.index].max(node.active_threads);
+                        seen.low[node.index] = seen.low[node.index].min(node.active_threads);
+                    }
+                    seen.peak_total = seen.peak_total.max(snapshot.total_active_workers);
+                    thread::sleep(Duration::from_millis(1));
+                }
+                seen
+            })
+        };
+        Self { stop, handle }
+    }
+
+    fn finish(self) -> Observed {
+        self.stop.store(true, Ordering::Release);
+        self.handle.join().expect("watcher")
+    }
+}
+
+/// Sends `0..items`, waits for `expected` outputs, shuts down, and returns
+/// the sum of the outputs with what the watcher saw.
+fn run(piper: Piper<u64, u64, String>, items: u64, expected: u64) -> (u64, Observed) {
+    let piper = Arc::new(piper);
+    let watch = Watch::start(&piper);
+    let sender = piper.sender();
+    let receiver = piper.receiver();
+    for item in 0..items {
+        sender.send(item).expect("input open");
+    }
+    let mut sum = 0u64;
+    let mut received = 0u64;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while received < expected {
+        match receiver.recv_timeout(Duration::from_millis(100)) {
+            Ok(item) => {
+                sum += item;
+                received += 1;
+            }
+            Err(RecvOutputError::Timeout) => {
+                assert!(Instant::now() < deadline, "only {received} of {expected} arrived");
+            }
+            Err(other) => panic!("output failed: {other}"),
+        }
+    }
+    let seen = watch.finish();
+    piper.shutdown();
+    assert!(matches!(
+        receiver.recv_timeout(Duration::from_secs(5)),
+        Err(RecvOutputError::Closed)
+    ));
+    Arc::try_unwrap(piper)
+        .ok()
+        .expect("pipeline handle is unique")
+        .join()
+        .expect("pipeline joins");
+    (sum, seen)
+}
+
+#[test]
+fn the_slow_node_grows_and_the_fast_ones_stay_small() {
+    let mut builder = PipelineGraphBuilder::<u64, String>::new();
+    let mut link = builder.input();
+    link = builder.add_node(link, computing("before", 0));
+    link = builder.add_node(link, computing("slow", 200));
+    link = builder.add_node(link, computing("after", 0));
+    builder.flow_scaling();
+    let piper = Piper::start(config(None), builder.finish(link)).unwrap();
+
+    let items = 6_000;
+    let (sum, seen) = run(piper, items, items);
+    assert_eq!(sum, items * (items - 1) / 2);
+    // The fast nodes get by on few workers (how few depends on what else the
+    // machine is doing; alone it is one each).
+    let few = cores() / 2 + 1;
+    assert!(seen.peak[0] <= few, "node before peaked at {}", seen.peak[0]);
+    assert!(seen.peak[2] <= few, "node after peaked at {}", seen.peak[2]);
+    if cores() >= 4 {
+        assert!(seen.peak[1] >= 2, "slow node peaked at {}", seen.peak[1]);
+    }
+    // Processor-bound work is not given many more workers than processors.
+    assert!(
+        seen.peak[1] <= cores() * 2,
+        "slow node peaked at {} on {} cores",
+        seen.peak[1],
+        cores()
+    );
+}
+
+#[test]
+fn fixed_and_max_threads_are_respected() {
+    let mut builder = PipelineGraphBuilder::<u64, String>::new();
+    let mut link = builder.input();
+    link = builder.add_node(link, computing("fixed", 150).fixed_threads(2));
+    link = builder.add_node(link, computing("limited", 300).max_threads(3));
+    builder.flow_scaling();
+    let piper = Piper::start(config(None), builder.finish(link)).unwrap();
+
+    let items = 4_000;
+    let (sum, seen) = run(piper, items, items);
+    assert_eq!(sum, items * (items - 1) / 2);
+    assert_eq!((seen.low[0], seen.peak[0]), (2, 2));
+    assert!(seen.peak[1] <= 3, "limited node peaked at {}", seen.peak[1]);
+}
+
+#[test]
+fn the_worker_cap_is_kept() {
+    let mut builder = PipelineGraphBuilder::<u64, String>::new();
+    let mut link = builder.input();
+    link = builder.add_node(link, sleeping("waits", 1_000));
+    link = builder.add_node(link, computing("after", 0));
+    builder.flow_scaling();
+    let piper = Piper::start(config(Some(4)), builder.finish(link)).unwrap();
+
+    let items = 3_000;
+    let (sum, seen) = run(piper, items, items);
+    assert_eq!(sum, items * (items - 1) / 2);
+    assert!(seen.peak_total <= 4, "{} workers at once", seen.peak_total);
+    assert!(
+        seen.peak[0] >= 2,
+        "the waiting node should grow within the cap, peaked at {}",
+        seen.peak[0]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_node_that_waits_gets_more_threads_than_there_are_processors() {
+    let mut builder = PipelineGraphBuilder::<u64, String>::new();
+    let mut link = builder.input();
+    link = builder.add_node(link, sleeping("waits", 2_000));
+    link = builder.add_node(link, computing("after", 0));
+    builder.flow_scaling();
+    let piper = Piper::start(config(None), builder.finish(link)).unwrap();
+
+    let items = 30_000;
+    let (sum, seen) = run(piper, items, items);
+    assert_eq!(sum, items * (items - 1) / 2);
+    assert!(
+        seen.peak[0] > cores(),
+        "waiting node peaked at {} on {} cores",
+        seen.peak[0],
+        cores()
+    );
+}
+
+#[test]
+fn filters_and_fan_out_deliver_every_output() {
+    let mut builder = PipelineGraphBuilder::<u64, String>::new();
+    let input = builder.input();
+    // Three outputs per input, then one in two kept.
+    let expanded = builder.add_node(
+        input,
+        inline_node(
+            "expand",
+            || -> Result<(), String> { Ok(()) },
+            |_state: &mut (), item: u64, ctx: &mut NodeContext<u64, String>| {
+                compute(20);
+                for copy in 0..3 {
+                    ctx.emit(item * 3 + copy);
+                }
+                Ok(())
+            },
+        ),
+    );
+    let kept = builder.add_node(
+        expanded,
+        inline_node(
+            "keep-even",
+            || -> Result<(), String> { Ok(()) },
+            |_state: &mut (), item: u64, ctx: &mut NodeContext<u64, String>| {
+                compute(60);
+                if item % 2 == 0 {
+                    ctx.emit(item);
+                }
+                Ok(())
+            },
+        ),
+    );
+    builder.flow_scaling();
+    let piper = Piper::start(config(None), builder.finish(kept)).unwrap();
+
+    let items = 4_000u64;
+    let total = items * 3;
+    let (sum, _) = run(piper, items, total / 2);
+    // The even numbers below `total`.
+    assert_eq!(sum, (0..total).filter(|v| v % 2 == 0).sum::<u64>());
+}
+
+struct Count;
+
+impl Node for Count {
+    type Input = u64;
+    type Output = u64;
+    type Error = String;
+    type State = u64;
+
+    fn init(&self) -> Result<Self::State, Self::Error> {
+        Ok(0)
+    }
+
+    fn process(
+        &self,
+        state: &mut Self::State,
+        item: Self::Input,
+        ctx: &mut NodeContext<Self::Output, Self::Error>,
+    ) -> Result<(), Self::Error> {
+        compute(200);
+        *state += 1;
+        ctx.emit(item);
+        Ok(())
+    }
+}
+
+#[test]
+fn state_is_merged_when_a_node_shrinks() {
+    let merges = Arc::new(AtomicUsize::new(0));
+    let merges_in_node = Arc::clone(&merges);
+    let mut builder = PipelineGraphBuilder::<u64, String>::new();
+    let input = builder.input();
+    let output = builder.add_node(
+        input,
+        node_with_state_merge("count", Count, move |target: &mut u64, source: u64| {
+            merges_in_node.fetch_add(1, Ordering::Relaxed);
+            *target += source;
+            Ok(())
+        }),
+    );
+    builder.flow_scaling();
+    let piper = PiperWithState::<u64, u64, u64, String, true>::start(
+        config(None),
+        builder.finish_with_merged_state::<u64, u64>(output),
+    )
+    .unwrap();
+
+    let items = 5_000u64;
+    let sender = piper.sender();
+    let receiver = piper.receiver();
+    for item in 0..items {
+        sender.send(item).unwrap();
+    }
+    let mut peak = 0;
+    for _ in 0..items {
+        receiver.recv_timeout(Duration::from_secs(30)).unwrap();
+        peak = peak.max(piper.get_telemetry().nodes[0].active_threads);
+    }
+    // With nothing left to do the node gives its extra workers back.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while piper.get_telemetry().nodes[0].active_threads > 1 {
+        assert!(Instant::now() < deadline, "node did not shrink");
+        thread::sleep(Duration::from_millis(5));
+    }
+    piper.shutdown();
+    assert_eq!(piper.join_merged().unwrap(), items);
+    if cores() >= 4 {
+        assert!(peak >= 2, "node peaked at {peak}");
+        assert!(merges.load(Ordering::Relaxed) >= 1);
+    }
+}
+
+#[test]
+fn two_nodes_sharing_a_link_and_a_join_deliver_everything() {
+    let mut builder = PipelineGraphBuilder::<u64, String>::new();
+    let input = builder.input();
+    let fork = builder.add_node(input, computing("prepare", 0));
+    let merged = builder.link();
+    builder.add_node_to(fork, computing("left", 100), merged);
+    builder.add_node_to(fork, computing("right", 300), merged);
+    let output = builder.add_node(merged, computing("finish", 20));
+    builder.flow_scaling();
+    let piper = Piper::start(config(None), builder.finish(output)).unwrap();
+
+    let items = 5_000;
+    let (sum, seen) = run(piper, items, items);
+    assert_eq!(sum, items * (items - 1) / 2);
+    assert!(seen.peak[0] <= cores() / 2 + 1, "prepare peaked at {}", seen.peak[0]);
+}
+
+#[test]
+fn a_weighted_branch_keeps_its_single_worker() {
+    use piper::SingleThreadWeightedBranchConfig;
+
+    let mut builder = PipelineGraphBuilder::<u64, String>::new();
+    let input = builder.input();
+    let branch = builder.add_single_thread_weighted_branch(
+        input,
+        "branch",
+        SingleThreadWeightedBranchConfig {
+            target_queue_seconds: 0.5,
+            ewma_half_life: Duration::from_millis(25),
+        },
+    );
+    let merged = builder.link();
+    builder.add_node_to(branch.left, computing("left", 100), merged);
+    builder.add_node_to(branch.right, computing("right", 200), merged);
+    let output = builder.add_node(merged, computing("finish", 0));
+    builder.flow_scaling();
+    let piper = Piper::start(config(None), builder.finish(output)).unwrap();
+
+    let items = 5_000;
+    let (sum, seen) = run(piper, items, items);
+    assert_eq!(sum, items * (items - 1) / 2);
+    // Node 0 is the branch.
+    assert_eq!((seen.low[0], seen.peak[0]), (1, 1));
+}
+
+/// A merge node in the middle of a pipeline, built with plain `finish`: its
+/// state is not returned, only cleaned up.
+fn merge_node_mid_pipeline(flow_scaling: bool) -> Piper<u64, u64, String> {
+    let mut builder = PipelineGraphBuilder::<u64, String>::new();
+    let input = builder.input();
+    let counted = builder.add_node(
+        input,
+        node_with_state_merge("count", Count, |target: &mut u64, source: u64| {
+            *target += source;
+            Ok(())
+        })
+        .scalable_threads(1, 8),
+    );
+    let output = builder.add_node(counted, computing("after", 0));
+    if flow_scaling {
+        builder.flow_scaling();
+    }
+    Piper::start(config(None), builder.finish(output)).unwrap()
+}
+
+/// Shuts down while the node is giving workers back, many times over.
+fn shutdown_while_shrinking(flow_scaling: bool) {
+    for round in 0..20u64 {
+        let piper = merge_node_mid_pipeline(flow_scaling);
+        let sender = piper.sender();
+        let receiver = piper.receiver();
+        let items = 1_500;
+        for item in 0..items {
+            sender.send(item).unwrap();
+        }
+        for _ in 0..items {
+            receiver.recv_timeout(Duration::from_secs(30)).unwrap();
+        }
+        // Idle now: the node starts handing workers back after its hold. Shut
+        // down at a different point of that on every round.
+        thread::sleep(Duration::from_millis(480 + round * 6));
+        piper.shutdown();
+        piper.join().unwrap_or_else(|error| panic!("round {round}: {error}"));
+    }
+}
+
+#[test]
+fn shutdown_while_a_merge_node_shrinks_is_clean() {
+    shutdown_while_shrinking(true);
+}
+
+#[test]
+fn shutdown_while_a_merge_node_shrinks_is_clean_under_the_default_scaler() {
+    shutdown_while_shrinking(false);
+}
+
+#[test]
+fn an_external_node_in_the_middle_keeps_the_flow_going() {
+    let mut builder = PipelineGraphBuilder::<u64, String>::new();
+    let input = builder.input();
+    let prepared = builder.add_node(input, computing("before", 100));
+    let (bridged, token) = builder.add_external_node::<u64, u64>(prepared, "bridge");
+    let output = builder.add_node(bridged, computing("after", 200));
+    builder.flow_scaling();
+    let mut piper = Piper::start(config(None), builder.finish(output)).unwrap();
+    let external = piper.take_external_node(token);
+    let bridge = thread::spawn(move || {
+        while let Ok(item) = external.recv() {
+            if external.send(item).is_err() {
+                break;
+            }
+        }
+    });
+
+    let items = 4_000;
+    let (sum, seen) = run(piper, items, items);
+    assert_eq!(sum, items * (items - 1) / 2);
+    bridge.join().unwrap();
+    if cores() >= 4 {
+        // Node 2 is the managed node after the bridge; it is the slower one.
+        assert!(seen.peak[2] >= 2, "node after the bridge peaked at {}", seen.peak[2]);
+    }
+}
