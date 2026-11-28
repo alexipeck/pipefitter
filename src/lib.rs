@@ -2297,109 +2297,169 @@ impl Link {
 #[repr(align(128))]
 struct CounterCell(AtomicU64);
 
-/// A total kept as one cell per counting endpoint. Counting an item touches
-/// only the endpoint's own cell; reading the total sums the cells.
-#[derive(Default)]
-struct CounterGroup {
-    cells: Mutex<CounterCells>,
+/// The counters one thread's endpoints keep for a link.
+struct EndpointCells {
+    arrivals: CounterCell,
+    drains: CounterCell,
+    /// The thread that created the cells (see [`thread_key`]).
+    owner: usize,
 }
 
-struct CounterCells {
-    live: Vec<Arc<CounterCell>>,
-    /// Sum of the cells whose endpoint is gone.
-    retired: u64,
+/// A value that differs between threads that are alive at the same time.
+fn thread_key() -> usize {
+    thread_local! {
+        static KEY: u8 = const { 0 };
+    }
+    KEY.with(|key| key as *const u8 as usize)
+}
+
+/// A link's arrival and drain totals, kept as one set of cells per counting
+/// thread. Counting an item touches only the endpoint's own cells; reading a
+/// total sums them.
+#[derive(Default)]
+struct LinkStats {
+    cells: Mutex<LinkCells>,
+}
+
+struct LinkCells {
+    live: Vec<Arc<EndpointCells>>,
+    /// Totals of the cells whose endpoints are gone.
+    retired_arrivals: u64,
+    retired_drains: u64,
     /// `live` is swept for dropped endpoints when it grows to this length.
     sweep_at: usize,
 }
 
-impl Default for CounterCells {
+impl Default for LinkCells {
     fn default() -> Self {
         Self {
             live: Vec::new(),
-            retired: 0,
+            retired_arrivals: 0,
+            retired_drains: 0,
             sweep_at: 64,
         }
     }
 }
 
-impl CounterCells {
-    /// Folds the cells of dropped endpoints into `retired` and returns the total.
-    fn sweep(&mut self) -> u64 {
-        let mut retired = self.retired;
-        let mut total = 0_u64;
-        self.live.retain(|cell| {
-            // Check for the endpoint first: once nobody else holds the cell,
-            // the count read afterwards is final.
-            let endpoint_gone = Arc::strong_count(cell) == 1;
-            let count = cell.0.load(Ordering::Relaxed);
-            if endpoint_gone {
-                retired += count;
+impl LinkCells {
+    /// Folds the cells of dropped endpoints into the retired totals and
+    /// returns the totals `(arrivals, drains)`.
+    fn sweep(&mut self) -> (u64, u64) {
+        let (mut retired_arrivals, mut retired_drains) =
+            (self.retired_arrivals, self.retired_drains);
+        let (mut arrivals, mut drains) = (0_u64, 0_u64);
+        self.live.retain(|cells| {
+            // Check for the endpoints first: once nobody else holds the cells,
+            // the counts read afterwards are final.
+            let endpoints_gone = Arc::strong_count(cells) == 1;
+            let cell_arrivals = cells.arrivals.0.load(Ordering::Relaxed);
+            let cell_drains = cells.drains.0.load(Ordering::Relaxed);
+            if endpoints_gone {
+                retired_arrivals += cell_arrivals;
+                retired_drains += cell_drains;
             } else {
-                total += count;
+                arrivals += cell_arrivals;
+                drains += cell_drains;
             }
-            !endpoint_gone
+            !endpoints_gone
         });
-        self.retired = retired;
-        retired + total
+        self.retired_arrivals = retired_arrivals;
+        self.retired_drains = retired_drains;
+        (retired_arrivals + arrivals, retired_drains + drains)
     }
-}
-
-impl CounterGroup {
-    fn cell(&self) -> Arc<CounterCell> {
-        let cell = Arc::new(CounterCell::default());
-        let mut cells = self.cells.lock();
-        if cells.live.len() >= cells.sweep_at {
-            cells.sweep();
-            cells.sweep_at = (cells.live.len() * 2).max(64);
-        }
-        cells.live.push(Arc::clone(&cell));
-        cell
-    }
-
-    fn load(&self) -> u64 {
-        self.cells.lock().sweep()
-    }
-}
-
-#[derive(Default)]
-struct LinkStats {
-    arrivals: CounterGroup,
-    drains: CounterGroup,
 }
 
 impl LinkStats {
+    fn arrivals(&self) -> u64 {
+        self.cells.lock().sweep().0
+    }
+
+    fn drains(&self) -> u64 {
+        self.cells.lock().sweep().1
+    }
+
     fn counters(self: &Arc<Self>) -> LinkCounters {
         LinkCounters {
-            arrivals: self.arrivals.cell(),
-            drains: self.drains.cell(),
             shared: Arc::clone(self),
+            cells: std::sync::OnceLock::new(),
+            parent: None,
         }
+    }
+
+    fn new_cells(&self) -> Arc<EndpointCells> {
+        let cells = Arc::new(EndpointCells {
+            arrivals: CounterCell::default(),
+            drains: CounterCell::default(),
+            owner: thread_key(),
+        });
+        let mut registered = self.cells.lock();
+        if registered.live.len() >= registered.sweep_at {
+            registered.sweep();
+            registered.sweep_at = (registered.live.len() * 2).max(64);
+        }
+        registered.live.push(Arc::clone(&cells));
+        cells
     }
 }
 
-/// One endpoint's private counters for a link. Cloning gives the clone its own
-/// cells, so endpoints on different threads never write the same cache line.
+/// One endpoint's counters for a link.
+///
+/// The cells are chosen the first time the endpoint counts an item or is
+/// cloned, not when it is created. A clone that first counts on the thread
+/// whose cells its original uses shares those cells, so cloning an endpoint
+/// and using the clone on the same thread allocates nothing. On any other
+/// thread the clone gets its own cells, so endpoints on different threads
+/// never write the same cache line.
 struct LinkCounters {
     shared: Arc<LinkStats>,
-    arrivals: Arc<CounterCell>,
-    drains: Arc<CounterCell>,
+    cells: std::sync::OnceLock<Arc<EndpointCells>>,
+    /// The cells of the endpoint this one was cloned from, if it had any.
+    parent: Option<Arc<EndpointCells>>,
 }
 
 impl Clone for LinkCounters {
     fn clone(&self) -> Self {
-        self.shared.counters()
+        Self {
+            shared: Arc::clone(&self.shared),
+            cells: std::sync::OnceLock::new(),
+            // Settle this endpoint's cells now if it has none, so that every
+            // clone made on this thread has cells to share even when the
+            // original never counts anything itself.
+            parent: Some(Arc::clone(self.chosen_cells())),
+        }
     }
 }
 
 impl LinkCounters {
     #[inline]
+    fn cells(&self) -> &EndpointCells {
+        self.chosen_cells()
+    }
+
+    #[inline]
+    fn chosen_cells(&self) -> &Arc<EndpointCells> {
+        match self.cells.get() {
+            Some(cells) => cells,
+            None => self.choose_cells(),
+        }
+    }
+
+    #[cold]
+    fn choose_cells(&self) -> &Arc<EndpointCells> {
+        self.cells.get_or_init(|| match &self.parent {
+            Some(parent) if parent.owner == thread_key() => Arc::clone(parent),
+            _ => self.shared.new_cells(),
+        })
+    }
+
+    #[inline]
     fn arrival(&self) {
-        self.arrivals.0.fetch_add(1, Ordering::Relaxed);
+        self.cells().arrivals.0.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     fn drain(&self) {
-        self.drains.0.fetch_add(1, Ordering::Relaxed);
+        self.cells().drains.0.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -3151,8 +3211,8 @@ impl WeightedBranchController {
         elapsed_secs: f64,
         alpha: f64,
     ) {
-        let arrivals = stats.arrivals.load();
-        let drains = stats.drains.load();
+        let arrivals = stats.arrivals();
+        let drains = stats.drains();
         let delta_arrivals = arrivals.saturating_sub(arm.last_arrivals);
         let delta_drains = drains.saturating_sub(arm.last_drains);
         arm.last_arrivals = arrivals;
@@ -6583,8 +6643,8 @@ const DEFAULT_BACKLOG_DRAIN_SECS: f64 = 1.0;
 fn sample_links(links: &[Link], elapsed: Duration, controls: &mut [LinkControl]) {
     let seconds = elapsed.as_secs_f64().max(0.000_001);
     for (index, link) in links.iter().enumerate() {
-        let arrivals = link.stats.arrivals.load();
-        let drains = link.stats.drains.load();
+        let arrivals = link.stats.arrivals();
+        let drains = link.stats.drains();
         let delta_arrivals = arrivals.saturating_sub(controls[index].last_arrivals);
         let delta_drains = drains.saturating_sub(controls[index].last_drains);
         let len = link.queue_len().unwrap_or(0);
@@ -7552,6 +7612,41 @@ mod tests {
         assert!(!controller.choose_route(8, 1));
         controller.left.drain_rate_ewma = 100.0;
         assert!(controller.choose_route(8, 1));
+    }
+
+    #[test]
+    fn link_counters_share_cells_per_thread_and_keep_totals() {
+        let stats = Arc::new(LinkStats::default());
+        let original = stats.counters();
+        // Nothing is allocated until an endpoint counts or is cloned.
+        assert_eq!(stats.cells.lock().live.len(), 0);
+
+        // Clones used on the thread they were made on share one set of cells.
+        for _ in 0..10 {
+            original.clone().arrival();
+        }
+        original.arrival();
+        assert_eq!(stats.cells.lock().live.len(), 1);
+        assert_eq!(stats.arrivals(), 11);
+
+        // A clone used on another thread gets its own.
+        let moved = original.clone();
+        thread::spawn(move || {
+            for _ in 0..5 {
+                moved.arrival();
+                moved.drain();
+            }
+        })
+        .join()
+        .unwrap();
+        // The other thread's endpoint is gone; its counts are kept.
+        assert_eq!(stats.arrivals(), 16);
+        assert_eq!(stats.drains(), 5);
+        assert_eq!(stats.cells.lock().live.len(), 1);
+
+        drop(original);
+        assert_eq!(stats.arrivals(), 16);
+        assert_eq!(stats.cells.lock().live.len(), 0);
     }
 
     #[test]
