@@ -518,4 +518,193 @@ mod tests {
         }
         producer.join().unwrap();
     }
+
+    #[test]
+    fn many_producers_many_consumers_deliver_each_item_once() {
+        const PRODUCERS: u64 = 4;
+        const CONSUMERS: usize = 4;
+        const PER_PRODUCER: u64 = 200_000;
+
+        let (tx, rx) = unbounded::<(u64, u64)>();
+        let consumers: Vec<_> = (0..CONSUMERS)
+            .map(|_| {
+                let rx = rx.clone();
+                thread::spawn(move || {
+                    let mut last_seen = [None::<u64>; PRODUCERS as usize];
+                    let (mut count, mut sum) = (0_u64, 0_u64);
+                    while let Ok((producer, value)) = rx.recv() {
+                        // Each producer's items arrive in the order it sent them.
+                        let last = &mut last_seen[producer as usize];
+                        assert!(last.is_none_or(|last| last < value));
+                        *last = Some(value);
+                        count += 1;
+                        sum += producer * PER_PRODUCER + value;
+                    }
+                    (count, sum)
+                })
+            })
+            .collect();
+        drop(rx);
+        let producers: Vec<_> = (0..PRODUCERS)
+            .map(|producer| {
+                let tx = tx.clone();
+                thread::spawn(move || {
+                    for value in 0..PER_PRODUCER {
+                        tx.send((producer, value)).unwrap();
+                    }
+                })
+            })
+            .collect();
+        drop(tx);
+        for producer in producers {
+            producer.join().unwrap();
+        }
+        let (count, sum) = consumers
+            .into_iter()
+            .map(|consumer| consumer.join().unwrap())
+            .fold((0, 0), |(count, sum), (c, s)| (count + c, sum + s));
+        let total = PRODUCERS * PER_PRODUCER;
+        assert_eq!(count, total);
+        assert_eq!(sum, total * (total - 1) / 2);
+    }
+
+    #[test]
+    fn consumers_that_sleep_between_items_lose_nothing() {
+        // Small bursts with pauses, so receivers keep going to sleep and
+        // being woken.
+        let (tx, rx) = unbounded::<u64>();
+        let consumers: Vec<_> = (0..3)
+            .map(|index| {
+                let rx = rx.clone();
+                thread::spawn(move || {
+                    let mut sum = 0_u64;
+                    loop {
+                        let received = if index == 0 {
+                            rx.recv().ok()
+                        } else {
+                            match rx.recv_timeout(Duration::from_millis(1)) {
+                                Ok(value) => Some(value),
+                                Err(RecvTimeoutError::Timeout) => continue,
+                                Err(RecvTimeoutError::Closed) => None,
+                            }
+                        };
+                        match received {
+                            Some(value) => sum += value,
+                            None => return sum,
+                        }
+                    }
+                })
+            })
+            .collect();
+        drop(rx);
+        let mut expected = 0_u64;
+        for burst in 0..300_u64 {
+            for value in 0..(burst % 5 + 1) {
+                tx.send(burst * 10 + value).unwrap();
+                expected += burst * 10 + value;
+            }
+            if burst % 3 == 0 {
+                thread::sleep(Duration::from_micros(200));
+            }
+        }
+        drop(tx);
+        let sum: u64 = consumers.into_iter().map(|c| c.join().unwrap()).sum();
+        assert_eq!(sum, expected);
+    }
+
+    #[test]
+    fn items_left_in_the_channel_are_dropped_once() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountsDrops(Arc<AtomicUsize>);
+        impl Drop for CountsDrops {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = unbounded::<CountsDrops>();
+        // Enough to span several of the queue's internal blocks.
+        for _ in 0..1_000 {
+            tx.send(CountsDrops(Arc::clone(&drops))).unwrap();
+        }
+        for _ in 0..300 {
+            drop(rx.recv().unwrap());
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 300);
+        drop(tx);
+        drop(rx);
+        assert_eq!(drops.load(Ordering::Relaxed), 1_000);
+    }
+
+    #[test]
+    fn order_is_kept_across_many_blocks() {
+        let (tx, rx) = unbounded::<u32>();
+        for round in 0..50 {
+            for value in 0..997 {
+                tx.send(round * 1_000 + value).unwrap();
+            }
+            assert_eq!(rx.len(), 997);
+            for value in 0..997 {
+                assert_eq!(rx.try_recv(), Ok(round * 1_000 + value));
+            }
+            assert!(rx.is_empty());
+            assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+        }
+    }
+
+    #[test]
+    fn blocked_receiver_wakes_when_the_last_sender_drops() {
+        let (tx, rx) = unbounded::<u32>();
+        let tx2 = tx.clone();
+        let receiver = thread::spawn(move || rx.recv());
+        thread::sleep(Duration::from_millis(50));
+        drop(tx);
+        thread::sleep(Duration::from_millis(20));
+        assert!(!receiver.is_finished());
+        drop(tx2);
+        assert_eq!(receiver.join().unwrap(), Err(RecvError));
+    }
+
+    #[test]
+    fn blocked_receiver_wakes_for_an_item() {
+        let (tx, rx) = unbounded::<u32>();
+        let receiver = thread::spawn(move || rx.recv_timeout(Duration::from_secs(30)));
+        thread::sleep(Duration::from_millis(50));
+        tx.send(5).unwrap();
+        assert_eq!(receiver.join().unwrap(), Ok(5));
+    }
+
+    #[test]
+    fn bounded_send_waits_for_room_and_gives_up_on_cancel() {
+        let (tx, rx) = bounded::<u32>(2);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let poll = Duration::from_millis(1);
+        tx.send_cancellable(1, &cancel, poll).unwrap();
+        tx.send_cancellable(2, &cancel, poll).unwrap();
+
+        // Full: the send goes through once the receiver makes room.
+        let sender = {
+            let (tx, cancel) = (tx.clone(), Arc::clone(&cancel));
+            thread::spawn(move || tx.send_cancellable(3, &cancel, poll))
+        };
+        thread::sleep(Duration::from_millis(50));
+        assert!(!sender.is_finished());
+        assert_eq!(rx.recv().unwrap(), 1);
+        assert_eq!(sender.join().unwrap(), Ok(()));
+
+        // Full again: the send gives up when cancelled.
+        let sender = {
+            let (tx, cancel) = (tx.clone(), Arc::clone(&cancel));
+            thread::spawn(move || tx.send_cancellable(4, &cancel, poll))
+        };
+        thread::sleep(Duration::from_millis(50));
+        assert!(!sender.is_finished());
+        cancel.store(true, Ordering::Release);
+        assert_eq!(sender.join().unwrap(), Err(SendError));
+        assert_eq!(rx.recv().unwrap(), 2);
+        assert_eq!(rx.recv().unwrap(), 3);
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+    }
 }

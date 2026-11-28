@@ -21,13 +21,15 @@ use thiserror::Error;
 
 mod affinity;
 pub mod channel;
+mod message;
+use message::Message;
 mod epoch;
 pub use epoch::{EpochEvent, EpochReceiver, EpochSendError, EpochSender, Tag};
 use epoch::{EpochPort, EpochRuntime, TagAccess, Tagged};
 pub use parking_lot;
 pub use piper_macros::pipeline;
 
-type Message = Box<dyn Any + Send>;
+type BoxedAny = Box<dyn Any + Send>;
 type DynAcquire = Arc<dyn Any + Send + Sync>;
 type AcquireFn<Out> = dyn Fn() -> Out + Send + Sync + 'static;
 
@@ -483,9 +485,9 @@ where
 {
     name: String,
     input: LinkReceiver,
-    input_stats: Arc<LinkStats>,
+    input_stats: LinkCounters,
     output: LinkSender,
-    output_stats: Arc<LinkStats>,
+    output_stats: LinkCounters,
     shutdown: Arc<AtomicBool>,
     abort: Arc<AtomicBool>,
     internal_failure: channel::Sender<InternalFailure>,
@@ -503,9 +505,9 @@ where
         Self {
             name: self.name.clone(),
             input: self.input.clone_for_external(),
-            input_stats: Arc::clone(&self.input_stats),
+            input_stats: self.input_stats.clone(),
             output: self.output.clone(),
-            output_stats: Arc::clone(&self.output_stats),
+            output_stats: self.output_stats.clone(),
             shutdown: Arc::clone(&self.shutdown),
             abort: Arc::clone(&self.abort),
             internal_failure: self.internal_failure.clone(),
@@ -532,7 +534,7 @@ where
 
     pub fn recv(&self) -> std::result::Result<In, RecvOutputError> {
         let input = self.input.recv().map_err(|_| RecvOutputError::Closed)?;
-        self.input_stats.drains.fetch_add(1, Ordering::Relaxed);
+        self.input_stats.drain();
         epoch::unpack::<In>(input)
             .map(|(value, _)| value)
             .map_err(|_| RecvOutputError::TypeMismatch)
@@ -546,7 +548,7 @@ where
                 LinkRecvError::Timeout => RecvOutputError::Timeout,
                 LinkRecvError::Closed => RecvOutputError::Closed,
             })?;
-        self.input_stats.drains.fetch_add(1, Ordering::Relaxed);
+        self.input_stats.drain();
         epoch::unpack::<In>(input)
             .map(|(value, _)| value)
             .map_err(|_| RecvOutputError::TypeMismatch)
@@ -558,16 +560,16 @@ where
             Err(LinkTryRecvError::Empty) => return Err(TryRecvOutputError::Empty),
             Err(LinkTryRecvError::Closed) => return Err(TryRecvOutputError::Closed),
         };
-        self.input_stats.drains.fetch_add(1, Ordering::Relaxed);
+        self.input_stats.drain();
         epoch::unpack::<In>(input)
             .map(|(value, _)| value)
             .map_err(|_| TryRecvOutputError::TypeMismatch)
     }
 
     pub fn send(&self, output: Out) -> std::result::Result<(), SendInputError> {
-        match self.output.send(Box::new(output)) {
+        match self.output.send(Message::new(output)) {
             Ok(()) => {
-                self.output_stats.arrivals.fetch_add(1, Ordering::Relaxed);
+                self.output_stats.arrival();
                 Ok(())
             }
             Err(_) => {
@@ -607,7 +609,7 @@ where
 
 pub struct PiperSender<In> {
     inner: LinkSender,
-    stats: Arc<LinkStats>,
+    stats: LinkCounters,
     shutdown: Arc<AtomicBool>,
     _marker: PhantomData<fn(In)>,
 }
@@ -616,7 +618,7 @@ impl<In> Clone for PiperSender<In> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
-            stats: Arc::clone(&self.stats),
+            stats: self.stats.clone(),
             shutdown: Arc::clone(&self.shutdown),
             _marker: PhantomData,
         }
@@ -632,9 +634,9 @@ where
             return Err(SendInputError);
         }
         self.inner
-            .send(Box::new(input))
+            .send(Message::new(input))
             .map_err(|_| SendInputError)?;
-        self.stats.arrivals.fetch_add(1, Ordering::Relaxed);
+        self.stats.arrival();
         Ok(())
     }
 
@@ -645,7 +647,7 @@ where
 
 pub struct PiperReceiver<Out> {
     inner: LinkReceiver,
-    stats: Arc<LinkStats>,
+    stats: LinkCounters,
     _marker: PhantomData<fn() -> Out>,
 }
 
@@ -653,7 +655,7 @@ impl<Out> Clone for PiperReceiver<Out> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
-            stats: Arc::clone(&self.stats),
+            stats: self.stats.clone(),
             _marker: PhantomData,
         }
     }
@@ -669,7 +671,7 @@ where
             if epoch::is_marker(&output) {
                 continue;
             }
-            self.stats.drains.fetch_add(1, Ordering::Relaxed);
+            self.stats.drain();
             return epoch::unpack::<Out>(output)
                 .map(|(value, _)| value)
                 .map_err(|_| RecvOutputError::TypeMismatch);
@@ -689,7 +691,7 @@ where
             if epoch::is_marker(&output) {
                 continue;
             }
-            self.stats.drains.fetch_add(1, Ordering::Relaxed);
+            self.stats.drain();
             return epoch::unpack::<Out>(output)
                 .map(|(value, _)| value)
                 .map_err(|_| RecvOutputError::TypeMismatch);
@@ -706,7 +708,7 @@ where
             if epoch::is_marker(&output) {
                 continue;
             }
-            self.stats.drains.fetch_add(1, Ordering::Relaxed);
+            self.stats.drain();
             return epoch::unpack::<Out>(output)
                 .map(|(value, _)| value)
                 .map_err(|_| TryRecvOutputError::TypeMismatch);
@@ -820,7 +822,7 @@ where
     E: Debug + Display + Send + 'static,
 {
     output: LinkSender,
-    output_stats: Arc<LinkStats>,
+    output_stats: LinkCounters,
     output_acquire: Option<Arc<AcquireFn<Out>>>,
     shutdown: Arc<AtomicBool>,
     abort: Arc<AtomicBool>,
@@ -844,7 +846,7 @@ where
     #[inline]
     pub fn emit(&mut self, output: Out) {
         let Some((tag, src)) = self.input_meta else {
-            self.send_message(Box::new(output));
+            self.send_message(Message::new(output));
             return;
         };
         let k = self.emit_index;
@@ -890,7 +892,7 @@ where
     /// Untagged inputs emit an untagged output.
     pub fn emit_with_seq(&mut self, output: Out, seq: u64) {
         match self.input_meta {
-            None => self.send_message(Box::new(output)),
+            None => self.send_message(Message::new(output)),
             Some((tag, _)) => {
                 self.emit_index += 1;
                 self.emit_tagged(
@@ -935,7 +937,7 @@ where
         };
         port.rt.add_item(port.out_link, tag.epoch);
         let src = port.out_src;
-        self.send_message(Box::new(Tagged {
+        self.send_message(Message::new(Tagged {
             tag,
             src,
             value: output,
@@ -946,7 +948,7 @@ where
     fn send_message(&mut self, message: Message) {
         match self.output.send(message) {
             Ok(()) => {
-                self.output_stats.arrivals.fetch_add(1, Ordering::Relaxed);
+                self.output_stats.arrival();
             }
             Err(_)
                 if !self.shutdown.load(Ordering::Acquire)
@@ -1077,7 +1079,7 @@ where
 
 struct RuntimeNodeContext {
     output: LinkSender,
-    output_stats: Arc<LinkStats>,
+    output_stats: LinkCounters,
     output_acquire: Option<DynAcquire>,
     shutdown: Arc<AtomicBool>,
     abort: Arc<AtomicBool>,
@@ -1815,10 +1817,10 @@ enum NodeFailure<E> {
 enum InternalFailure {
     Internal { message: String },
     Telemetry { message: String },
-    External { node: String, error: Message },
+    External { node: String, error: BoxedAny },
     /// A failure in code run outside the worker loop (epoch hooks); `failure`
     /// is a boxed `NodeFailure<E>`.
-    Node { node: String, failure: Message },
+    Node { node: String, failure: BoxedAny },
 }
 
 impl InternalFailure {
@@ -1848,9 +1850,9 @@ impl InternalFailure {
 struct UntypedExternalNode {
     name: String,
     input: LinkReceiver,
-    input_stats: Arc<LinkStats>,
+    input_stats: LinkCounters,
     output: LinkSender,
-    output_stats: Arc<LinkStats>,
+    output_stats: LinkCounters,
     shutdown: Arc<AtomicBool>,
     abort: Arc<AtomicBool>,
     internal_failure: channel::Sender<InternalFailure>,
@@ -2289,10 +2291,116 @@ impl Link {
     }
 }
 
+/// A counter on its own cache line, so the thread that owns it never contends
+/// with (or false-shares against) any other thread's counter.
+#[derive(Default)]
+#[repr(align(128))]
+struct CounterCell(AtomicU64);
+
+/// A total kept as one cell per counting endpoint. Counting an item touches
+/// only the endpoint's own cell; reading the total sums the cells.
+#[derive(Default)]
+struct CounterGroup {
+    cells: Mutex<CounterCells>,
+}
+
+struct CounterCells {
+    live: Vec<Arc<CounterCell>>,
+    /// Sum of the cells whose endpoint is gone.
+    retired: u64,
+    /// `live` is swept for dropped endpoints when it grows to this length.
+    sweep_at: usize,
+}
+
+impl Default for CounterCells {
+    fn default() -> Self {
+        Self {
+            live: Vec::new(),
+            retired: 0,
+            sweep_at: 64,
+        }
+    }
+}
+
+impl CounterCells {
+    /// Folds the cells of dropped endpoints into `retired` and returns the total.
+    fn sweep(&mut self) -> u64 {
+        let mut retired = self.retired;
+        let mut total = 0_u64;
+        self.live.retain(|cell| {
+            // Check for the endpoint first: once nobody else holds the cell,
+            // the count read afterwards is final.
+            let endpoint_gone = Arc::strong_count(cell) == 1;
+            let count = cell.0.load(Ordering::Relaxed);
+            if endpoint_gone {
+                retired += count;
+            } else {
+                total += count;
+            }
+            !endpoint_gone
+        });
+        self.retired = retired;
+        retired + total
+    }
+}
+
+impl CounterGroup {
+    fn cell(&self) -> Arc<CounterCell> {
+        let cell = Arc::new(CounterCell::default());
+        let mut cells = self.cells.lock();
+        if cells.live.len() >= cells.sweep_at {
+            cells.sweep();
+            cells.sweep_at = (cells.live.len() * 2).max(64);
+        }
+        cells.live.push(Arc::clone(&cell));
+        cell
+    }
+
+    fn load(&self) -> u64 {
+        self.cells.lock().sweep()
+    }
+}
+
 #[derive(Default)]
 struct LinkStats {
-    arrivals: AtomicU64,
-    drains: AtomicU64,
+    arrivals: CounterGroup,
+    drains: CounterGroup,
+}
+
+impl LinkStats {
+    fn counters(self: &Arc<Self>) -> LinkCounters {
+        LinkCounters {
+            arrivals: self.arrivals.cell(),
+            drains: self.drains.cell(),
+            shared: Arc::clone(self),
+        }
+    }
+}
+
+/// One endpoint's private counters for a link. Cloning gives the clone its own
+/// cells, so endpoints on different threads never write the same cache line.
+struct LinkCounters {
+    shared: Arc<LinkStats>,
+    arrivals: Arc<CounterCell>,
+    drains: Arc<CounterCell>,
+}
+
+impl Clone for LinkCounters {
+    fn clone(&self) -> Self {
+        self.shared.counters()
+    }
+}
+
+impl LinkCounters {
+    #[inline]
+    fn arrival(&self) {
+        self.arrivals.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn drain(&self) {
+        self.drains.0.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2909,11 +3017,11 @@ where
 {
     node_index: usize,
     stage: Arc<dyn DynNode<E>>,
-    initial_state: Option<Message>,
+    initial_state: Option<BoxedAny>,
     input: LinkReceiver,
-    input_stats: Arc<LinkStats>,
+    input_stats: LinkCounters,
     output: LinkSender,
-    output_stats: Arc<LinkStats>,
+    output_stats: LinkCounters,
     output_acquire: Option<DynAcquire>,
     is_input_stage: bool,
     retire: Arc<RetireControl>,
@@ -2932,17 +3040,17 @@ where
 
 struct MergeRequest {
     source_worker_id: usize,
-    state_receiver: channel::Receiver<Message>,
+    state_receiver: channel::Receiver<BoxedAny>,
 }
 
 struct WeightedBranchAssignment {
     node_index: usize,
     input: LinkReceiver,
-    input_stats: Arc<LinkStats>,
+    input_stats: LinkCounters,
     left_output: LinkSender,
-    left_output_stats: Arc<LinkStats>,
+    left_output_stats: LinkCounters,
     right_output: LinkSender,
-    right_output_stats: Arc<LinkStats>,
+    right_output_stats: LinkCounters,
     left_queue_len: Arc<AtomicUsize>,
     right_queue_len: Arc<AtomicUsize>,
     controller: WeightedBranchController,
@@ -3043,8 +3151,8 @@ impl WeightedBranchController {
         elapsed_secs: f64,
         alpha: f64,
     ) {
-        let arrivals = stats.arrivals.load(Ordering::Relaxed);
-        let drains = stats.drains.load(Ordering::Relaxed);
+        let arrivals = stats.arrivals.load();
+        let drains = stats.drains.load();
         let delta_arrivals = arrivals.saturating_sub(arm.last_arrivals);
         let delta_drains = drains.saturating_sub(arm.last_drains);
         arm.last_arrivals = arrivals;
@@ -3163,7 +3271,7 @@ where
     Parked {
         worker_id: usize,
         node_index: usize,
-        returned_state: Option<Message>,
+        returned_state: Option<BoxedAny>,
     },
     MergeCompleted {
         worker_id: usize,
@@ -3195,12 +3303,12 @@ where
 
 struct RetireControl {
     requested: AtomicBool,
-    transfer_sender: Mutex<Option<channel::Sender<Message>>>,
+    transfer_sender: Mutex<Option<channel::Sender<BoxedAny>>>,
 }
 
 enum RetireAction {
     Cleanup,
-    Transfer(channel::Sender<Message>),
+    Transfer(channel::Sender<BoxedAny>),
 }
 
 impl RetireControl {
@@ -3215,7 +3323,7 @@ impl RetireControl {
         self.requested.store(true, Ordering::Release);
     }
 
-    fn request_transfer(&self, sender: channel::Sender<Message>) {
+    fn request_transfer(&self, sender: channel::Sender<BoxedAny>) {
         *self.transfer_sender.lock() = Some(sender);
         self.requested.store(true, Ordering::Release);
     }
@@ -3238,6 +3346,9 @@ struct WorkerStats {
     process_nanos: AtomicU64,
     wait_nanos: AtomicU64,
     processed_items: AtomicU64,
+    /// Bumped by the supervisor each time it collects these stats, so the
+    /// worker publishes what it has before the next collection.
+    collections: AtomicU64,
 }
 
 impl WorkerStats {
@@ -3268,7 +3379,7 @@ enum PendingScale {
         source_worker_id: usize,
         target_worker_id: usize,
         node_index: usize,
-        state_receiver: Option<channel::Receiver<Message>>,
+        state_receiver: Option<channel::Receiver<BoxedAny>>,
         waiting_for_target: bool,
     },
 }
@@ -3735,8 +3846,8 @@ where
 
         let input_sender = links[input_link].make_output();
         let output_receiver = links[output_link].make_input();
-        let input_stats = Arc::clone(&links[input_link].stats);
-        let output_stats = Arc::clone(&links[output_link].stats);
+        let input_stats = links[input_link].stats.counters();
+        let output_stats = links[output_link].stats.counters();
 
         for &(index, _) in &extras.bounded_links {
             if index >= link_count {
@@ -3871,9 +3982,9 @@ where
                 external_nodes[external_index] = Some(UntypedExternalNode {
                     name: stage.name.clone(),
                     input: links[stage.input_link].make_input(),
-                    input_stats: Arc::clone(&links[stage.input_link].stats),
+                    input_stats: links[stage.input_link].stats.counters(),
                     output: links[stage.output_links[0]].make_output(),
-                    output_stats: Arc::clone(&links[stage.output_links[0]].stats),
+                    output_stats: links[stage.output_links[0]].stats.counters(),
                     shutdown: Arc::clone(&shutdown),
                     abort: Arc::clone(&abort),
                     internal_failure: internal_failure_sender.clone(),
@@ -3990,7 +4101,7 @@ where
                     let bound = stage_impl.bind_epoch(
                         RuntimeNodeContext {
                             output: links[out_link].make_output(),
-                            output_stats: Arc::clone(&links[out_link].stats),
+                            output_stats: links[out_link].stats.counters(),
                             output_acquire: stage.output_acquire.clone(),
                             shutdown: Arc::clone(&shutdown),
                             abort: Arc::clone(&abort),
@@ -4108,7 +4219,7 @@ where
         Ok(EpochSender {
             rt: Arc::clone(rt),
             inner: self.sender.inner.clone(),
-            stats: Arc::clone(&self.sender.stats),
+            stats: self.sender.stats.clone(),
             shutdown: Arc::clone(&self.shutdown),
             epoch: 0,
             seq: 0,
@@ -4122,7 +4233,7 @@ where
     pub fn epoch_receiver(&self) -> EpochReceiver<Out> {
         EpochReceiver {
             inner: self.receiver.inner.clone(),
-            stats: Arc::clone(&self.receiver.stats),
+            stats: self.receiver.stats.clone(),
             pending: Default::default(),
             gate: epoch::EpochGateHandle::new(),
             ready: Default::default(),
@@ -5402,7 +5513,7 @@ where
                                 {
                                     if let Some(retire) = workers[worker_id].retire.as_ref() {
                                         let (state_sender, state_receiver) =
-                                            channel::unbounded::<Message>();
+                                            channel::unbounded::<BoxedAny>();
                                         retire.request_transfer(state_sender);
                                         pending_scale = Some(PendingScale::MergeDown {
                                             source_worker_id: worker_id,
@@ -5574,7 +5685,7 @@ fn drain_internal_failures<E>(
 const FIXED_MODE_IDLE_WAIT: Duration = Duration::from_millis(50);
 
 struct SupervisorResult {
-    returned_states: Vec<Message>,
+    returned_states: Vec<BoxedAny>,
 }
 
 fn spawn_worker<E>(
@@ -5659,11 +5770,11 @@ where
         let assignment = WeightedBranchAssignment {
             node_index,
             input: links[stage.input_link].make_input(),
-            input_stats: Arc::clone(&links[stage.input_link].stats),
+            input_stats: links[stage.input_link].stats.counters(),
             left_output: links[left_link].make_output(),
-            left_output_stats: Arc::clone(&links[left_link].stats),
+            left_output_stats: links[left_link].stats.counters(),
             right_output: links[right_link].make_output(),
-            right_output_stats: Arc::clone(&links[right_link].stats),
+            right_output_stats: links[right_link].stats.counters(),
             left_queue_len: Arc::clone(&link_queue_lens[left_link]),
             right_queue_len: Arc::clone(&link_queue_lens[right_link]),
             controller: WeightedBranchController::new(branch_config),
@@ -5716,9 +5827,9 @@ where
         stage: Arc::clone(stage_impl),
         initial_state: None,
         input: links[stage.input_link].make_input(),
-        input_stats: Arc::clone(&links[stage.input_link].stats),
+        input_stats: links[stage.input_link].stats.counters(),
         output,
-        output_stats: Arc::clone(&links[output_link].stats),
+        output_stats: links[output_link].stats.counters(),
         output_acquire: stage.output_acquire.clone(),
         is_input_stage: stage.input_link == input_link,
         retire: Arc::clone(&retire),
@@ -5800,6 +5911,92 @@ fn worker_loop<E>(
     let _ = event_sender.send(WorkerEvent::Stopped);
 }
 
+/// Times a worker's processing and waiting with as few clock reads as the
+/// workload allows (a clock read costs about as much as a queue operation).
+///
+/// Time is split into spans. A span of work covers a run of consecutive items
+/// that were already queued when the worker asked for them, so the whole span
+/// is processing time and one clock read at its end measures all of its items.
+/// A span of waiting is measured exactly, with a read on each side.
+///
+/// Items and their time are published together, so `process_nanos /
+/// processed_items` is always a ratio over the same items. The run length
+/// adapts to the measured time per item: slow items are timed one by one, and
+/// only items faster than [`Self::TARGET_SPAN_NANOS`] share a clock read. A
+/// run also ends at the first item finished after the supervisor collected the
+/// stats, so every collection sees everything finished before the last one,
+/// as it does with per-item timing.
+struct WorkTiming<'a> {
+    stats: &'a WorkerStats,
+    /// Start of the span being measured.
+    mark: Instant,
+    /// Items processed since `mark`.
+    items: u64,
+    /// Items after which the span of work is closed.
+    run_len: u64,
+    /// `stats.collections` when the last span was closed.
+    collections: u64,
+}
+
+impl<'a> WorkTiming<'a> {
+    const MAX_RUN_LEN: u64 = 16;
+    const TARGET_SPAN_NANOS: u64 = 8_000;
+
+    fn new(stats: &'a WorkerStats) -> Self {
+        Self {
+            stats,
+            mark: Instant::now(),
+            items: 0,
+            run_len: 1,
+            collections: stats.collections.load(Ordering::Relaxed),
+        }
+    }
+
+    #[inline]
+    fn item_done(&mut self) {
+        self.items += 1;
+        if self.items >= self.run_len
+            || self.stats.collections.load(Ordering::Relaxed) != self.collections
+        {
+            self.close_work();
+        }
+    }
+
+    /// Publishes the items processed since `mark` and the time they took.
+    fn close_work(&mut self) {
+        let now = Instant::now();
+        let nanos = duration_nanos_u64(now.duration_since(self.mark));
+        self.stats.process_nanos.fetch_add(nanos, Ordering::Relaxed);
+        self.stats
+            .processed_items
+            .fetch_add(self.items, Ordering::Relaxed);
+        let per_item = (nanos / self.items).max(1);
+        self.run_len = (Self::TARGET_SPAN_NANOS / per_item).clamp(1, Self::MAX_RUN_LEN);
+        self.items = 0;
+        self.mark = now;
+        self.collections = self.stats.collections.load(Ordering::Relaxed);
+    }
+
+    /// Call before blocking for an item (and before leaving the loop).
+    #[inline]
+    fn before_wait(&mut self) {
+        if self.items > 0 {
+            self.close_work();
+        }
+    }
+
+    /// Call when a blocking receive returns, with or without an item.
+    #[inline]
+    fn after_wait(&mut self) {
+        let now = Instant::now();
+        self.stats.wait_nanos.fetch_add(
+            duration_nanos_u64(now.duration_since(self.mark)),
+            Ordering::Relaxed,
+        );
+        self.mark = now;
+    }
+}
+
 fn run_assignment<E>(
     worker_id: usize,
     worker_name: &str,
@@ -5828,7 +6025,7 @@ fn run_assignment<E>(
     affinity::apply(assignment.core_affinity.as_deref());
     let mut ctx = match assignment.stage.make_context(RuntimeNodeContext {
         output: assignment.output.clone(),
-        output_stats: Arc::clone(&assignment.output_stats),
+        output_stats: assignment.output_stats.clone(),
         output_acquire: assignment.output_acquire.clone(),
         shutdown: Arc::clone(&assignment.shutdown),
         abort: Arc::clone(&assignment.abort),
@@ -5852,6 +6049,7 @@ fn run_assignment<E>(
     let _ = event_sender.send(WorkerEvent::Started { worker_id });
 
     let mut exit = WorkerExit::Graceful;
+    let mut timing = WorkTiming::new(&assignment.stats);
 
     loop {
         if assignment.abort.load(Ordering::Acquire) {
@@ -5881,77 +6079,68 @@ fn run_assignment<E>(
             exit = WorkerExit::Retire(retire);
             break;
         }
-        let wait_started = Instant::now();
-        match assignment.input.recv_poll(assignment.poll_interval) {
-            RecvPoll::Item(input) => {
-                assignment.stats.wait_nanos.fetch_add(
-                    duration_nanos_u64(wait_started.elapsed()),
-                    Ordering::Relaxed,
-                );
-                assignment
-                    .input_stats
-                    .drains
-                    .fetch_add(1, Ordering::Relaxed);
-                let process_started = Instant::now();
-                let result = assignment
-                    .stage
-                    .process_box(state.as_mut(), input, ctx.as_mut());
-                match result {
-                    Ok(None) => {}
-                    Ok(Some(epoch)) => {
-                        if let Some(rt) = &epoch_rt {
-                            rt.finish(input_link, epoch);
+
+        // An item that is already queued is taken without reading the clock.
+        let input = match assignment.input.try_recv() {
+            Ok(input) => input,
+            Err(_) => {
+                timing.before_wait();
+                match assignment.input.recv_poll(assignment.poll_interval) {
+                    RecvPoll::Item(input) => {
+                        timing.after_wait();
+                        input
+                    }
+                    RecvPoll::Timeout => {
+                        timing.after_wait();
+                        if assignment.abort.load(Ordering::Acquire) {
+                            exit = WorkerExit::Abort;
+                            break;
                         }
+                        if assignment.input.is_terminated()
+                            || (assignment.shutdown.load(Ordering::Acquire)
+                                && assignment
+                                    .input
+                                    .should_stop_on_shutdown_timeout(assignment.is_input_stage))
+                        {
+                            break;
+                        }
+                        continue;
                     }
-                    Err(failure) => {
-                        let _ = event_sender.send(WorkerEvent::Failed {
-                            worker_id,
-                            node_index,
-                            worker: worker_name.to_string(),
-                            failure,
-                        });
-                        return;
+                    RecvPoll::Disconnected => {
+                        timing.after_wait();
+                        if assignment.abort.load(Ordering::Acquire) {
+                            exit = WorkerExit::Abort;
+                        }
+                        break;
                     }
-                }
-                assignment.stats.process_nanos.fetch_add(
-                    duration_nanos_u64(process_started.elapsed()),
-                    Ordering::Relaxed,
-                );
-                assignment
-                    .stats
-                    .processed_items
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            RecvPoll::Timeout => {
-                assignment.stats.wait_nanos.fetch_add(
-                    duration_nanos_u64(wait_started.elapsed()),
-                    Ordering::Relaxed,
-                );
-                if assignment.abort.load(Ordering::Acquire) {
-                    exit = WorkerExit::Abort;
-                    break;
-                }
-                if assignment.input.is_terminated()
-                    || (assignment.shutdown.load(Ordering::Acquire)
-                        && assignment
-                            .input
-                            .should_stop_on_shutdown_timeout(assignment.is_input_stage))
-                {
-                    break;
                 }
             }
-            RecvPoll::Disconnected => {
-                assignment.stats.wait_nanos.fetch_add(
-                    duration_nanos_u64(wait_started.elapsed()),
-                    Ordering::Relaxed,
-                );
-                if assignment.abort.load(Ordering::Acquire) {
-                    exit = WorkerExit::Abort;
+        };
+
+        assignment.input_stats.drain();
+        let result = assignment
+            .stage
+            .process_box(state.as_mut(), input, ctx.as_mut());
+        match result {
+            Ok(None) => {}
+            Ok(Some(epoch)) => {
+                if let Some(rt) = &epoch_rt {
+                    rt.finish(input_link, epoch);
                 }
-                break;
+            }
+            Err(failure) => {
+                let _ = event_sender.send(WorkerEvent::Failed {
+                    worker_id,
+                    node_index,
+                    worker: worker_name.to_string(),
+                    failure,
+                });
+                return;
             }
         }
+        timing.item_done();
     }
+    timing.before_wait();
 
     drop(ctx);
     match exit {
@@ -6072,8 +6261,7 @@ fn run_weighted_branch_assignment<E>(
                 );
                 assignment
                     .input_stats
-                    .drains
-                    .fetch_add(1, Ordering::Relaxed);
+                    .drain();
 
                 let now = Instant::now();
                 let elapsed = now.duration_since(last_controller_sample);
@@ -6081,8 +6269,8 @@ fn run_weighted_branch_assignment<E>(
                     last_controller_sample = now;
                     assignment.controller.sample_arms(
                         elapsed.as_secs_f64().max(0.000_001),
-                        &assignment.left_output_stats,
-                        &assignment.right_output_stats,
+                        &assignment.left_output_stats.shared,
+                        &assignment.right_output_stats.shared,
                         assignment.left_queue_len.load(Ordering::Relaxed),
                         assignment.right_queue_len.load(Ordering::Relaxed),
                     );
@@ -6101,7 +6289,7 @@ fn run_weighted_branch_assignment<E>(
                 let mut message = message;
                 let mut finished_epoch = None;
                 if let Some(branch) = &assignment.epoch {
-                    if let Some((tag, src)) = (branch.access.read)(&*message) {
+                    if let Some((tag, src)) = (branch.access.read)(&message) {
                         let (link, out_src) = if route_left {
                             (branch.left_link, branch.left_src)
                         } else {
@@ -6110,7 +6298,7 @@ fn run_weighted_branch_assignment<E>(
                         let seq = epoch::derive_seq(tag.seq, 0, 1, branch.in_producers, src)
                             .unwrap_or(tag.seq);
                         (branch.access.write)(
-                            &mut *message,
+                            &mut message,
                             Tag {
                                 epoch: tag.epoch,
                                 seq,
@@ -6128,7 +6316,7 @@ fn run_weighted_branch_assignment<E>(
                 }
                 match sent {
                     Ok(()) => {
-                        output_stats.arrivals.fetch_add(1, Ordering::Relaxed);
+                        output_stats.arrival();
                         assignment
                             .stats
                             .processed_items
@@ -6189,7 +6377,7 @@ fn drain_worker_events<E>(
     pending_scale: &mut Option<PendingScale>,
     abort: &Arc<AtomicBool>,
     stored_failure: &mut Option<PiperError<E>>,
-    returned_states: &mut Vec<Message>,
+    returned_states: &mut Vec<BoxedAny>,
 ) where
     E: Debug + Display + Send + 'static,
 {
@@ -6395,8 +6583,8 @@ const DEFAULT_BACKLOG_DRAIN_SECS: f64 = 1.0;
 fn sample_links(links: &[Link], elapsed: Duration, controls: &mut [LinkControl]) {
     let seconds = elapsed.as_secs_f64().max(0.000_001);
     for (index, link) in links.iter().enumerate() {
-        let arrivals = link.stats.arrivals.load(Ordering::Relaxed);
-        let drains = link.stats.drains.load(Ordering::Relaxed);
+        let arrivals = link.stats.arrivals.load();
+        let drains = link.stats.drains.load();
         let delta_arrivals = arrivals.saturating_sub(controls[index].last_arrivals);
         let delta_drains = drains.saturating_sub(controls[index].last_drains);
         let len = link.queue_len().unwrap_or(0);
@@ -6496,6 +6684,7 @@ fn collect_node_samples<E>(
             sample.process_nanos += stats.process_nanos.swap(0, Ordering::Relaxed);
             sample.wait_nanos += stats.wait_nanos.swap(0, Ordering::Relaxed);
             sample.processed_items += stats.processed_items.swap(0, Ordering::Relaxed);
+            stats.collections.fetch_add(1, Ordering::Relaxed);
         }
 
         let control = &mut controls[node_index];
@@ -7376,10 +7565,11 @@ mod tests {
             },
         }];
         let mut controls = vec![LinkControl::default()];
+        let counters = links[0].stats.counters();
 
         for _ in 0..10 {
-            sender.send(Box::new(1_u8)).unwrap();
-            links[0].stats.arrivals.fetch_add(1, Ordering::Relaxed);
+            sender.send(Message::new(1_u8)).unwrap();
+            counters.arrival();
         }
         sample_links(&links, Duration::from_secs(1), &mut controls);
 

@@ -53,14 +53,10 @@ pub(crate) type ItemMeta = Option<(Tag, u32)>;
 #[inline]
 pub(crate) fn unpack<T: 'static>(message: Message) -> std::result::Result<(T, ItemMeta), Message> {
     match message.downcast::<T>() {
-        Ok(value) => Ok((*value, None)),
-        Err(message) => match message.downcast::<Tagged<T>>() {
-            Ok(tagged) => {
-                let tagged = *tagged;
-                Ok((tagged.value, Some((tagged.tag, tagged.src))))
-            }
-            Err(message) => Err(message),
-        },
+        Ok(value) => Ok((value, None)),
+        Err(message) => message
+            .downcast::<Tagged<T>>()
+            .map(|tagged| (tagged.value, Some((tagged.tag, tagged.src)))),
     }
 }
 
@@ -69,13 +65,13 @@ pub(crate) fn is_marker(message: &Message) -> bool {
     message.is::<EpochMarker>()
 }
 
-fn read_meta<T: Send + 'static>(message: &dyn Any) -> ItemMeta {
+fn read_meta<T: Send + 'static>(message: &Message) -> ItemMeta {
     message
         .downcast_ref::<Tagged<T>>()
         .map(|tagged| (tagged.tag, tagged.src))
 }
 
-fn write_meta<T: Send + 'static>(message: &mut dyn Any, tag: Tag, src: u32) {
+fn write_meta<T: Send + 'static>(message: &mut Message, tag: Tag, src: u32) {
     if let Some(tagged) = message.downcast_mut::<Tagged<T>>() {
         tagged.tag = tag;
         tagged.src = src;
@@ -86,8 +82,8 @@ fn write_meta<T: Send + 'static>(message: &mut dyn Any, tag: Tag, src: u32) {
 /// weighted branch that forward messages without knowing their type).
 #[derive(Clone, Copy)]
 pub(crate) struct TagAccess {
-    pub(crate) read: fn(&dyn Any) -> ItemMeta,
-    pub(crate) write: fn(&mut dyn Any, Tag, u32),
+    pub(crate) read: fn(&Message) -> ItemMeta,
+    pub(crate) write: fn(&mut Message, Tag, u32),
 }
 
 impl TagAccess {
@@ -266,7 +262,7 @@ impl EpochRuntime {
     fn link_done(&self, link: usize, epoch: u64) {
         if link == self.output_link {
             if let Some(sender) = self.marker.lock().as_ref() {
-                let _ = sender.send(Box::new(EpochMarker { epoch }));
+                let _ = sender.send(Message::new(EpochMarker { epoch }));
             }
             self.window[(epoch as usize) & self.window_mask].store(0, Ordering::Release);
             self.open.fetch_sub(1, Ordering::AcqRel);
@@ -810,7 +806,7 @@ struct ZipInner<Out: Send + 'static, E: Debug + Display + Send + 'static> {
 pub(crate) struct EpochZipNode<Out: Send + 'static, E: Debug + Display + Send + 'static> {
     name: String,
     sides: usize,
-    read: fn(&dyn Any) -> ItemMeta,
+    read: fn(&Message) -> ItemMeta,
     assemble: fn(Vec<Message>) -> Option<Out>,
     node_index: AtomicUsize,
     pending: Mutex<BTreeMap<u64, ZipSlot>>,
@@ -826,7 +822,7 @@ impl<Out: Send + 'static, E: Debug + Display + Send + 'static> EpochZipNode<Out,
     pub(crate) fn new(
         name: String,
         sides: usize,
-        read: fn(&dyn Any) -> ItemMeta,
+        read: fn(&Message) -> ItemMeta,
         assemble: fn(Vec<Message>) -> Option<Out>,
     ) -> Self {
         Self {
@@ -917,7 +913,7 @@ impl<Out: Send + 'static, E: Debug + Display + Send + 'static> DynNode<E> for Ep
         _ctx: &mut dyn Any,
     ) -> std::result::Result<Option<u64>, NodeFailure<E>> {
         let core = &self.core;
-        let Some((tag, src)) = (core.read)(&*input) else {
+        let Some((tag, src)) = (core.read)(&input) else {
             return Err(NodeFailure::Epoch {
                 epoch: None,
                 message: "epoch zip received an untagged item".to_string(),
@@ -964,15 +960,15 @@ fn take_tagged<T: Send + 'static>(message: Message) -> Option<T> {
     message
         .downcast::<Tagged<T>>()
         .ok()
-        .map(|tagged| (*tagged).value)
+        .map(|tagged| tagged.value)
 }
 
-pub(crate) fn read2<A: Send + 'static, B: Send + 'static>(message: &dyn Any) -> ItemMeta {
+pub(crate) fn read2<A: Send + 'static, B: Send + 'static>(message: &Message) -> ItemMeta {
     read_meta::<A>(message).or_else(|| read_meta::<B>(message))
 }
 
 pub(crate) fn read3<A: Send + 'static, B: Send + 'static, C: Send + 'static>(
-    message: &dyn Any,
+    message: &Message,
 ) -> ItemMeta {
     read_meta::<A>(message)
         .or_else(|| read_meta::<B>(message))
@@ -1017,7 +1013,7 @@ pub enum EpochSendError {
 pub struct EpochSender<In> {
     pub(crate) rt: Arc<EpochRuntime>,
     pub(crate) inner: LinkSender,
-    pub(crate) stats: Arc<LinkStats>,
+    pub(crate) stats: LinkCounters,
     pub(crate) shutdown: Arc<AtomicBool>,
     pub(crate) epoch: u64,
     pub(crate) seq: u64,
@@ -1066,13 +1062,13 @@ where
         let input_link = self.rt.input_link;
         self.rt.add_item(input_link, tag.epoch);
         self.inner
-            .send(Box::new(Tagged {
+            .send(Message::new(Tagged {
                 tag,
                 src: 0,
                 value: input,
             }))
             .map_err(|_| EpochSendError::Closed)?;
-        self.stats.arrivals.fetch_add(1, Ordering::Relaxed);
+        self.stats.arrival();
         Ok(tag)
     }
 
@@ -1110,7 +1106,7 @@ pub enum EpochEvent<T> {
 /// index), then `EndOfEpoch { epoch: k }`, epochs in increasing order.
 pub struct EpochReceiver<Out> {
     pub(crate) inner: LinkReceiver,
-    pub(crate) stats: Arc<LinkStats>,
+    pub(crate) stats: LinkCounters,
     pub(crate) pending: BTreeMap<u64, Vec<(u64, u32, Out)>>,
     pub(crate) gate: EpochGateHandle,
     pub(crate) ready: VecDeque<EpochEvent<Out>>,
@@ -1144,7 +1140,7 @@ where
             }
             return Ok(());
         }
-        self.stats.drains.fetch_add(1, Ordering::Relaxed);
+        self.stats.drain();
         match unpack::<Out>(message) {
             Ok((value, None)) => self.ready.push_back(EpochEvent::Untagged(value)),
             Ok((value, Some((tag, src)))) => self

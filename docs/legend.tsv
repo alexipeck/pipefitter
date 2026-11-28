@@ -1,0 +1,2 @@
+term	category	expansion	description	source
+hop	metric	one link traversal	One item crossing one link: a send by the upstream endpoint plus a receive by the downstream one. Per-item channel costs are quoted per hop.	
