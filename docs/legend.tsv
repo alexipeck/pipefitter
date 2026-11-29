@@ -1,7 +1,20 @@
 term	category	expansion	description	source
+accountant	project		The lock and waiter queue shared by all budgets of one tree. A charge that fits while nobody waits does not touch it.	src/budget.rs
 anchor	project		A node marked with anchor(..). Under the default scaler it is the node that scales on its own queue, and the only kind that gives a worker up when the worker cap is reached; other nodes follow it.	src/lib.rs
+bucket	project		One of 1024 groups of keys (partition value modulo 1024). A table maps buckets to workers; rebalancing moves whole buckets.	src/keyed.rs
+budget	project		A named, bounded amount of a resource (memory first). Budgets nest: a charge counts in the budget it names and in every budget that contains it.	src/budget.rs
 ceiling	project		Under flow scaling: a temporary limit on a node's workers, set when added workers did not make the node faster (its workers wait on each other or for a processor). It expires and is probed again.	src/flow.rs
+charge	project		An amount held in a budget, as a Charge value; dropping it gives the amount back. An item on a charged link holds one from emit until the node that takes it has processed it.	src/budget.rs
+envelope	project		The wrapper an item travels in on a weighted link: the item, the weight it was admitted at, and its charge.	src/weight.rs
 flow scaling	project		Opt-in scaler (PipelineGraphBuilder::flow_scaling) that needs no anchor: each tick it works out worker counts for the whole graph together, from each node's measured rate per worker and outputs per input, within a budget counted in processor time rather than threads.	src/flow.rs
+gate	project		The counter on a weighted or keyed link that holds senders back at the link's item and byte bounds.	src/weight.rs
+handoff	project		The transfer of a moved bucket's key states from one worker of a keyed node to another, ordered by markers in both workers' queues.	src/keyed.rs
 hop	metric	one link traversal	One item crossing one link: a send by the upstream endpoint plus a receive by the downstream one. Per-item channel costs are quoted per hop.	
+keyed node	project		A node made with keyed_node(..) from a KeyedNode: it keeps state per key and is told when a key starts and ends.	src/keyed.rs
+memory-bound	project		A node held up on a budget or pool for more than a twentieth of its workers' time, or for which the budgets lack room for what one more worker is expected to hold (NodeScalingState::MemoryBound). It is not grown.	src/resources.rs
 oracle	method		In scaler benchmarks: the best fixed worker allocation for a workload, found by sweeping fixed_threads counts in fixed mode. Scalers are judged by how close they get to it.	examples/scaler_bench.rs
+partitioned link	project		The input link of a keyed node: every item with the same key goes to the same worker, through a queue per worker.	src/keyed.rs
+reservation	project		A charge taken in one piece before the work that needs it starts (Budget::reserve). Reported separately from other charges.	src/budget.rs
+time split	metric		A node's worker time since the start, divided into computing, waiting for input, blocked on output, blocked on a budget, blocked on a pool, and waiting for a key handoff (NodeSnapshot::time).	src/lib.rs
+weighted link	project		A link with a weight function (weigh_link, weighted_link): it knows the bytes it has queued and can be byte-bounded or charged to a budget.	src/weight.rs
 worker-seconds	metric		Sum over a run of active workers times elapsed time: what a run cost in threads held, whether or not they were busy.	examples/scaler_bench.rs

@@ -43,11 +43,11 @@ thread_local! {
 /// Measures how long the current thread is held up sending into a full
 /// bounded channel. The clock is only read once a send has found the channel
 /// full, so sends that go straight through cost nothing extra.
-pub(crate) struct BlockedSend(std::time::Instant);
+pub(crate) struct BlockedSend(std::time::Instant, #[allow(dead_code)] crate::budget::BlockMark);
 
 impl BlockedSend {
     pub(crate) fn start() -> Self {
-        Self(std::time::Instant::now())
+        Self(std::time::Instant::now(), crate::budget::BlockMark::start())
     }
 }
 

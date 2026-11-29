@@ -179,7 +179,7 @@ Auto-scaling never retires a node's last worker, so a node with an open epoch al
 
 ### Fixed mode
 
-`builder.fixed_mode()` turns off auto-scaling and spare parked workers. It also stops the supervisor's periodic sampling: the supervisor sleeps until a worker event or a shutdown. Each node runs its starting worker count. Combine it with `fixed_threads(n)` for the lowest overhead. Because nothing is sampled, telemetry rates and queue trends stay at zero, and a weighted branch routes on queue lengths that are never updated.
+`builder.fixed_mode()` turns off auto-scaling and spare parked workers. It also stops the supervisor's periodic sampling: the supervisor sleeps until a worker event or a shutdown. Each node runs its starting worker count. Combine it with `fixed_threads(n)` for the lowest overhead. Because nothing is sampled, telemetry rates and queue trends stay at zero, and a weighted branch routes on queue lengths that are never updated. Each node's processed count and its time split are still collected.
 
 ### Flow scaling (experimental)
 
@@ -206,6 +206,75 @@ Limits to know about:
 
 ```bash
 cargo run --release --example scaler_bench -- two_heavy flow
+```
+
+### Budgets (experimental)
+
+A budget is a named, bounded amount of memory. `builder.budget("frames", bytes)` makes one, and `builder.budget_within(&total, "frames", bytes)` makes one inside another: a charge counts in the budget it names and in every budget above it, and whichever is full holds the charge back.
+
+What can be charged:
+
+- **Items on a link.** `builder.weigh_link(link, |item| bytes)` (or `weighted_link` for types that implement `Weighted`) gives items a weight. `builder.byte_bounded_link(link, max_bytes)` then bounds the bytes queued, and `builder.charge_link(link, &budget)` charges each item from the moment it is emitted until the node that takes it has processed it. An emit waits while there is no room. An item heavier than a whole bound or budget is let in when that bound or budget is empty, so it is neither refused nor stuck.
+- **Reservations.** `budget.reserve(bytes)` takes all of it or waits; nothing is held while waiting. Reserve where a unit of work enters the graph, not in the node that finishes it, or the reservations can starve the work that would free them. `charge.resize(bytes)` grows or shrinks one.
+- **Pools.** `Pool::new(name, PoolLimits::default().max_buffers(n), factory)` hands out buffers and waits when all are out (`acquire`, `try_acquire`, `acquire_timeout`). A pool `charged_to(&budget)` keeps each buffer charged while it exists. `with_reusable_output` is unchanged: it makes a buffer whenever none is waiting.
+- **Caches.** `Cache::new(name, &budget)` is a keyed cache whose entries are evicted, least recently used first, when a request on its budget would otherwise wait. An entry somebody holds is pinned.
+- **Anything else.** `budget.charge(bytes)` returns a `Charge`; dropping it gives the bytes back. `budget.hold(value, bytes)` ties a charge to a value, so data shared in an `Arc` is counted once.
+
+Who owns an item's charge: by default it is released when the consuming node's `process` returns. A node that keeps the item calls `take_input_charge()` and holds the `Charge` with it; a node that re-emits the item calls `forward_input_charge()` before `emit`, and the charge moves to the output instead of being taken twice. `Charge::split` and `Charge::merge` follow items that are split or merged.
+
+Waiting is fair: a request never takes room from a budget an earlier waiter is held up on. Every wait ends when the pipeline aborts.
+
+The scalers keep within budgets. A node held up on a budget or pool is reported as `NodeScalingState::MemoryBound` and is not grown; nor is a node when the budgets lack room for what one more worker is expected to hold (the most one worker was seen to hold recently). Under flow scaling the budget is one more limit in the plan, and a node held up on one is shrunk to the workers the budget keeps busy.
+
+The pipeline refuses to start when a declared need cannot fit (`NodeSpec::requires(&budget, bytes)`, `builder.max_item_bytes(link, bytes)`). If every worker is held up on budgets, pools or links for `builder.budget_deadlock_timeout(..)` (default 10 s) with a request waiting, the pipeline fails with `PiperError::BudgetDeadlock`, whose report names the budgets, the holders and the waiters.
+
+Telemetry (`get_telemetry()` and the CSV log): per budget capacity, charged, reserved, peak and wait; per link bytes queued; per pool and cache their counts; per node `time`, the split of its workers' time into computing, waiting for input, blocked on output, blocked on a budget (by name), blocked on a pool (by name) and waiting for a key handoff; and the process's resident memory next to the bytes charged.
+
+Limits to know about:
+
+- Not available in epoch mode or on feeder links (the pipeline refuses to start), nor through the `pipeline!` macro.
+- A weight is read once, when the item is sent, and travels with the item. A weight function that is wrong shows only as the gap between charged bytes and resident memory.
+- Memory is counted when it is charged. Charge before allocating (`Cache::get_or_make`, a reservation) or the allocation is uncounted until then.
+- Nodes are attributed by index up to 128; later nodes and threads outside the pipeline share one "outside" entry in the holder and wait tables.
+- The deadlock watch sees only the pipeline's own workers. If the only thing that could release a budget is an external node or a thread outside the pipeline, and it takes longer than the timeout while every worker waits, the pipeline is failed with a deadlock report. Raise the timeout for such graphs.
+- A link's bounds are fixed when the pipeline starts. A budget's capacity can be changed while it runs (`set_capacity`): charges already held stay, and a lower capacity only holds back new ones.
+- Budgets set from the machine's free memory, GPU memory and decoder sessions are not built.
+
+### Keyed nodes (experimental)
+
+`keyed_node(name, node)` takes a `KeyedNode`: a node with state per key. Its input link becomes a partitioned link, on which every item with the same key reaches the same worker.
+
+```rust
+impl KeyedNode for Reduce {
+    type Input = Chunk;
+    type Output = BatchResult;
+    type Error = String;
+    type Key = u64;
+    type KeyState = BatchBuffer;
+
+    fn key(&self, chunk: &Chunk) -> u64 { chunk.batch }
+    fn start_key(&self, _batch: &u64) -> Result<BatchBuffer, String> { Ok(BatchBuffer::new()) }
+    fn process(&self, _batch: &u64, buffer: &mut BatchBuffer, chunk: Chunk,
+               _ctx: &mut NodeContext<BatchResult, String>) -> Result<KeyStep, String> {
+        buffer.add(chunk);
+        Ok(if buffer.is_complete() { KeyStep::End } else { KeyStep::Continue })
+    }
+    fn end_key(&self, batch: u64, buffer: BatchBuffer,
+               ctx: &mut NodeContext<BatchResult, String>) -> Result<(), String> {
+        ctx.emit(buffer.finish(batch));
+        Ok(())
+    }
+}
+```
+
+`start_key` is called once before a key's first item and `end_key` once after `process` returns `KeyStep::End` (keys still open at shutdown are ended then). Keys map to 1024 buckets (`partition`, by default a fixed hash of the key) and a table maps buckets to workers, each of which has its own queue.
+
+A keyed node scales like any other. When its worker count changes, only the new or leaving worker's share of buckets moves, and the states of their open keys move with them: the old worker gives them up when it reaches a marker placed behind the items it was already sent, and the new worker waits at a marker placed ahead of the later ones. Items of one key from one producing thread are always processed in the order they were sent, so with a single producing thread results are the same at any worker count. When the link is fed by a node with several workers, the order of a key's items is whatever order those workers emit them in, as on any link; a keyed node whose result depends on order then has to order its items itself (epoch mode, the usual remedy, does not work with keyed links yet).
+
+Limits: the keyed node must be the only reader of its input link; not available in epoch mode, on feeder links or through the macro; a key with far more work than the others still lands on one worker. Preferring the worker that holds a key's cache (with stealing), broadcast and multicast are not built.
+
+```bash
+cargo run --release --example budget_bench -- run --frames-mib 256 --candidates-mib 256
 ```
 
 ### Benchmark

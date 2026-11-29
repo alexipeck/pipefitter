@@ -14,7 +14,7 @@ use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -26,6 +26,19 @@ pub mod channel;
 mod message;
 use message::Message;
 mod epoch;
+mod budget;
+mod cache;
+mod keyed;
+mod pool;
+mod resources;
+mod weight;
+pub use budget::{
+    Budget, BudgetError, BudgetSnapshot, Charge, Charged, Weighted, forward_input_charge,
+    take_input_charge,
+};
+pub use cache::{Cache, CacheSnapshot};
+pub use keyed::{KeyStep, KeyedNode};
+pub use pool::{Pool, PoolError, PoolLease, PoolLimits, PoolSnapshot};
 pub use epoch::{EpochEvent, EpochReceiver, EpochSendError, EpochSender, Tag};
 use epoch::{EpochPort, EpochRuntime, TagAccess, Tagged};
 pub use parking_lot;
@@ -113,6 +126,11 @@ pub enum PiperError<E: Debug + Display = String> {
         epoch: Option<u64>,
         message: String,
     },
+
+    /// Every worker was held up on budgets, pools or links for the deadlock
+    /// timeout. `report` names the budgets, who holds them and who waits.
+    #[error("budget deadlock: nothing can move\n{report}")]
+    BudgetDeadlock { report: String },
 }
 
 #[derive(Clone)]
@@ -313,6 +331,10 @@ impl QueueTrend {
 pub struct LinkSnapshot {
     pub index: usize,
     pub len: usize,
+    /// Sum of the weights of the queued items (weighted links; else 0).
+    pub bytes: u64,
+    /// The most `bytes` has been.
+    pub peak_bytes: u64,
     pub trend: QueueTrend,
     pub arrival_rate: f64,
     pub drain_rate: f64,
@@ -379,6 +401,43 @@ pub struct NodeSnapshot {
     pub is_external: bool,
     pub external_input_rate: f64,
     pub external_output_rate: f64,
+    /// Where the node's workers' time went since the start.
+    pub time: NodeTimeSplit,
+    /// Set for keyed nodes.
+    pub keys: Option<KeySnapshot>,
+}
+
+/// A node's worker time since the pipeline started, by what the workers were
+/// doing. Summed over the node's workers.
+#[derive(Clone, Debug, Default)]
+pub struct NodeTimeSplit {
+    pub computing: Duration,
+    pub waiting_for_input: Duration,
+    /// Held up sending into a full output link.
+    pub blocked_on_output: Duration,
+    /// Waiting for room in a budget (all budgets; see `budgets` for each).
+    pub blocked_on_budget: Duration,
+    /// Waiting for a pool buffer (all pools; see `pools` for each).
+    pub blocked_on_pool: Duration,
+    /// Waiting for another worker to hand over the state of keys that moved.
+    pub waiting_for_key_handoff: Duration,
+    /// Wait per budget, by name; only budgets the node waited on.
+    pub budgets: Vec<(String, Duration)>,
+    /// Wait per pool, by name; only pools the node waited on.
+    pub pools: Vec<(String, Duration)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct KeySnapshot {
+    pub keys_open: u64,
+    pub keys_started: u64,
+    pub keys_ended: u64,
+    /// Size of a key's state when it ended (`KeyedNode::state_bytes`).
+    pub key_bytes_mean: f64,
+    pub key_bytes_max: u64,
+    /// Key states handed from one worker to another by rebalancing.
+    pub keys_moved: u64,
+    pub rebalances: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -387,6 +446,9 @@ pub enum NodeScalingState {
     Merging,
     Settling,
     BackingOff,
+    /// Held up on a budget or pool, or the budgets have no room for what one
+    /// more worker is expected to hold: the node is not grown.
+    MemoryBound,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -417,6 +479,15 @@ pub struct PiperSnapshot {
     pub shutdown_requested: bool,
     pub abort_requested: bool,
     pub pending_scale_operation: bool,
+    pub budgets: Vec<BudgetSnapshot>,
+    pub pools: Vec<PoolSnapshot>,
+    pub caches: Vec<CacheSnapshot>,
+    /// Bytes charged across the budgets that have none above them.
+    pub charged_bytes: u64,
+    /// Resident memory of the process (Linux and Apple systems). The gap to
+    /// `charged_bytes` is memory nothing was charged for.
+    pub process_rss_bytes: Option<u64>,
+    pub process_peak_rss_bytes: Option<u64>,
 }
 
 #[derive(Debug, Error)]
@@ -1077,6 +1148,34 @@ where
     fn take_shared_state(&self) -> Option<Box<dyn Any + Send>> {
         None
     }
+
+    /// Called once when a worker leaves because its input ended, before its
+    /// context is dropped (keyed nodes end their open keys here).
+    fn finish_box(
+        &self,
+        _state: &mut dyn Any,
+        _ctx: &mut dyn Any,
+    ) -> std::result::Result<(), NodeFailure<E>> {
+        Ok(())
+    }
+
+    /// Keyed nodes: takes the state of the keys in `buckets` out of `state`.
+    fn extract_keys(&self, _state: &mut dyn Any, _buckets: &[u16]) -> Option<BoxedAny> {
+        None
+    }
+
+    /// Keyed nodes: takes in key states another worker gave up.
+    fn absorb_keys(
+        &self,
+        _state: &mut dyn Any,
+        _moved: BoxedAny,
+    ) -> std::result::Result<(), NodeFailure<E>> {
+        Ok(())
+    }
+
+    fn key_stats(&self) -> Option<Arc<keyed::KeyStats>> {
+        None
+    }
 }
 
 struct RuntimeNodeContext {
@@ -1373,6 +1472,28 @@ struct NodeOptions {
     core_affinity: Option<Arc<[usize]>>,
     fanout: u64,
     commutative: bool,
+    /// Keyed nodes: maps an item to its partition.
+    partition: Option<PartitionFn>,
+    /// What one item's worth of work needs of each budget, as declared.
+    requires: Vec<(Budget, u64)>,
+}
+
+#[derive(Clone)]
+struct PartitionFn(keyed::KeyHashFn);
+
+impl Debug for PartitionFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PartitionFn")
+    }
+}
+
+#[derive(Clone)]
+struct LinkWeigh(weight::WeighFn);
+
+impl Debug for LinkWeigh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LinkWeigh")
+    }
 }
 
 impl Default for NodeOptions {
@@ -1381,6 +1502,8 @@ impl Default for NodeOptions {
             core_affinity: None,
             fanout: 1,
             commutative: false,
+            partition: None,
+            requires: Vec::new(),
         }
     }
 }
@@ -1454,6 +1577,40 @@ where
     pub fn commutative(mut self) -> Self {
         self.options.commutative = true;
         self
+    }
+
+    /// Declares that working on one item needs `bytes` of `budget` (a
+    /// reservation the node makes, for example). The pipeline refuses to
+    /// start if the budget, or one above it, is smaller than that.
+    pub fn requires(mut self, budget: &Budget, bytes: u64) -> Self {
+        self.options.requires.push((budget.clone(), bytes));
+        self
+    }
+}
+
+/// A node with state per key, fed by a partitioned link: its input link
+/// routes every item with the same key to the same worker. See
+/// [`KeyedNode`]. The node must be the only reader of its input link.
+pub fn keyed_node<N>(name: impl Into<String>, node: N) -> NodeSpec<N::Input, N::Output, N::Error>
+where
+    N: KeyedNode,
+{
+    let node = Arc::new(node);
+    let options = NodeOptions {
+        partition: Some(PartitionFn(keyed::key_hash_fn(&node))),
+        ..NodeOptions::default()
+    };
+    NodeSpec {
+        name: name.into(),
+        stage: Arc::new(keyed::KeyedAdapter {
+            node,
+            stats: Arc::new(keyed::KeyStats::default()),
+        }),
+        output_acquire_builder: None,
+        is_anchor: false,
+        thread_hints: ThreadPolicyHints::default(),
+        options,
+        _marker: PhantomData,
     }
 }
 
@@ -1955,14 +2112,49 @@ enum LinkSenderInner {
         sender: channel::Sender<Message>,
         cancel: Arc<AtomicBool>,
     },
+    /// A link with weights, a byte bound, a budget or keyed routing.
+    Special(Arc<SpecialSender>),
     #[cfg(feature = "feeder")]
     Feeder(feeder::FeederTx<Message>),
+}
+
+struct SpecialSender {
+    policy: Option<Arc<weight::LinkPolicy>>,
+    router: Option<Arc<keyed::RouterLease>>,
+    sender: Option<channel::Sender<Message>>,
+}
+
+impl SpecialSender {
+    #[cold]
+    #[inline(never)]
+    fn send(&self, message: Message) -> std::result::Result<(), ()> {
+        // The key is read before the item is put in its envelope.
+        let partition = self.router.as_ref().map(|router| router.0.partition(&message));
+        let message = match &self.policy {
+            Some(policy) => policy.seal(message)?,
+            None => message,
+        };
+        match (&self.router, partition) {
+            (Some(router), Some(partition)) => router.0.deliver(partition, message),
+            _ => match &self.sender {
+                Some(sender) => sender.send(message).map_err(|_| ()),
+                None => Err(()),
+            },
+        }
+    }
 }
 
 impl LinkSender {
     /// Whether a send can be held up by a full link.
     fn can_block(&self) -> bool {
-        !matches!(self.inner, LinkSenderInner::Standard(_))
+        match &self.inner {
+            LinkSenderInner::Standard(_) => false,
+            LinkSenderInner::Special(special) => special
+                .policy
+                .as_ref()
+                .is_some_and(|policy| policy.can_block()),
+            _ => true,
+        }
     }
 
     fn send(&self, message: Message) -> std::result::Result<(), ()> {
@@ -1971,6 +2163,7 @@ impl LinkSender {
             LinkSenderInner::Bounded { sender, cancel } => sender
                 .send_cancellable(message, cancel, BOUNDED_SEND_POLL)
                 .map_err(|_| ()),
+            LinkSenderInner::Special(special) => special.send(message),
             #[cfg(feature = "feeder")]
             LinkSenderInner::Feeder(tx) => tx.send(message).map_err(|_| ()),
         }
@@ -1980,6 +2173,10 @@ impl LinkSender {
         match &self.inner {
             LinkSenderInner::Standard(sender) => sender.is_closed(),
             LinkSenderInner::Bounded { sender, .. } => sender.is_closed(),
+            LinkSenderInner::Special(special) => special
+                .sender
+                .as_ref()
+                .is_some_and(|sender| special.router.is_none() && sender.is_closed()),
             #[cfg(feature = "feeder")]
             LinkSenderInner::Feeder(_) => false,
         }
@@ -2054,6 +2251,17 @@ impl Clone for LinkReceiver {
             LinkReceiverInner::Standard(receiver) => LinkReceiver {
                 inner: LinkReceiverInner::Standard(receiver.clone()),
             },
+            LinkReceiverInner::Policy {
+                receiver,
+                policy,
+                hold,
+            } => LinkReceiver {
+                inner: LinkReceiverInner::Policy {
+                    receiver: receiver.clone(),
+                    policy: Arc::clone(policy),
+                    hold: *hold,
+                },
+            },
             #[cfg(feature = "feeder")]
             LinkReceiverInner::Feeder(input) => LinkReceiver {
                 inner: LinkReceiverInner::Feeder(input.clone_shared()),
@@ -2064,6 +2272,13 @@ impl Clone for LinkReceiver {
 
 enum LinkReceiverInner {
     Standard(channel::Receiver<Message>),
+    /// A link that weighs or bounds what it carries. `hold`: an item's charge
+    /// is kept for the receiving thread until the item has been processed.
+    Policy {
+        receiver: channel::Receiver<Message>,
+        policy: Arc<weight::LinkPolicy>,
+        hold: bool,
+    },
     #[cfg(feature = "feeder")]
     Feeder(FeederLinkReceiver),
 }
@@ -2071,14 +2286,21 @@ enum LinkReceiverInner {
 impl LinkReceiver {
     fn clone_for_external(&self) -> Self {
         match &self.inner {
-            LinkReceiverInner::Standard(receiver) => LinkReceiver {
-                inner: LinkReceiverInner::Standard(receiver.clone()),
-            },
             #[cfg(feature = "feeder")]
             LinkReceiverInner::Feeder(input) => LinkReceiver {
                 inner: LinkReceiverInner::Feeder(input.fork()),
             },
+            _ => self.clone(),
         }
+    }
+
+    /// The receiver of a worker: an item's charge is held until the worker
+    /// has processed the item.
+    fn holding(mut self) -> Self {
+        if let LinkReceiverInner::Policy { hold, .. } = &mut self.inner {
+            *hold = true;
+        }
+        self
     }
 
     fn recv(&self) -> std::result::Result<Message, LinkRecvError> {
@@ -2086,6 +2308,14 @@ impl LinkReceiver {
             LinkReceiverInner::Standard(receiver) => {
                 receiver.recv().map_err(|_| LinkRecvError::Closed)
             }
+            LinkReceiverInner::Policy {
+                receiver,
+                policy,
+                hold,
+            } => receiver
+                .recv()
+                .map(|message| policy.open(message, *hold))
+                .map_err(|_| LinkRecvError::Closed),
             #[cfg(feature = "feeder")]
             LinkReceiverInner::Feeder(input) => input.rx.get_one().map_err(|_| {
                 input.mark_closed();
@@ -2098,6 +2328,15 @@ impl LinkReceiver {
         match &self.inner {
             LinkReceiverInner::Standard(receiver) => match receiver.recv_timeout(duration) {
                 Ok(message) => Ok(message),
+                Err(channel::RecvTimeoutError::Timeout) => Err(LinkRecvError::Timeout),
+                Err(channel::RecvTimeoutError::Closed) => Err(LinkRecvError::Closed),
+            },
+            LinkReceiverInner::Policy {
+                receiver,
+                policy,
+                hold,
+            } => match receiver.recv_timeout(duration) {
+                Ok(message) => Ok(policy.open(message, *hold)),
                 Err(channel::RecvTimeoutError::Timeout) => Err(LinkRecvError::Timeout),
                 Err(channel::RecvTimeoutError::Closed) => Err(LinkRecvError::Closed),
             },
@@ -2130,6 +2369,15 @@ impl LinkReceiver {
         match &self.inner {
             LinkReceiverInner::Standard(receiver) => match receiver.try_recv() {
                 Ok(message) => Ok(message),
+                Err(channel::TryRecvError::Empty) => Err(LinkTryRecvError::Empty),
+                Err(channel::TryRecvError::Closed) => Err(LinkTryRecvError::Closed),
+            },
+            LinkReceiverInner::Policy {
+                receiver,
+                policy,
+                hold,
+            } => match receiver.try_recv() {
+                Ok(message) => Ok(policy.open(message, *hold)),
                 Err(channel::TryRecvError::Empty) => Err(LinkTryRecvError::Empty),
                 Err(channel::TryRecvError::Closed) => Err(LinkTryRecvError::Closed),
             },
@@ -2178,9 +2426,20 @@ impl LinkReceiver {
         }
     }
 
+    /// Whether an item is waiting to be received right now.
+    fn has_queued(&self) -> bool {
+        match &self.inner {
+            LinkReceiverInner::Standard(receiver)
+            | LinkReceiverInner::Policy { receiver, .. } => !receiver.is_empty(),
+            #[cfg(feature = "feeder")]
+            LinkReceiverInner::Feeder(_) => false,
+        }
+    }
+
     fn is_terminated(&self) -> bool {
         match &self.inner {
-            LinkReceiverInner::Standard(receiver) => receiver.is_terminated(),
+            LinkReceiverInner::Standard(receiver)
+            | LinkReceiverInner::Policy { receiver, .. } => receiver.is_terminated(),
             #[cfg(feature = "feeder")]
             LinkReceiverInner::Feeder(input) => input.is_closed(),
         }
@@ -2188,7 +2447,10 @@ impl LinkReceiver {
 
     fn should_stop_on_shutdown_timeout(&self, is_input_stage: bool) -> bool {
         match &self.inner {
-            LinkReceiverInner::Standard(receiver) => is_input_stage && receiver.is_empty(),
+            LinkReceiverInner::Standard(receiver)
+            | LinkReceiverInner::Policy { receiver, .. } => {
+                is_input_stage && receiver.is_empty()
+            }
             #[cfg(feature = "feeder")]
             LinkReceiverInner::Feeder(_) => true,
         }
@@ -2218,10 +2480,30 @@ enum LinkKind {
 struct Link {
     stats: Arc<LinkStats>,
     kind: LinkKind,
+    policy: Option<Arc<weight::LinkPolicy>>,
+    router: Option<Arc<keyed::Router>>,
+    /// Closes the router once this and every sender's copy are gone.
+    router_lease: Option<Arc<keyed::RouterLease>>,
 }
 
 impl Link {
     fn make_output(&self) -> LinkSender {
+        if self.policy.is_some() || self.router.is_some() {
+            let sender = match &self.kind {
+                LinkKind::Standard { sender, .. } | LinkKind::Bounded { sender, .. } => {
+                    sender.clone()
+                }
+                #[cfg(feature = "feeder")]
+                LinkKind::Feeder { .. } => None,
+            };
+            return LinkSender {
+                inner: LinkSenderInner::Special(Arc::new(SpecialSender {
+                    policy: self.policy.clone(),
+                    router: self.router_lease.clone(),
+                    sender,
+                })),
+            };
+        }
         match &self.kind {
             LinkKind::Standard { sender, .. } => LinkSender {
                 inner: LinkSenderInner::Standard(
@@ -2246,9 +2528,7 @@ impl Link {
     fn make_input(&self) -> LinkReceiver {
         match &self.kind {
             LinkKind::Standard { receiver, .. } | LinkKind::Bounded { receiver, .. } => {
-                LinkReceiver {
-                    inner: LinkReceiverInner::Standard(receiver.clone()),
-                }
+                self.receiver_for(receiver.clone(), false)
             }
             #[cfg(feature = "feeder")]
             LinkKind::Feeder {
@@ -2263,7 +2543,33 @@ impl Link {
         }
     }
 
+    fn receiver_for(&self, receiver: channel::Receiver<Message>, hold: bool) -> LinkReceiver {
+        LinkReceiver {
+            inner: match &self.policy {
+                Some(policy) => LinkReceiverInner::Policy {
+                    receiver,
+                    policy: Arc::clone(policy),
+                    hold,
+                },
+                None => LinkReceiverInner::Standard(receiver),
+            },
+        }
+    }
+
+    /// The input of one worker of the keyed node that reads this link.
+    fn make_slot_input(&self, queue: channel::Receiver<Message>) -> LinkReceiver {
+        self.receiver_for(queue, true)
+    }
+
+    fn queued_bytes(&self) -> (u64, u64) {
+        self.policy
+            .as_ref()
+            .map(|policy| (policy.gate.bytes(), policy.gate.peak_bytes()))
+            .unwrap_or((0, 0))
+    }
+
     fn close(&mut self) {
+        self.router_lease.take();
         match &mut self.kind {
             LinkKind::Standard { sender, .. } | LinkKind::Bounded { sender, .. } => {
                 sender.take();
@@ -2276,6 +2582,10 @@ impl Link {
     }
 
     fn abort(&mut self) {
+        self.router_lease.take();
+        if let Some(router) = &self.router {
+            router.close();
+        }
         match &mut self.kind {
             LinkKind::Standard { sender, .. } | LinkKind::Bounded { sender, .. } => {
                 sender.take();
@@ -2288,6 +2598,9 @@ impl Link {
     }
 
     fn queue_len(&self) -> Option<usize> {
+        if let Some(router) = &self.router {
+            return Some(router.queue_len());
+        }
         match &self.kind {
             LinkKind::Standard { receiver, .. } | LinkKind::Bounded { receiver, .. } => {
                 Some(receiver.len())
@@ -2550,6 +2863,13 @@ struct GraphExtras {
     /// `(from_link, zip_link, input index)`: the producer of `from_link`
     /// writes into `zip_link` as producer `input index`.
     zip_aliases: Vec<(usize, usize, u32)>,
+    link_weights: Vec<(usize, LinkWeigh)>,
+    byte_bounds: Vec<(usize, u64)>,
+    link_budgets: Vec<(usize, Budget)>,
+    /// Declared largest item per link, for the start-up check.
+    item_bytes: Vec<(usize, u64)>,
+    resources: resources::ResourceSet,
+    deadlock_timeout: Option<Duration>,
 }
 
 pub struct PipelineGraphWithState<In, Out, State, E = String, const MERGE: bool = false>
@@ -2808,6 +3128,127 @@ where
     {
         self.extras.bounded_links.retain(|(index, _)| *index != link.index);
         self.extras.bounded_links.push((link.index, capacity));
+    }
+
+    /// Gives each item on `link` a weight (its size in bytes, say). The link
+    /// then reports the bytes it has queued, and can be bounded by them
+    /// ([`Self::byte_bounded_link`]) or charged to a budget
+    /// ([`Self::charge_link`]). `weigh` is called once per item, as it is
+    /// sent.
+    pub fn weigh_link<T>(
+        &mut self,
+        link: GraphLink<T>,
+        weigh: impl Fn(&T) -> u64 + Send + Sync + 'static,
+    ) where
+        T: Send + 'static,
+    {
+        let erased: weight::WeighFn = Arc::new(move |message: &Message| {
+            message.downcast_ref::<T>().map(&weigh).unwrap_or(0)
+        });
+        self.extras.link_weights.retain(|(index, _)| *index != link.index);
+        self.extras.link_weights.push((link.index, LinkWeigh(erased)));
+    }
+
+    /// [`Self::weigh_link`] with the item type's own [`Weighted`] size.
+    pub fn weighted_link<T>(&mut self, link: GraphLink<T>)
+    where
+        T: Weighted + Send + 'static,
+    {
+        self.weigh_link(link, T::resident_bytes);
+    }
+
+    /// Bounds the weight queued on a weighted `link`: producers block while
+    /// it is over `max_bytes` and give up on abort. An item heavier than the
+    /// whole bound is let in when the link is empty.
+    pub fn byte_bounded_link<T>(&mut self, link: GraphLink<T>, max_bytes: u64)
+    where
+        T: Send + 'static,
+    {
+        self.extras.byte_bounds.retain(|(index, _)| *index != link.index);
+        self.extras.byte_bounds.push((link.index, max_bytes));
+    }
+
+    /// Charges each item on a weighted `link` to `budget` from the moment it
+    /// is emitted until the node that takes it has processed it. An emit
+    /// waits while the budget has no room. A node that keeps the item uses
+    /// [`take_input_charge`]; one that re-emits it uses
+    /// [`forward_input_charge`].
+    pub fn charge_link<T>(&mut self, link: GraphLink<T>, budget: &Budget)
+    where
+        T: Send + 'static,
+    {
+        self.extras.resources.add_budget(budget);
+        self.extras.link_budgets.retain(|(index, _)| *index != link.index);
+        self.extras.link_budgets.push((link.index, budget.clone()));
+    }
+
+    /// Declares the largest item `link` carries. The pipeline refuses to
+    /// start if a budget the link is charged to is smaller than that.
+    pub fn max_item_bytes<T>(&mut self, link: GraphLink<T>, bytes: u64)
+    where
+        T: Send + 'static,
+    {
+        self.extras.item_bytes.retain(|(index, _)| *index != link.index);
+        self.extras.item_bytes.push((link.index, bytes));
+    }
+
+    /// A named budget of `capacity` that this pipeline reports on, and whose
+    /// waits end when the pipeline aborts.
+    pub fn budget(&mut self, name: impl Into<String>, capacity: u64) -> Budget {
+        let budget = Budget::new(name, capacity);
+        self.extras.resources.add_budget(&budget);
+        budget
+    }
+
+    /// A budget inside `parent`: a charge to it counts in both.
+    pub fn budget_within(
+        &mut self,
+        parent: &Budget,
+        name: impl Into<String>,
+        capacity: u64,
+    ) -> Budget {
+        let budget = parent.child(name, capacity);
+        self.extras.resources.add_budget(parent);
+        self.extras.resources.add_budget(&budget);
+        budget
+    }
+
+    /// Reports on a budget made elsewhere and ends its waits on abort.
+    pub fn track_budget(&mut self, budget: &Budget) {
+        self.extras.resources.add_budget(budget);
+    }
+
+    /// Reports on `pool` and ends its waits when the pipeline aborts.
+    pub fn track_pool<T>(&mut self, pool: &Pool<T>)
+    where
+        T: Send + 'static,
+    {
+        if let Some(budget) = pool.budget() {
+            self.extras.resources.add_budget(budget);
+        }
+        let handle = pool.clone();
+        self.extras.resources.add_pool(
+            pool.shared(),
+            Arc::new(move |abort: &Arc<AtomicBool>| handle.attach_abort(abort)),
+        );
+    }
+
+    /// Reports on `cache`.
+    pub fn track_cache<K, V>(&mut self, cache: &Cache<K, V>)
+    where
+        K: std::hash::Hash + Eq + Clone + Send + 'static,
+        V: Send + Sync + 'static,
+    {
+        self.extras.resources.add_budget(cache.budget());
+        self.extras.resources.add_cache(cache.shared());
+    }
+
+    /// How long every worker must be held up on budgets, pools or links
+    /// before the pipeline fails with [`PiperError::BudgetDeadlock`]
+    /// (default 10 s).
+    pub fn budget_deadlock_timeout(&mut self, timeout: Duration) -> &mut Self {
+        self.extras.deadlock_timeout = Some(timeout);
+        self
     }
 
     /// Fixed mode: no auto-scaling, no parked spare workers, and no periodic
@@ -3121,6 +3562,9 @@ where
     input_link: usize,
     epoch_port: Option<EpochPort>,
     core_affinity: Option<Arc<[usize]>>,
+    /// Keyed nodes: where other workers send the key states they give up.
+    key_handoff: Option<channel::Receiver<keyed::Handoff>>,
+    track_resources: bool,
 }
 
 struct MergeRequest {
@@ -3384,6 +3828,8 @@ where
     merge_pending: Option<Arc<AtomicBool>>,
     merge_sender: Option<channel::Sender<MergeRequest>>,
     stats: Arc<WorkerStats>,
+    /// The worker's queue on its node's partitioned input link.
+    key_slot: Option<usize>,
 }
 
 struct RetireControl {
@@ -3446,10 +3892,57 @@ struct WorkerStats {
     /// Bumped by the supervisor each time it collects these stats, so the
     /// worker publishes what it has before the next collection.
     collections: AtomicU64,
+    /// Wall time waiting for budgets and pools (kept out of `process_nanos`).
+    resource_blocked_nanos: AtomicU64,
+    /// Wall time waiting for another worker to hand over key state.
+    handoff_nanos: AtomicU64,
+    /// `PHASE_IDLE`, `PHASE_WORKING` or `PHASE_WAITING`.
+    phase: AtomicU8,
+    /// How many waits (budget, pool, full link, handoff) the worker is in.
+    blocked_now: Arc<AtomicU32>,
+}
+
+const PHASE_IDLE: u8 = 0;
+const PHASE_WORKING: u8 = 1;
+const PHASE_WAITING: u8 = 2;
+
+/// A node's worker time since the start, in nanoseconds.
+#[derive(Clone, Copy, Default)]
+struct NodeTimes {
+    computing: u64,
+    waiting: u64,
+    blocked_output: u64,
+    handoff: u64,
+}
+
+/// Moves what a worker has measured into its node's totals. Returns the
+/// sample for the scalers: time held up on budgets and pools counts as
+/// blocked there, and time waiting for a handoff as waiting.
+fn take_worker_sample(stats: &WorkerStats, times: &mut NodeTimes) -> NodeSample {
+    let process_nanos = stats.process_nanos.swap(0, Ordering::Relaxed);
+    let wait_nanos = stats.wait_nanos.swap(0, Ordering::Relaxed);
+    let blocked_nanos = stats.blocked_nanos.swap(0, Ordering::Relaxed);
+    let resource_nanos = stats.resource_blocked_nanos.swap(0, Ordering::Relaxed);
+    let handoff_nanos = stats.handoff_nanos.swap(0, Ordering::Relaxed);
+    times.computing += process_nanos;
+    times.waiting += wait_nanos;
+    times.blocked_output += blocked_nanos;
+    times.handoff += handoff_nanos;
+    NodeSample {
+        process_nanos,
+        wait_nanos: wait_nanos.saturating_add(handoff_nanos),
+        blocked_nanos: blocked_nanos.saturating_add(resource_nanos),
+        cpu_nanos: stats.cpu_nanos.swap(0, Ordering::Relaxed),
+        cpu_items: stats.cpu_items.swap(0, Ordering::Relaxed),
+        processed_items: stats.processed_items.swap(0, Ordering::Relaxed),
+    }
 }
 
 impl WorkerStats {
     fn reset(&self) {
+        self.resource_blocked_nanos.store(0, Ordering::Relaxed);
+        self.handoff_nanos.store(0, Ordering::Relaxed);
+        self.phase.store(PHASE_IDLE, Ordering::Relaxed);
         self.process_nanos.store(0, Ordering::Relaxed);
         self.wait_nanos.store(0, Ordering::Relaxed);
         self.blocked_nanos.store(0, Ordering::Relaxed);
@@ -3519,6 +4012,7 @@ struct NodeControl {
     scale_down_eligible_since: Option<Instant>,
     last_anchor_pressure_reason: Option<AnchorPressureReason>,
     last_operation: Option<(ScaleDirection, Instant)>,
+    times: NodeTimes,
 }
 
 #[derive(Default)]
@@ -3654,6 +4148,7 @@ where
             scale_down_eligible_since: None,
             last_anchor_pressure_reason: None,
             last_operation: None,
+            times: NodeTimes::default(),
         })
         .collect()
 }
@@ -3977,8 +4472,166 @@ where
             links.push(Link {
                 stats: Arc::new(LinkStats::default()),
                 kind,
+                policy: None,
+                router: None,
+                router_lease: None,
             });
         }
+
+        // Links that weigh, bound by bytes, charge a budget or route by key.
+        let mut resources = extras.resources.clone();
+        let special_links = !extras.link_weights.is_empty()
+            || !extras.byte_bounds.is_empty()
+            || !extras.link_budgets.is_empty()
+            || stages.iter().any(|stage| stage.options.partition.is_some());
+        if special_links
+            && (extras.epochs
+                || stages.iter().any(|stage| {
+                    stage
+                        .stage
+                        .as_ref()
+                        .is_some_and(|stage| stage.epoch_hook().is_some())
+                }))
+        {
+            return Err(PiperError::InvalidGraph {
+                message: "epoch mode does not support weighted, byte-bounded, charged or partitioned links"
+                    .to_string(),
+            });
+        }
+        for &(index, _) in extras
+            .byte_bounds
+            .iter()
+            .chain(extras.item_bytes.iter())
+        {
+            if index >= link_count {
+                return Err(PiperError::InvalidGraph {
+                    message: format!("link {index} is outside the graph"),
+                });
+            }
+        }
+        for link_index in 0..link_count {
+            let weigh = extras
+                .link_weights
+                .iter()
+                .find(|(index, _)| *index == link_index)
+                .map(|(_, weigh)| weigh.0.clone());
+            let byte_bound = extras
+                .byte_bounds
+                .iter()
+                .find(|(index, _)| *index == link_index)
+                .map(|(_, bytes)| *bytes);
+            let budget = extras
+                .link_budgets
+                .iter()
+                .find(|(index, _)| *index == link_index)
+                .map(|(_, budget)| budget.clone());
+            let partition = stages
+                .iter()
+                .find(|stage| stage.input_link == link_index && stage.options.partition.is_some())
+                .and_then(|stage| stage.options.partition.clone());
+            if weigh.is_none() && byte_bound.is_none() && budget.is_none() && partition.is_none() {
+                continue;
+            }
+            #[cfg(feature = "feeder")]
+            if matches!(links[link_index].kind, LinkKind::Feeder { .. }) {
+                return Err(PiperError::InvalidGraph {
+                    message: format!(
+                        "link {link_index} is a feeder link: it cannot be weighted, byte-bounded, charged or partitioned"
+                    ),
+                });
+            }
+            if weigh.is_none() && (byte_bound.is_some() || budget.is_some()) {
+                return Err(PiperError::InvalidGraph {
+                    message: format!(
+                        "link {link_index} has a byte bound or a budget but no weight: call `weigh_link` or `weighted_link` for it"
+                    ),
+                });
+            }
+            if partition.is_some() {
+                if link_index == output_link
+                    || stages
+                        .iter()
+                        .filter(|stage| stage.input_link == link_index)
+                        .count()
+                        != 1
+                {
+                    return Err(PiperError::InvalidGraph {
+                        message: format!(
+                            "link {link_index} feeds a keyed node: that node must be its only reader"
+                        ),
+                    });
+                }
+            }
+            if let Some(&(_, declared)) = extras
+                .item_bytes
+                .iter()
+                .find(|(index, _)| *index == link_index)
+            {
+                if let Some(budget) = &budget {
+                    if declared > budget.tightest_capacity() {
+                        let node = stages
+                            .iter()
+                            .find(|stage| stage.output_links.contains(&link_index))
+                            .map(|stage| stage.name.as_str())
+                            .unwrap_or("input");
+                        return Err(PiperError::InvalidGraph {
+                            message: format!(
+                                "`{node}` cannot hold one item of link {link_index} ({declared} bytes): budget `{}` allows {}",
+                                budget.name(),
+                                budget.tightest_capacity()
+                            ),
+                        });
+                    }
+                }
+            }
+            let count_bound = extras
+                .bounded_links
+                .iter()
+                .find(|(index, _)| *index == link_index)
+                .map(|(_, capacity)| *capacity);
+            // The gate does the bounding on these links, so the channel
+            // underneath is unbounded.
+            if weigh.is_some() || partition.is_some() {
+                if matches!(links[link_index].kind, LinkKind::Bounded { .. }) {
+                    let (sender, receiver) = channel::unbounded::<Message>();
+                    links[link_index].kind = LinkKind::Standard {
+                        sender: Some(sender),
+                        receiver,
+                    };
+                }
+                if weigh.is_some() || count_bound.is_some() {
+                    links[link_index].policy = Some(Arc::new(weight::LinkPolicy {
+                        weigh,
+                        budget,
+                        gate: weight::Gate::new(count_bound, byte_bound),
+                        cancel: Arc::clone(&abort),
+                    }));
+                }
+            }
+            if let Some(partition) = partition {
+                let router = Arc::new(keyed::Router::new(partition.0));
+                links[link_index].router_lease =
+                    Some(Arc::new(keyed::RouterLease(Arc::clone(&router))));
+                links[link_index].router = Some(router);
+            }
+        }
+        for stage in &stages {
+            for (budget, bytes) in &stage.options.requires {
+                resources.add_budget(budget);
+                if *bytes > budget.tightest_capacity() {
+                    return Err(PiperError::InvalidGraph {
+                        message: format!(
+                            "node `{}` needs {bytes} bytes of budget `{}` for one item: the budget allows {}",
+                            stage.name,
+                            budget.name(),
+                            budget.tightest_capacity()
+                        ),
+                    });
+                }
+            }
+        }
+        resources.attach_abort(&abort);
+        let track_resources = !resources.is_empty();
 
         let input_sender = links[input_link].make_output();
         let output_receiver = links[output_link].make_input();
@@ -4031,6 +4684,7 @@ where
                 fanout: stage.options.fanout,
                 commutative: stage.options.commutative,
                 tag_access: stage.tag_access,
+                track_resources,
             })
             .collect();
         let epochs_enabled = extras.epochs
@@ -4147,6 +4801,8 @@ where
                 .map(|index| LinkSnapshot {
                     index,
                     len: 0,
+                    bytes: 0,
+                    peak_bytes: 0,
                     trend: QueueTrend::Starved,
                     arrival_rate: 0.0,
                     drain_rate: 0.0,
@@ -4180,6 +4836,12 @@ where
                     is_external: stage.is_external,
                     external_input_rate: 0.0,
                     external_output_rate: 0.0,
+                    time: NodeTimeSplit::default(),
+                    keys: stage
+                        .stage
+                        .as_ref()
+                        .and_then(|stage| stage.key_stats())
+                        .map(|_| KeySnapshot::default()),
                 })
                 .collect(),
             anchors: runtime_stages
@@ -4202,6 +4864,12 @@ where
             shutdown_requested: false,
             abort_requested: false,
             pending_scale_operation: false,
+            budgets: resources.budget_snapshots(),
+            pools: resources.pool_snapshots(),
+            caches: resources.cache_snapshots(),
+            charged_bytes: 0,
+            process_rss_bytes: None,
+            process_peak_rss_bytes: None,
         }));
 
         let csv_recorder = start_telemetry_log_recorder(
@@ -4281,6 +4949,10 @@ where
             flow_scaling: extras.flow_scaling,
             worker_event_sender,
             worker_event_receiver,
+            resources: resources.clone(),
+            deadlock_timeout: extras
+                .deadlock_timeout
+                .unwrap_or(Duration::from_secs(10)),
         };
         let (startup_ready_tx, startup_ready_rx) = channel::unbounded();
         let supervisor = thread::Builder::new()
@@ -4606,6 +5278,8 @@ struct NodeExtra {
     fanout: u64,
     commutative: bool,
     tag_access: Option<TagAccess>,
+    /// The pipeline has budgets, pools or caches to account for.
+    track_resources: bool,
 }
 
 struct SupervisorExtras<E>
@@ -4618,6 +5292,8 @@ where
     flow_scaling: bool,
     worker_event_sender: channel::Sender<WorkerEvent<E>>,
     worker_event_receiver: channel::Receiver<WorkerEvent<E>>,
+    resources: resources::ResourceSet,
+    deadlock_timeout: Duration,
 }
 
 impl<In, Out, State, E> PiperWithState<In, Out, State, E, true>
@@ -5164,6 +5840,8 @@ fn build_telemetry_manifest(
             ("drain_rate", "drain rate", Some("items/s")),
             ("net_rate", "net rate", Some("items/s")),
             ("smoothed_len", "smoothed length", None),
+            ("bytes", "bytes queued", Some("bytes")),
+            ("peak_bytes", "peak bytes queued", Some("bytes")),
         ] {
             push_manifest_metric(
                 &mut metrics,
@@ -5198,6 +5876,12 @@ fn build_telemetry_manifest(
             ("target_queue_seconds", "target queue seconds", Some("s")),
             ("low_queue_seconds", "low queue seconds", Some("s")),
             ("backlog_seconds", "backlog seconds", Some("s")),
+            ("computing_ms", "time computing", Some("ms")),
+            ("waiting_for_input_ms", "time waiting for input", Some("ms")),
+            ("blocked_on_output_ms", "time blocked on output", Some("ms")),
+            ("blocked_on_budget_ms", "time blocked on budgets", Some("ms")),
+            ("blocked_on_pool_ms", "time blocked on pools", Some("ms")),
+            ("key_handoff_ms", "time waiting for key handoff", Some("ms")),
         ] {
             push_manifest_metric(
                 &mut metrics,
@@ -5209,6 +5893,49 @@ fn build_telemetry_manifest(
                 label,
                 unit,
             );
+        }
+        for (index, budget) in snapshot.budgets.iter().enumerate() {
+            push_manifest_metric(
+                &mut metrics,
+                format!("node{}_wait_budget{index}_ms", stage.index),
+                &object_id,
+                "node",
+                "Nodes",
+                format!("wait_budget{index}_ms"),
+                format!("time blocked on budget {}", budget.name),
+                Some("ms"),
+            );
+        }
+        for (index, pool) in snapshot.pools.iter().enumerate() {
+            push_manifest_metric(
+                &mut metrics,
+                format!("node{}_wait_pool{index}_ms", stage.index),
+                &object_id,
+                "node",
+                "Nodes",
+                format!("wait_pool{index}_ms"),
+                format!("time blocked on pool {}", pool.name),
+                Some("ms"),
+            );
+        }
+        if stage.keys.is_some() {
+            for (metric, label, unit) in [
+                ("keys_open", "keys open", None),
+                ("key_bytes_mean", "bytes per key (mean)", Some("bytes")),
+                ("key_bytes_max", "bytes per key (max)", Some("bytes")),
+                ("keys_moved", "key states moved", None),
+            ] {
+                push_manifest_metric(
+                    &mut metrics,
+                    format!("node{}_{metric}", stage.index),
+                    &object_id,
+                    "node",
+                    "Keys",
+                    metric,
+                    label,
+                    unit,
+                );
+            }
         }
         if stage.is_external {
             for (metric, label) in [
@@ -5248,6 +5975,86 @@ fn build_telemetry_manifest(
         }
     }
 
+    if !snapshot.budgets.is_empty() || !snapshot.pools.is_empty() || !snapshot.caches.is_empty() {
+        for (metric, label) in [
+            ("charged_bytes", "bytes charged to budgets"),
+            ("process_rss_bytes", "process resident memory"),
+            ("process_peak_rss_bytes", "process peak resident memory"),
+        ] {
+            push_manifest_metric(
+                &mut metrics,
+                metric,
+                "pipeline",
+                "pipeline",
+                "Memory",
+                metric,
+                label,
+                Some("bytes"),
+            );
+        }
+    }
+    for (index, budget) in snapshot.budgets.iter().enumerate() {
+        for (metric, label, unit) in [
+            ("capacity", "capacity", Some("bytes")),
+            ("charged", "charged", Some("bytes")),
+            ("reserved", "reserved", Some("bytes")),
+            ("peak", "peak charged", Some("bytes")),
+            ("wait_ms", "total wait", Some("ms")),
+            ("waiters", "waiting requests", None),
+        ] {
+            push_manifest_metric(
+                &mut metrics,
+                format!("budget{index}_{metric}"),
+                format!("budget{index}"),
+                "budget",
+                "Budgets",
+                metric,
+                format!("{} {label}", budget.name),
+                unit,
+            );
+        }
+    }
+    for (index, pool) in snapshot.pools.iter().enumerate() {
+        for (metric, label, unit) in [
+            ("buffers", "buffers", None),
+            ("leased", "buffers out", None),
+            ("bytes", "bytes", Some("bytes")),
+            ("wait_ms", "total wait", Some("ms")),
+            ("waiters", "waiting requests", None),
+        ] {
+            push_manifest_metric(
+                &mut metrics,
+                format!("pool{index}_{metric}"),
+                format!("pool{index}"),
+                "pool",
+                "Pools",
+                metric,
+                format!("{} {label}", pool.name),
+                unit,
+            );
+        }
+    }
+    for (index, cache) in snapshot.caches.iter().enumerate() {
+        for (metric, label, unit) in [
+            ("bytes", "bytes", Some("bytes")),
+            ("entries", "entries", None),
+            ("hits", "hits", None),
+            ("misses", "misses", None),
+            ("evictions", "evictions", None),
+        ] {
+            push_manifest_metric(
+                &mut metrics,
+                format!("cache{index}_{metric}"),
+                format!("cache{index}"),
+                "cache",
+                "Caches",
+                metric,
+                format!("{} {label}", cache.name),
+                unit,
+            );
+        }
+    }
+
     TelemetryLogManifest {
         version: 2,
         format: "piper-telemetry-log-v2",
@@ -5274,7 +6081,97 @@ fn telemetry_log_metric_value(column: &str, snapshot: &PiperSnapshot) -> String 
         "global_worker_cap" => snapshot.global_worker_cap.to_string(),
         "budget_pressure" => snapshot.budget_pressure.to_string(),
         "output_backpressure" => snapshot.output_backpressure.to_string(),
+        "charged_bytes" => snapshot.charged_bytes.to_string(),
+        "process_rss_bytes" => snapshot
+            .process_rss_bytes
+            .map(|bytes| bytes.to_string())
+            .unwrap_or_default(),
+        "process_peak_rss_bytes" => snapshot
+            .process_peak_rss_bytes
+            .map(|bytes| bytes.to_string())
+            .unwrap_or_default(),
         _ => {
+            let indexed = |prefix: &str| -> Option<(usize, &str)> {
+                let (index, metric) = column.strip_prefix(prefix)?.split_once('_')?;
+                Some((index.parse().ok()?, metric))
+            };
+            let millis = |duration: Duration| format!("{:.3}", duration.as_secs_f64() * 1000.0);
+            if let Some((index, metric)) = indexed("budget") {
+                if let Some(budget) = snapshot.budgets.get(index) {
+                    return match metric {
+                        "capacity" => budget.capacity.to_string(),
+                        "charged" => budget.charged.to_string(),
+                        "reserved" => budget.reserved.to_string(),
+                        "peak" => budget.peak.to_string(),
+                        "wait_ms" => millis(budget.wait),
+                        "waiters" => budget.waiters.to_string(),
+                        _ => String::new(),
+                    };
+                }
+            }
+            if let Some((index, metric)) = indexed("pool") {
+                if let Some(pool) = snapshot.pools.get(index) {
+                    return match metric {
+                        "buffers" => pool.buffers.to_string(),
+                        "leased" => pool.leased.to_string(),
+                        "bytes" => pool.bytes.to_string(),
+                        "wait_ms" => millis(pool.wait),
+                        "waiters" => pool.waiters.to_string(),
+                        _ => String::new(),
+                    };
+                }
+            }
+            if let Some((index, metric)) = indexed("cache") {
+                if let Some(cache) = snapshot.caches.get(index) {
+                    return match metric {
+                        "bytes" => cache.bytes.to_string(),
+                        "entries" => cache.entries.to_string(),
+                        "hits" => cache.hits.to_string(),
+                        "misses" => cache.misses.to_string(),
+                        "evictions" => cache.evictions.to_string(),
+                        _ => String::new(),
+                    };
+                }
+            }
+            if let Some((node_index, metric)) = indexed("node") {
+                if let Some(stage) = snapshot.nodes.iter().find(|stage| stage.index == node_index)
+                {
+                    let named = |list: &[(String, Duration)], name: Option<&str>| {
+                        name.and_then(|name| list.iter().find(|(known, _)| known == name))
+                            .map(|(_, wait)| millis(*wait))
+                            .unwrap_or_else(|| millis(Duration::ZERO))
+                    };
+                    let numbered = |prefix: &str| -> Option<usize> {
+                        metric.strip_prefix(prefix)?.strip_suffix("_ms")?.parse().ok()
+                    };
+                    if let Some(index) = numbered("wait_budget") {
+                        return named(
+                            &stage.time.budgets,
+                            snapshot.budgets.get(index).map(|budget| budget.name.as_str()),
+                        );
+                    }
+                    if let Some(index) = numbered("wait_pool") {
+                        return named(
+                            &stage.time.pools,
+                            snapshot.pools.get(index).map(|pool| pool.name.as_str()),
+                        );
+                    }
+                    let keys = stage.keys.clone().unwrap_or_default();
+                    match metric {
+                        "computing_ms" => return millis(stage.time.computing),
+                        "waiting_for_input_ms" => return millis(stage.time.waiting_for_input),
+                        "blocked_on_output_ms" => return millis(stage.time.blocked_on_output),
+                        "blocked_on_budget_ms" => return millis(stage.time.blocked_on_budget),
+                        "blocked_on_pool_ms" => return millis(stage.time.blocked_on_pool),
+                        "key_handoff_ms" => return millis(stage.time.waiting_for_key_handoff),
+                        "keys_open" => return keys.keys_open.to_string(),
+                        "key_bytes_mean" => return format!("{:.1}", keys.key_bytes_mean),
+                        "key_bytes_max" => return keys.key_bytes_max.to_string(),
+                        "keys_moved" => return keys.keys_moved.to_string(),
+                        _ => {}
+                    }
+                }
+            }
             if let Some(rest) = column.strip_prefix("link") {
                 if let Some((index, metric)) = rest.split_once('_') {
                     if let Ok(link_index) = index.parse::<usize>() {
@@ -5288,6 +6185,8 @@ fn telemetry_log_metric_value(column: &str, snapshot: &PiperSnapshot) -> String 
                                 "drain_rate" => format!("{:.6}", link.drain_rate),
                                 "net_rate" => format!("{:.6}", link.net_rate),
                                 "smoothed_len" => format!("{:.6}", link.smoothed_len),
+                                "bytes" => link.bytes.to_string(),
+                                "peak_bytes" => link.peak_bytes.to_string(),
                                 _ => String::new(),
                             };
                         }
@@ -5407,7 +6306,15 @@ where
         flow_scaling,
         worker_event_sender,
         worker_event_receiver,
+        resources,
+        deadlock_timeout,
     } = extras;
+    let track_resources = !resources.is_empty();
+    let mut deadlock_watch =
+        track_resources.then(|| resources::DeadlockWatch::new(deadlock_timeout));
+    let mut memory_gate = track_resources
+        .then(|| resources::MemoryGate::new(stages.len(), resources.budgets.len()));
+    let mut host = HostMemory::default();
     let mut first_event: Option<WorkerEvent<E>> = None;
     let mut epoch_released = vec![false; stages.len()];
     let mut marker_released = false;
@@ -5531,6 +6438,8 @@ where
         shutdown.load(Ordering::Acquire),
         abort.load(Ordering::Acquire),
         pending_scale.is_some(),
+        &resources,
+        host.sample(true),
     );
 
     loop {
@@ -5603,6 +6512,19 @@ where
                 sample_elapsed,
             );
             update_desired_workers(&link_controls, &active_by_node, &stages, &mut controls);
+            if let Some(gate) = memory_gate.as_mut() {
+                let counts: Vec<usize> = active_by_node.iter().map(Vec::len).collect();
+                gate.sample(&resources, &counts, sample_elapsed);
+                for (node, control) in controls.iter_mut().enumerate() {
+                    let held_back = gate.allow(node, 1) == 0;
+                    if held_back && control.scaling_state == NodeScalingState::Eligible {
+                        control.scaling_state = NodeScalingState::MemoryBound;
+                    } else if !held_back && control.scaling_state == NodeScalingState::MemoryBound
+                    {
+                        control.scaling_state = NodeScalingState::Eligible;
+                    }
+                }
+            }
             if flow_scaling {
                 update_flow_targets(
                     &flow_topology,
@@ -5613,7 +6535,48 @@ where
                     flow_cpu_budget,
                     global_worker_cap,
                     now,
+                    memory_gate.as_ref(),
                 );
+            }
+        } else {
+            // Fixed mode has no sampling: only the time split is collected.
+            for (node_index, worker_ids) in active_by_node.iter().enumerate() {
+                for worker_id in worker_ids {
+                    let taken = take_worker_sample(
+                        &workers[*worker_id].stats,
+                        &mut controls[node_index].times,
+                    );
+                    controls[node_index].processed_count = controls[node_index]
+                        .processed_count
+                        .saturating_add(taken.processed_items);
+                }
+            }
+        }
+
+        // Budget deadlock: requests are waiting and nothing has moved.
+        if let Some(watch) = deadlock_watch.as_mut() {
+            let waiters = resources.waiters();
+            let stuck = if waiters == 0 || abort.load(Ordering::Acquire) {
+                watch.check(0, true, 0)
+            } else {
+                let any_computing = active_by_node.iter().flatten().any(|worker_id| {
+                    let stats = &workers[*worker_id].stats;
+                    stats.phase.load(Ordering::Relaxed) == PHASE_WORKING
+                        && stats.blocked_now.load(Ordering::Relaxed) == 0
+                });
+                let moved = links.iter().fold(resources.progress(), |sum, link| {
+                    sum.wrapping_add(link.stats.arrivals())
+                        .wrapping_add(link.stats.drains())
+                });
+                watch.check(waiters, any_computing, moved)
+            };
+            if stuck && stored_failure.is_none() {
+                let report = resources.deadlock_report(&|owner| match stages.get(owner) {
+                    Some(stage) => format!("node `{}`", stage.name),
+                    None => "a thread outside the pipeline's workers".to_string(),
+                });
+                stored_failure = Some(PiperError::BudgetDeadlock { report });
+                abort.store(true, Ordering::Release);
             }
         }
 
@@ -5640,6 +6603,21 @@ where
                     output_link,
                     global_worker_cap,
                 )
+            };
+            // A node is not grown past what the budgets have room for.
+            let operation = match (operation, memory_gate.as_ref()) {
+                (Some(ScaleOperation::Add { node_index }), Some(gate))
+                    if gate.allow(node_index, 1) == 0 =>
+                {
+                    None
+                }
+                (Some(ScaleOperation::AddMany { node_index, count }), Some(gate)) => {
+                    match gate.allow(node_index, count) {
+                        0 => None,
+                        count => Some(ScaleOperation::AddMany { node_index, count }),
+                    }
+                }
+                (operation, _) => operation,
             };
             if let Some(operation) = operation {
                 match operation {
@@ -5726,7 +6704,19 @@ where
                         if let Some(worker_id) =
                             worker_id.or_else(|| active_by_node[node_index].first().copied())
                         {
-                            if node_has_merge_state(&stages[node_index])
+                            if let Some(router) = &links[stages[node_index].input_link].router {
+                                // A keyed node's worker leaves through its
+                                // queue: it hands its keys on, then retires.
+                                if workers[worker_id]
+                                    .key_slot
+                                    .is_some_and(|slot| router.remove_slot(slot))
+                                {
+                                    pending_scale = Some(PendingScale::Remove {
+                                        worker_id,
+                                        node_index,
+                                    });
+                                }
+                            } else if node_has_merge_state(&stages[node_index])
                                 && active_by_node[node_index].len() > 1
                             {
                                 if let Some(target_worker_id) = active_by_node[node_index]
@@ -5775,6 +6765,8 @@ where
             shutdown.load(Ordering::Acquire),
             abort.load(Ordering::Acquire),
             pending_scale.is_some(),
+            &resources,
+            host.sample(true),
         );
 
         let active_count: usize = active_by_node.iter().map(Vec::len).sum();
@@ -5853,6 +6845,8 @@ where
         shutdown.load(Ordering::Acquire),
         abort.load(Ordering::Acquire),
         false,
+        &resources,
+        host.sample(true),
     );
 
     if let Some(recorder) = csv_recorder.take() {
@@ -5946,6 +6940,7 @@ where
         merge_pending: None,
         merge_sender: None,
         stats: Arc::new(WorkerStats::default()),
+        key_slot: None,
     });
     Ok(worker_id)
 }
@@ -6045,11 +7040,24 @@ where
     let output = links[output_link].make_output();
     let (merge_sender, merge_receiver) = channel::unbounded::<MergeRequest>();
     let merge_pending = Arc::new(AtomicBool::new(false));
+    // A keyed node's worker gets a queue of its own on the input link.
+    let (input, key_slot, key_handoff) = match &links[stage.input_link].router {
+        Some(router) => {
+            let slot = router.add_slot();
+            (
+                links[stage.input_link].make_slot_input(slot.queue),
+                Some(slot.index),
+                Some(slot.handoff),
+            )
+        }
+        None => (links[stage.input_link].make_input().holding(), None, None),
+    };
+    workers[worker_id].key_slot = key_slot;
     let assignment = WorkerAssignment {
         node_index,
         stage: Arc::clone(stage_impl),
         initial_state: None,
-        input: links[stage.input_link].make_input(),
+        input,
         input_stats: links[stage.input_link].stats.counters(),
         output,
         output_stats: links[output_link].stats.counters(),
@@ -6067,6 +7075,8 @@ where
         input_link: stage.input_link,
         epoch_port: node_extras[node_index].epoch_port.clone(),
         core_affinity: node_extras[node_index].core_affinity.clone(),
+        key_handoff,
+        track_resources: node_extras[node_index].track_resources,
     };
     workers[worker_id].active_node = Some(node_index);
     workers[worker_id].retire = Some(retire);
@@ -6099,7 +7109,23 @@ fn worker_loop<E>(
                 (
                     node_index,
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        run_assignment(worker_id, &worker_name, assignment, &event_sender)
+                        // Two copies of the loop: a plain node's has none of
+                        // the per-item tests that keys and budgets need.
+                        if assignment.key_handoff.is_some() || assignment.track_resources {
+                            run_assignment::<E, true>(
+                                worker_id,
+                                &worker_name,
+                                assignment,
+                                &event_sender,
+                            )
+                        } else {
+                            run_assignment::<E, false>(
+                                worker_id,
+                                &worker_name,
+                                assignment,
+                                &event_sender,
+                            )
+                        }
                     })),
                 )
             }
@@ -6170,6 +7196,8 @@ struct WorkTiming<'a> {
     sample_start: Option<u64>,
     /// Whether sends into the node's output can be held up by a full link.
     output_can_block: bool,
+    /// Whether the worker can be held up on budgets and pools.
+    track_resources: bool,
 }
 
 impl<'a> WorkTiming<'a> {
@@ -6179,7 +7207,7 @@ impl<'a> WorkTiming<'a> {
     /// spans, so the supervisor's first sample of it has both clocks.
     const EAGER_CPU_SPANS: u8 = 4;
 
-    fn new(stats: &'a WorkerStats, output_can_block: bool) -> Self {
+    fn new(stats: &'a WorkerStats, output_can_block: bool, track_resources: bool) -> Self {
         // Blocked-send time from an earlier assignment on this thread is not
         // this assignment's.
         let _ = channel::take_blocked_send_nanos();
@@ -6194,7 +7222,17 @@ impl<'a> WorkTiming<'a> {
             cpu_items: 0,
             sample_start: None,
             output_can_block,
+            track_resources,
         }
+    }
+
+    /// Call after a wait for key state that began with `before_wait`.
+    fn handoff_done(&mut self, nanos: u64) {
+        if nanos > 0 {
+            self.stats.handoff_nanos.fetch_add(nanos, Ordering::Relaxed);
+        }
+        self.mark = Instant::now();
+        self.sync_collection();
     }
 
     #[inline]
@@ -6211,6 +7249,18 @@ impl<'a> WorkTiming<'a> {
     fn close_work(&mut self) {
         let now = Instant::now();
         let nanos = duration_nanos_u64(now.duration_since(self.mark));
+        // Nor is time waiting for a budget or a pool buffer.
+        let nanos = if self.track_resources {
+            let waited = budget::take_blocked_nanos().min(nanos);
+            if waited > 0 {
+                self.stats
+                    .resource_blocked_nanos
+                    .fetch_add(waited, Ordering::Relaxed);
+            }
+            nanos - waited
+        } else {
+            nanos
+        };
         // Time held up by a full output link is not work: the node could have
         // gone faster had the link had room.
         let nanos = if self.output_can_block {
@@ -6301,7 +7351,7 @@ impl<'a> WorkTiming<'a> {
     }
 }
 
-fn run_assignment<E>(
+fn run_assignment<E, const SPECIAL: bool>(
     worker_id: usize,
     worker_name: &str,
     assignment: WorkerAssignment<E>,
@@ -6353,7 +7403,20 @@ fn run_assignment<E>(
     let _ = event_sender.send(WorkerEvent::Started { worker_id });
 
     let mut exit = WorkerExit::Graceful;
-    let mut timing = WorkTiming::new(&assignment.stats, assignment.output.can_block());
+    let _owner = assignment
+        .track_resources
+        .then(|| budget::enter_owner(node_index, Arc::clone(&assignment.stats.blocked_now)));
+    let mut key_inbox = assignment.key_handoff.clone().map(keyed::HandoffInbox::new);
+    // Known when compiled: see the two calls in `worker_loop`.
+    let special = SPECIAL;
+    let mut timing = WorkTiming::new(
+        &assignment.stats,
+        assignment.output.can_block(),
+        assignment.track_resources,
+    );
+    assignment.stats.phase.store(PHASE_WORKING, Ordering::Relaxed);
+    let _phase = PhaseGuard(&assignment.stats);
+    let mut waiting = false;
 
     loop {
         if assignment.abort.load(Ordering::Acquire) {
@@ -6393,6 +7456,11 @@ fn run_assignment<E>(
             Ok(input) => input,
             Err(_) => {
                 timing.before_wait();
+                // The phase is only read by the deadlock watch.
+                if special && !waiting {
+                    waiting = true;
+                    assignment.stats.phase.store(PHASE_WAITING, Ordering::Relaxed);
+                }
                 match assignment.input.recv_poll(assignment.poll_interval) {
                     RecvPoll::Item(input) => {
                         timing.after_wait();
@@ -6410,7 +7478,12 @@ fn run_assignment<E>(
                                     .input
                                     .should_stop_on_shutdown_timeout(assignment.is_input_stage))
                         {
-                            break;
+                            // Items sent between the timeout and this check
+                            // (the last ones before the senders went away)
+                            // are still to be processed.
+                            if !assignment.input.has_queued() {
+                                break;
+                            }
                         }
                         continue;
                     }
@@ -6425,10 +7498,50 @@ fn run_assignment<E>(
             }
         };
 
+        if special {
+            if waiting {
+                waiting = false;
+                assignment.stats.phase.store(PHASE_WORKING, Ordering::Relaxed);
+            }
+            // Keyed nodes: a marker in the queue says keys are changing hands.
+            if let Some(inbox) = key_inbox.as_mut().filter(|_| input.is::<keyed::KeyControl>()) {
+                timing.before_wait();
+                let (waited, outcome) = handle_key_control(
+                    assignment.stage.as_ref(),
+                    &assignment.abort,
+                    inbox,
+                    state.as_mut(),
+                    input,
+                );
+                timing.handoff_done(waited);
+                match outcome {
+                    KeyControlOutcome::Continue => continue,
+                    KeyControlOutcome::Leave(leaving) => {
+                        exit = leaving;
+                        break;
+                    }
+                    KeyControlOutcome::Failed(failure) => {
+                        let _ = event_sender.send(WorkerEvent::Failed {
+                            worker_id,
+                            node_index,
+                            worker: worker_name.to_string(),
+                            failure,
+                        });
+                        return;
+                    }
+                }
+            }
+        }
+
         assignment.input_stats.drain();
         let result = assignment
             .stage
             .process_box(state.as_mut(), input, ctx.as_mut());
+        if special && assignment.track_resources {
+            // The item has been processed: its charge goes back, unless the
+            // node took it over.
+            budget::clear_input_charge();
+        }
         match result {
             Ok(None) => {}
             Ok(Some(epoch)) => {
@@ -6463,6 +7576,15 @@ fn run_assignment<E>(
             &assignment.merge_requests,
             event_sender,
         ) {
+            let _ = event_sender.send(WorkerEvent::Failed {
+                worker_id,
+                node_index,
+                worker: worker_name.to_string(),
+                failure,
+            });
+            return;
+        }
+        if let Err(failure) = assignment.stage.finish_box(state.as_mut(), ctx.as_mut()) {
             let _ = event_sender.send(WorkerEvent::Failed {
                 worker_id,
                 node_index,
@@ -6515,6 +7637,70 @@ fn run_assignment<E>(
         node_index,
         returned_state: None,
     });
+}
+
+enum KeyControlOutcome<E> {
+    Continue,
+    Leave(WorkerExit),
+    Failed(NodeFailure<E>),
+}
+
+/// Acts on a marker from a keyed node's queue. Returns the time spent
+/// waiting for key state with the outcome.
+#[cold]
+#[inline(never)]
+fn handle_key_control<E>(
+    stage: &dyn DynNode<E>,
+    abort: &AtomicBool,
+    inbox: &mut keyed::HandoffInbox,
+    state: &mut (dyn Any + Send),
+    input: Message,
+) -> (u64, KeyControlOutcome<E>)
+where
+    E: Debug + Display + Send + 'static,
+{
+    match input.downcast::<keyed::KeyControl>() {
+        Ok(keyed::KeyControl::Release(moves)) => {
+            for key_move in moves {
+                if let Some(moved) = stage.extract_keys(state, &key_move.buckets) {
+                    let _ = key_move.to.send((key_move.transfer, moved));
+                }
+            }
+            (0, KeyControlOutcome::Continue)
+        }
+        Ok(keyed::KeyControl::Expect(transfer)) => {
+            let (outcome, waited) = inbox.wait(transfer, &|| abort.load(Ordering::Acquire));
+            let outcome = match outcome {
+                keyed::HandoffWait::State(moved) => {
+                    match stage.absorb_keys(state, moved) {
+                        Ok(()) => KeyControlOutcome::Continue,
+                        Err(failure) => KeyControlOutcome::Failed(failure),
+                    }
+                }
+                keyed::HandoffWait::Cancelled if abort.load(Ordering::Acquire) => {
+                    KeyControlOutcome::Leave(WorkerExit::Abort)
+                }
+                keyed::HandoffWait::Cancelled => KeyControlOutcome::Failed(NodeFailure::Internal(
+                    "key state handoff was lost".to_string(),
+                )),
+            };
+            (waited, outcome)
+        }
+        Ok(keyed::KeyControl::Retire) => (
+            0,
+            KeyControlOutcome::Leave(WorkerExit::Retire(RetireAction::Cleanup)),
+        ),
+        Err(_) => (0, KeyControlOutcome::Continue),
+    }
+}
+
+/// Marks the worker idle when its assignment ends, however it ends.
+struct PhaseGuard<'a>(&'a WorkerStats);
+
+impl Drop for PhaseGuard<'_> {
+    fn drop(&mut self) {
+        self.0.phase.store(PHASE_IDLE, Ordering::Relaxed);
+    }
 }
 
 enum WorkerExit {
@@ -6673,6 +7859,7 @@ fn run_weighted_branch_assignment<E>(
                         && assignment
                             .input
                             .should_stop_on_shutdown_timeout(assignment.is_input_stage))
+                    && !assignment.input.has_queued()
                 {
                     break;
                 }
@@ -6734,6 +7921,15 @@ fn drain_worker_events<E>(
                 returned_state,
             } => {
                 remove_worker_from_node(active_by_node, node_index, worker_id);
+                // What the worker measured since the last collection.
+                let left = take_worker_sample(
+                    &workers[worker_id].stats,
+                    &mut controls[node_index].times,
+                );
+                controls[node_index].processed_count = controls[node_index]
+                    .processed_count
+                    .saturating_add(left.processed_items);
+                workers[worker_id].key_slot = None;
                 workers[worker_id].active_node = None;
                 workers[worker_id].retire = None;
                 workers[worker_id].merge_pending = None;
@@ -6879,7 +8075,12 @@ fn drain_worker_events<E>(
                     .get(node_index)
                     .map(|stage| stage.name.as_str())
                     .unwrap_or("unknown");
-                *stored_failure = Some(node_failure_to_piper_error_for(node, worker, failure));
+                // A deadlock report is the cause; the waits it cancelled are
+                // only its consequence.
+                if !matches!(stored_failure, Some(PiperError::BudgetDeadlock { .. })) {
+                    *stored_failure =
+                        Some(node_failure_to_piper_error_for(node, worker, failure));
+                }
             }
             WorkerEvent::Stopped => {}
         }
@@ -7049,12 +8250,13 @@ fn collect_node_samples<E>(
                 0 => {}
                 sampled => controls[node_index].off_cpu_samples.push(sampled - 1),
             }
-            sample.process_nanos += stats.process_nanos.swap(0, Ordering::Relaxed);
-            sample.wait_nanos += stats.wait_nanos.swap(0, Ordering::Relaxed);
-            sample.blocked_nanos += stats.blocked_nanos.swap(0, Ordering::Relaxed);
-            sample.cpu_nanos += stats.cpu_nanos.swap(0, Ordering::Relaxed);
-            sample.cpu_items += stats.cpu_items.swap(0, Ordering::Relaxed);
-            sample.processed_items += stats.processed_items.swap(0, Ordering::Relaxed);
+            let taken = take_worker_sample(stats, &mut controls[node_index].times);
+            sample.process_nanos += taken.process_nanos;
+            sample.wait_nanos += taken.wait_nanos;
+            sample.blocked_nanos += taken.blocked_nanos;
+            sample.cpu_nanos += taken.cpu_nanos;
+            sample.cpu_items += taken.cpu_items;
+            sample.processed_items += taken.processed_items;
             stats.collections.fetch_add(1, Ordering::Relaxed);
         }
 
@@ -7285,6 +8487,7 @@ fn update_flow_targets(
     cpu_budget: f64,
     thread_cap: usize,
     now: Instant,
+    memory_gate: Option<&resources::MemoryGate>,
 ) {
     for (node, control) in controls.iter().enumerate() {
         state.observe_node(
@@ -7326,6 +8529,19 @@ fn update_flow_targets(
             };
             let max = match state.ceiling(node) {
                 Some(ceiling) => max.min(ceiling.max(min)),
+                None => max,
+            };
+            // A budget is one more limit: no more workers than it has room
+            // for, and none while the node is held up on it.
+            let max = match memory_gate {
+                Some(gate) => {
+                    let active = active_by_node[node].len();
+                    let within = match gate.limit(node) {
+                        Some(limit) => limit,
+                        None => active.saturating_add(gate.allow(node, thread_cap)),
+                    };
+                    max.min(within.max(min))
+                }
                 None => max,
             };
             flow::NodeLimits {
@@ -7797,16 +9013,26 @@ fn update_snapshot<E>(
     shutdown_requested: bool,
     abort_requested: bool,
     pending_scale_operation: bool,
+    resources: &resources::ResourceSet,
+    host: (Option<u64>, Option<u64>),
 ) where
     E: Debug + Display + Send + 'static,
 {
     let mut snapshot = snapshot.write();
+    snapshot.budgets = resources.budget_snapshots();
+    snapshot.pools = resources.pool_snapshots();
+    snapshot.caches = resources.cache_snapshots();
+    snapshot.charged_bytes = resources.charged_total();
+    snapshot.process_rss_bytes = host.0;
+    snapshot.process_peak_rss_bytes = host.1;
     snapshot.links = link_controls
         .iter()
         .enumerate()
         .map(|(index, control)| LinkSnapshot {
             index,
             len: links[index].queue_len().unwrap_or(0),
+            bytes: links[index].queued_bytes().0,
+            peak_bytes: links[index].queued_bytes().1,
             trend: control.trend,
             arrival_rate: control.arrival_rate,
             drain_rate: control.drain_rate,
@@ -7864,6 +9090,31 @@ fn update_snapshot<E>(
                 } else {
                     0.0
                 },
+                time: node_time_split(index, &controls[index].times, resources),
+                keys: stage
+                    .stage
+                    .as_ref()
+                    .and_then(|stage| stage.key_stats())
+                    .map(|stats| {
+                        let started = stats.started.load(Ordering::Relaxed);
+                        let ended = stats.ended.load(Ordering::Relaxed);
+                        let router = links[stage.input_link].router.as_ref();
+                        KeySnapshot {
+                            keys_open: started.saturating_sub(ended),
+                            keys_started: started,
+                            keys_ended: ended,
+                            key_bytes_mean: if ended > 0 {
+                                stats.bytes_sum.load(Ordering::Relaxed) as f64 / ended as f64
+                            } else {
+                                0.0
+                            },
+                            key_bytes_max: stats.bytes_max.load(Ordering::Relaxed),
+                            keys_moved: stats.moved.load(Ordering::Relaxed),
+                            rebalances: router
+                                .map(|router| router.rebalances.load(Ordering::Relaxed))
+                                .unwrap_or(0),
+                        }
+                    }),
             }
         })
         .collect();
@@ -7887,6 +9138,68 @@ fn update_snapshot<E>(
     snapshot.shutdown_requested = shutdown_requested;
     snapshot.abort_requested = abort_requested;
     snapshot.pending_scale_operation = pending_scale_operation;
+}
+
+fn node_time_split(
+    node: usize,
+    times: &NodeTimes,
+    resources: &resources::ResourceSet,
+) -> NodeTimeSplit {
+    let named = |names: Vec<String>, nanos: Vec<u64>| -> Vec<(String, Duration)> {
+        names
+            .into_iter()
+            .zip(nanos)
+            .filter(|(_, nanos)| *nanos > 0)
+            .map(|(name, nanos)| (name, Duration::from_nanos(nanos)))
+            .collect()
+    };
+    let budgets = named(
+        resources
+            .budgets
+            .iter()
+            .map(|budget| budget.name().to_string())
+            .collect(),
+        resources.budget_wait_nanos(node),
+    );
+    let pools = named(
+        resources.pools.iter().map(|pool| pool.name.clone()).collect(),
+        resources.pool_wait_nanos(node),
+    );
+    // A request waits in the queue of one budget, so the per-budget waits of
+    // a node do not overlap.
+    NodeTimeSplit {
+        computing: Duration::from_nanos(times.computing),
+        waiting_for_input: Duration::from_nanos(times.waiting),
+        blocked_on_output: Duration::from_nanos(times.blocked_output),
+        blocked_on_budget: budgets.iter().map(|(_, wait)| *wait).sum(),
+        blocked_on_pool: pools.iter().map(|(_, wait)| *wait).sum(),
+        waiting_for_key_handoff: Duration::from_nanos(times.handoff),
+        budgets,
+        pools,
+    }
+}
+
+/// Resident memory of the process, read at most every 100 ms.
+#[derive(Default)]
+struct HostMemory {
+    read_at: Option<Instant>,
+    rss: Option<u64>,
+    peak: Option<u64>,
+}
+
+impl HostMemory {
+    fn sample(&mut self, wanted: bool) -> (Option<u64>, Option<u64>) {
+        if wanted
+            && self
+                .read_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_millis(100))
+        {
+            self.read_at = Some(Instant::now());
+            self.rss = resources::process_rss_bytes();
+            self.peak = resources::process_peak_rss_bytes();
+        }
+        (self.rss, self.peak)
+    }
 }
 
 pub fn panic_payload_to_string(payload: Box<dyn Any + Send + 'static>) -> String {
@@ -7967,6 +9280,7 @@ mod tests {
             scale_down_eligible_since: None,
             last_anchor_pressure_reason: None,
             last_operation: None,
+            times: NodeTimes::default(),
         }
     }
 
@@ -8202,6 +9516,9 @@ mod tests {
                 sender: Some(sender.clone()),
                 receiver,
             },
+            policy: None,
+            router: None,
+            router_lease: None,
         }];
         let mut controls = vec![LinkControl::default()];
         let counters = links[0].stats.counters();
