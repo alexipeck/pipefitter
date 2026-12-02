@@ -1,11 +1,38 @@
 use std::fs;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static FIXTURE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-fn fixture_dir(name: &str) -> PathBuf {
+/// A fixture crate in the system temp dir, removed when dropped, including
+/// when the test panics. Each one holds its own `cargo check --release`
+/// target dir (about 47 MB), so leaking them fills the disk quickly.
+///
+/// Set `PIPER_KEEP_TEST_DIRS=1` to keep the dirs for debugging; they are
+/// then left in the temp dir and must be deleted by hand.
+struct FixtureDir(PathBuf);
+
+impl Deref for FixtureDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for FixtureDir {
+    fn drop(&mut self) {
+        if std::env::var_os("PIPER_KEEP_TEST_DIRS").is_some_and(|v| !v.is_empty() && v != "0") {
+            eprintln!("keeping macro fixture dir {}", self.0.display());
+            return;
+        }
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fixture_dir(name: &str) -> FixtureDir {
     let id = FIXTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
         "piper_macro_test_{}_{name}_{}",
@@ -13,7 +40,7 @@ fn fixture_dir(name: &str) -> PathBuf {
         id
     ));
     fs::create_dir_all(&dir).unwrap();
-    dir
+    FixtureDir(dir)
 }
 
 fn write_fixture(dir: &Path, source: &str) {
