@@ -1,12 +1,8 @@
-//! Every item sent through a graph with a feeder link should come out,
-//! whether the batch is drained by `run_all` or by `shutdown()` and reading
-//! to the end. KNOWN BUG, so these are ignored: a graceful shutdown closes a
-//! feeder link at once (its producers are refused mid-batch), and a worker
-//! reading one stops at its first idle poll after shutdown. 68,786 of
-//! 200,000 items came out at 1x1 on the commit before this test, and
-//! `join()` still returned Ok. Making the link wait for its producers fixed
-//! these two tests but hung others where an external node feeds the link,
-//! inside the feeder crate's own shutdown. Run with `--ignored`.
+//! Every item sent through a graph with a feeder link comes out, whether the
+//! batch is drained by `run_all` or by `shutdown()` and reading to the end.
+//! The feeder crate's own shutdown refuses sends at once, so the link must
+//! not be shut down before its last writer has finished: 68,786 of 200,000
+//! items came out at 1x1 when it was, and `join()` still returned Ok.
 #![cfg(feature = "feeder")]
 
 use piper::{
@@ -57,7 +53,6 @@ fn check(outputs: Vec<u64>, how: &str) {
 }
 
 #[test]
-#[ignore = "known bug: feeder links lose items on graceful shutdown"]
 fn run_all_through_a_feeder_link_loses_nothing() {
     for (producers, consumers) in [(1, 1), (4, 4)] {
         for fixed in [true, false] {
@@ -68,7 +63,6 @@ fn run_all_through_a_feeder_link_loses_nothing() {
 }
 
 #[test]
-#[ignore = "known bug: feeder links lose items on graceful shutdown"]
 fn shutdown_and_drain_through_a_feeder_link_loses_nothing() {
     for (producers, consumers) in [(1, 1), (4, 4)] {
         for fixed in [true, false] {

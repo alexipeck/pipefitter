@@ -1239,7 +1239,7 @@ where
         // work that is still queued. A run with no gate reads the queues
         // themselves for that, which is quicker than waiting for samples to
         // agree; not when the builder was used, since a feeder link is not
-        // in that count and drops what it holds at a shutdown.
+        // in that count.
         let live_queues = (gate.is_none() && !builder_used)
             .then(|| backlog.as_ref().map(|backlog| Arc::clone(&backlog.waiting)))
             .flatten();
@@ -1668,6 +1668,10 @@ impl Pace {
     }
 }
 
+/// How many samples after the first that showed every queue empty must show
+/// it too before a run whose input has ended is taken as done.
+const SETTLE_SAMPLES: u64 = 2;
+
 /// Waits for the feed to be dropped and then for the work to be done, or for
 /// the run to end another way. With an in-flight limit the work is done when
 /// nothing is in flight: every output of every input has been read; if the
@@ -1694,7 +1698,8 @@ fn end_of_input(
     // two ticks are the hold and its first input waits between one and two.
     let tick = batches.map(|batches| (batches.hold() / 2).max(Duration::from_micros(100)));
     let mut last_tick = Instant::now();
-    let mut empty_since: Option<Instant> = None;
+    // When the queues were first seen empty, and in which sample.
+    let mut empty_since: Option<(Instant, u64)> = None;
     let mut pace = Pace::new();
     let mut inputs_then = 0u64;
     let mut messages_then = 0u64;
@@ -1702,7 +1707,7 @@ fn end_of_input(
         if run_over.load(Ordering::Acquire) {
             return;
         }
-        let (stopping, queued) = {
+        let (stopping, queued, sample) = {
             let snapshot = snapshot.read();
             if let Some(gate) = gate.filter(|gate| gate.sizes_itself()) {
                 let (inputs, messages) = batches.map_or((0, 0), |batches| batches.counts());
@@ -1728,7 +1733,7 @@ fn end_of_input(
                 .filter_map(|node| snapshot.links.get(node.input_link))
                 .map(|link| link.len)
                 .sum();
-            (snapshot.abort_requested || snapshot.shutdown_requested, queued)
+            (snapshot.abort_requested || snapshot.shutdown_requested, queued, snapshot.samples)
         };
         if stopping {
             return;
@@ -1750,8 +1755,14 @@ fn end_of_input(
         }
         if !ended || queued > 0 {
             empty_since = None;
-        } else if empty_since.get_or_insert_with(Instant::now).elapsed() >= settle {
-            return;
+        } else {
+            // By samples and not only by the clock: where the supervisor
+            // gets to run late, one old sample from before the inputs were
+            // sent would otherwise read as a pipeline that stays empty.
+            let (since, first) = *empty_since.get_or_insert_with(|| (Instant::now(), sample));
+            if since.elapsed() >= settle && sample >= first + SETTLE_SAMPLES {
+                return;
+            }
         }
         match (batches, tick) {
             // While batches are being made, wake often enough to keep the
@@ -2979,6 +2990,35 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_is_not_taken_as_done_on_one_old_sample() {
+        // The supervisor has not run since before the inputs were sent, so
+        // its figures still show every queue empty.
+        let idle = describe::<u64, String>().map("work", |x: u64| Ok(x)).start().unwrap();
+        let mut old = idle.2.telemetry();
+        drop(idle.0);
+        assert_eq!(idle.1.count(), 0);
+        idle.2.finish().unwrap();
+        (old.shutdown_requested, old.abort_requested) = (false, false);
+        old.links.iter_mut().for_each(|link| link.len = 0);
+        let snapshot = Arc::new(parking_lot::RwLock::new(old));
+        let done = Arc::new(AtomicBool::new(false));
+        let waiting = {
+            let (snapshot, done) = (Arc::clone(&snapshot), Arc::clone(&done));
+            thread::spawn(move || {
+                let (ended, over) = (AtomicBool::new(true), AtomicBool::new(false));
+                end_of_input(&ended, &over, &snapshot, Duration::from_millis(1), None, None, None);
+                done.store(true, Ordering::Release);
+            })
+        };
+        // Ten times as long as the queues have to stay empty for.
+        thread::sleep(Duration::from_millis(200));
+        assert!(!done.load(Ordering::Acquire), "taken as done with no new sample");
+        // New samples show the queues empty too: now it is.
+        snapshot.write().samples += SETTLE_SAMPLES;
+        waiting.join().unwrap();
+    }
 
     #[test]
     fn the_batch_is_a_quarter_millisecond_of_work_as_a_power_of_two() {

@@ -138,9 +138,10 @@ fn a_full_cap_moves_threads_to_the_node_that_needs_them() {
         piper.join().unwrap();
         outputs.sort_unstable();
         assert_eq!(outputs, expected());
+        let limit = Duration::from_millis(500).mul_f64(support::timer_stretch());
         match moved {
-            Some(after) if after < Duration::from_millis(500) => Ok(()),
-            Some(after) => Err(format!("the waiting node had its threads only after {after:?}")),
+            Some(after) if after < limit => Ok(()),
+            Some(after) => Err(format!("the waiting node had its threads only after {after:?} (limit {limit:?})")),
             None => Err(format!("the waiting node never got past {most} workers")),
         }
     });

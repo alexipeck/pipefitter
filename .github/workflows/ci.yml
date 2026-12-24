@@ -32,9 +32,9 @@ jobs:
         with:
           key: ${{ matrix.backend }}
       - name: Tests
-        run: cargo test --release ${{ matrix.features }}
+        run: cargo test --release --no-fail-fast ${{ matrix.features }}
       - name: Tests, optional features on
-        run: cargo test --release ${{ matrix.features }} --features error-policy,control,epoch-data
+        run: cargo test --release --no-fail-fast ${{ matrix.features }} --features error-policy,control,epoch-data
       - name: Examples build
         run: cargo build --release --examples ${{ matrix.features }}
 

@@ -5,7 +5,7 @@ There are no tagged releases yet. Depend on a commit, and use this file to see w
 ## Unreleased
 
 Added:
-- A licence: MIT or Apache-2.0, at your choice (`LICENSE-MIT`, `LICENSE-APACHE`).
+- A licence: MIT or Apache-2.0, at your choice (`LICENSE-MIT`, `LICENSE-APACHE`). `Cargo.lock` moves to `feeder` `4244932`, which has the same.
 - Profiles. `Piper::profile()` returns what a run measured about each node (time per item, processor time per item, time off the processors) and each link (outputs per input) as a `Profile`, which saves to and loads from JSON (`Profile::save`, `load`, `to_json`, `from_json`). `PipelineGraphBuilder::seed_profile(&profile)` starts a later run of the same graph from it under flow scaling, and `Piper::seeded()` says whether it was used. A profile holds no worker counts; a seeded node takes the count planned for the work that arrives in one step, where a cold one grows by judged steps. A profile of another graph (by a fingerprint of node names and links), one with no measurements, or one given outside flow scaling is ignored. New `examples/profile_start.rs`, `tests/profile.rs`. `PiperWithState` has the same two methods.
 - Described pipelines. `piper::describe::<In, E>()` returns a `Description`: a chain of stages (`stage`, `map`, `map_with`) and what is wanted from the run (`ordered`, `in_flight`, `profile`, `seed`, `config`). It always runs under flow scaling. `run(inputs)` takes an iterator and returns the outputs; `start()` returns a `Feed`, an `Outputs` iterator and a `Run` (`telemetry`, `profile`, `seeded`, `abort`, `finish`); `train(sample)` returns the profile a sample run measured. Dropping the feed ends the input and the pipeline shuts itself down when it has drained. `ordered` and `in_flight` are epoch mode with one epoch per input, and the limit is a count of inputs whose outputs have not all been read (`Run::in_flight()` reads it). An ordered run given no limit sizes its own from its pace: beside ten busy threads on 10 cores it held 22,600 inputs a second, where a fixed limit of 320 held 14,200 and one of 64 held 3,000. A profile file is read at the start and written at the end. New `src/describe.rs`, `tests/describe.rs`.
 - `describe!`: declares a described pipeline as a struct, one field per stage (`name: In => Out,`), with `ordered;`, `in_flight = n;`, `profile = path;` and `type Error = E;` lines. The shape and the types between stages are checked at compile time; the stage values are given at run time as the struct's fields, and each stage is named after its field. The struct has `describe()`, `start()`, `run()` and `train()`, and its bare name is a complete type (each stage defaults to a `NodeSpec`). `Started` names what `start()` returns. New `tests/describe_macro.rs`, `examples/described.rs`.
@@ -24,6 +24,8 @@ Removed (breaking):
 - The `pipeline!` macro. A chain is declared with `describe!`; a graph with forks, joins or external nodes is built with `PipelineGraphBuilder`, which is what the macro expanded to (`link()`, `add_node_to`, `add_external_node_to`, `finish`, `finish_with_state`, `finish_with_merged_state`). With it went `tests/macro.rs`, its compile-time fixtures and `examples/pipeline_api_styles.rs`. `fork_join_pipeline`, `scaling_pipeline`, `accumulator_scaling` and `external_node_pipeline` now use the builder; `tests/macro_scaling_and_log.rs` is `tests/telemetry_log.rs` and keeps the log tests. The macro refused `return_state` on a graph whose output has two producers at compile time; the builder does not check that.
 
 Fixed:
+- A graph with a feeder link lost items at a graceful shutdown while `join` returned `Ok`; so did a described pipeline with one, which shuts itself down, when a worker still had an item in hand for longer than 40 ms or the telemetry was late. The link was closed at once, and what earlier stages sent after that was refused. A feeder link now closes when its last writer has finished, as any other link does, so an external node that writes to one has to let go of its handle before the link ends, as with any other link. `tests/feeder_no_loss.rs` is no longer ignored.
+- A described pipeline could take an old telemetry sample for empty queues and shut its pipeline down while inputs were still queued. Nothing was lost on standard links, but an ordered run gave its stages no more workers from then on. It now waits for new samples.
 - A node could keep many workers it had no use for when they were held up inside an item. A worker asked to leave does so between two items, and the request went to particular workers; where those waited for a lock or a connection that the others kept taking, they never got there. On Linux, whose standard lock is not fair, a node started from a profile with eight calls at once kept about 160 of 319 workers where 17 do. A request that sat through a whole sample now goes to a worker that is finishing items, as long as half of those stay. One such worker could also hold up all other scaling in the pipeline until it finished. Not changed for keyed nodes and nodes that merge state, where the particular worker matters.
 - The limit an ordered described run sizes for itself came out up to about four times too large when a stage before the slowest one was quick. It is meant to be a quarter of a second of work at the pipeline's pace, but inputs waiting between the stages were counted as done, and a larger limit let more of them wait. Four workers of 1 ms an input, which should give about 1,000, gave 3,500 to 4,100 on a 20-thread Linux laptop. Such a run now holds fewer inputs in memory; its throughput did not change in the runs measured (four kinds of pipeline, alone and beside a busy thread per core, on that laptop and a 10-core Mac).
 - Telemetry read straight after `Piper::start` could show every node with 0 workers. `start` now returns after the first figures are published.
@@ -51,7 +53,7 @@ Tests:
 - Seven tests whose result depended on what else the machine was doing no longer fail on a busy machine (found by running the suite in a loop beside release builds and busy loops, load average 20 to 40 on 10 cores). `tests/support` holds the two tools: `alone()`, so such tests do not run beside each other, and `load_sensitive`, which tries the timing-dependent part up to three times (`PIPER_TEST_ATTEMPTS=1` turns that off). Checks that must hold under any load (every item exactly once, a limit never exceeded) are not retried.
 - `tests/available_memory.rs` checks a following budget's capacity against the machine's count of available memory taken at the same moment. It used to assume the count falls by what the test allocates, which a busy macOS does not do.
 - `tests/flow.rs` checks worker counts averaged over the run instead of peaks.
-- `Cargo.lock`: `feeder` `bd468b0`, which fixes a graceful shutdown that never finished when a receiver had asked for items on a feeder with several scheduler threads. `feeder_receiver_timeout_and_try_while_running_and_closed_after_shutdown` had failed since `6961a79`.
+- `Cargo.lock`: `feeder` `7a831b4`, which fixes a graceful shutdown that never finished when a receiver had asked for items on a feeder with several scheduler threads. `feeder_receiver_timeout_and_try_while_running_and_closed_after_shutdown` had failed since `964d40c`.
 
 Documentation, examples and tools (the library's behaviour is unchanged):
 - README rewritten around what a reader has to decide: a starting point by scenario, "Making it run well" (thread setters, what a link bound costs, the memory layout that holds, finding what limits a run), a guide to every feature, and a table of traps and limits. It no longer recommends link-bound sizes.
@@ -130,7 +132,7 @@ Added:
 - `examples/feeder_bench.rs`, a feeder link against a standard link in the same graph.
 
 Known bug, found and documented, not fixed:
-- A graceful shutdown can drop items still in a feeder link, and `join()` returns `Ok` (`tests/feeder_no_loss.rs`, ignored). It predates this branch.
+- A graceful shutdown can drop items still in a feeder link, and `join()` returns `Ok` (`tests/feeder_no_loss.rs`, ignored). Fixed since: see Unreleased.
 - `examples/large_items --check` also checks the live heap, counted with `CountingAllocator`. With glibc on Linux it reports resident memory without checking it, because glibc keeps freed memory resident (README: Memory on Linux).
 - `piper::testing`: `CountingAllocator`, `HeapWatch` and `HeapReport`, to check in a test that a pipeline's heap stays within its budget.
 - `tests/memory_bound.rs`: an end-to-end heap check for charged links, charge-first items, pools, caches, keyed groups with reservations and mixed item sizes. Each runs under all three scalers, with an unbounded control that must fail.
@@ -145,11 +147,11 @@ Changed:
 - A node's error now names the node: the `worker` field of `UserProcess`, `UserInit` and the other node errors raised by a worker reads `node/piper-worker-N` instead of `piper-worker-N`. The field and its type are unchanged.
 - The README is organised by capability, with a feature-compatibility table.
 
-## `ed8c134` (1 Dec 2026)
+## `c870e6f` (1 Dec 2026)
 
 - The macro tests remove their fixture crates from the temp directory when they finish, including when they panic. `PIPER_KEEP_TEST_DIRS=1` keeps them.
 
-## `ee3cb58` (29 Nov 2026): budgets, weighted links and keyed nodes
+## `43ca94b` (29 Nov 2026): budgets, weighted links and keyed nodes
 
 - Named, nested memory budgets: `builder.budget`, `budget_within`, reservations, `Charge`, `Charged`.
 - Weighted links (`weigh_link`, `weighted_link` with the `Weighted` trait), `byte_bounded_link`, `charge_link`, `max_item_bytes`, and `take_input_charge` / `forward_input_charge`.
@@ -160,16 +162,16 @@ Changed:
 - Telemetry: each node's time split, bytes on links, budgets, pools, caches, keys, and resident memory, in the snapshot and the CSV log.
 - API changes: new fields on `LinkSnapshot`, `NodeSnapshot` and `PiperSnapshot`. A new variant `NodeScalingState::MemoryBound`, and a new variant `PiperError::BudgetDeadlock`. Fixed mode now collects each node's processed count and time split.
 
-## `adaabae` (28 Nov 2026): flow scaling
+## `3ce2424` (28 Nov 2026): flow scaling
 
 - `builder.flow_scaling()`: an opt-in scaler that needs no anchor and plans every node's worker count from measured cost, within a budget of processor time.
 - Time a worker spends blocked sending is no longer counted as work.
 
-## `6961a79`, `2416660` (28 Nov 2026): faster links
+## `964d40c`, `a078dfa` (28 Nov 2026): faster links
 
 - Messages are stored inline instead of boxed, each endpoint has its own counters, and workers read the clock once per run of queued items. Cloning a link endpoint is cheaper.
 
-## `55492a5` (27 Nov 2026): epochs, panics, bounded links, affinity, fixed mode
+## `fea461d` (27 Nov 2026): epochs, panics, bounded links, affinity, fixed mode
 
 - Epoch mode: `enable_epochs`, `Tag`, `EpochSender` / `EpochReceiver`, `ordered_node`, `epoch_join`, `epoch_join_by_input`, `add_epoch_zip2/3` and `Node::end_epoch`.
 - Every node call runs under `catch_unwind`. A panic fails the pipeline with `PiperError::NodePanicked` instead of leaving `join()` hanging.

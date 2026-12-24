@@ -361,12 +361,14 @@ fn a_profile_file_that_cannot_be_written_does_not_fail_the_run() {
 fn a_short_batch_still_spreads_over_workers() {
     let _alone = support::alone();
     // 300 items of 5 ms are sent in an instant and the feed is dropped at
-    // once. One worker would need 1.5 s.
+    // once. One worker would need 1.5 s, more where a sleep runs over.
     support::load_sensitive("a short batch is scaled before it is shut down", || {
+        let sleeper = support::Sleeper::default();
         let started = Instant::now();
+        let slept = sleeper.clone();
         let outputs = describe::<u64, String>()
-            .map("wait", |x: u64| {
-                std::thread::sleep(Duration::from_millis(5));
+            .map("wait", move |x: u64| {
+                slept.sleep(Duration::from_millis(5));
                 Ok(x)
             })
             .ordered()
@@ -375,7 +377,10 @@ fn a_short_batch_still_spreads_over_workers() {
             .unwrap();
         assert_eq!(outputs, (0..300u64).collect::<Vec<_>>());
         let took = started.elapsed();
-        support::expect(took < Duration::from_millis(700), || format!("300 items of 5 ms took {took:?}"))
+        let alone = sleeper.total();
+        support::expect(took < alone.mul_f64(0.45), || {
+            format!("300 items took {took:?}, one worker would have needed {alone:?}")
+        })
     });
 }
 
@@ -817,11 +822,13 @@ fn auto_batches_light_work_and_leaves_heavy_work_alone() {
 #[test]
 fn a_profile_is_per_input_whatever_the_batch_size() {
     let _alone = support::alone();
+    let sleeper = support::Sleeper::default();
     let chain = |batching: Batching| {
+        let sleeper = sleeper.clone();
         describe::<u64, String>()
             .map("first", |x: u64| Ok(x))
-            .map("wait", |x: u64| {
-                std::thread::sleep(Duration::from_millis(1));
+            .map("wait", move |x: u64| {
+                sleeper.sleep(Duration::from_millis(1));
                 Ok(x)
             })
             .batching(batching)
@@ -829,9 +836,17 @@ fn a_profile_is_per_input_whatever_the_batch_size() {
     let profile = chain(Batching::fixed(16)).train(0..3_200u64).unwrap();
     assert!(profile.is_measured());
     let wait = profile.node("wait").unwrap();
-    // A message of sixteen takes 16 ms and more; an input takes one.
-    assert!(wait.service_secs >= 0.001 && wait.service_secs < 0.008, "{} s per input", wait.service_secs);
-    assert!((2_000..=3_300).contains(&wait.items), "{} inputs measured", wait.items);
+    // A message of sixteen takes sixteen sleeps; an input takes one.
+    let one = sleeper.mean_secs();
+    assert!(
+        wait.service_secs >= 0.001 && wait.service_secs < 8.0 * one,
+        "{} s per input, where a sleep took {one} s",
+        wait.service_secs
+    );
+    // Inputs, not the 200 messages they went in. Not all 3,200 need be
+    // there: a profile leaves out samples taken while a stage was given
+    // workers, and those are long where the supervisor gets to run late.
+    assert!((400..=3_300).contains(&wait.items), "{} inputs measured", wait.items);
 
     // It seeds a run that batches and one that does not.
     for batching in [Batching::fixed(16), Batching::Off, Batching::auto()] {
@@ -981,8 +996,9 @@ fn an_unbounded_backlog_takes_everything_with_nobody_reading() {
     assert_eq!(came_out, 200_000);
 }
 
-/// A feeder link drops what it holds when the pipeline is shut down, so a
-/// description that has one must not be shut down while anything is queued.
+/// The description shuts its pipeline down by itself once its input has
+/// ended, and must lose nothing on a feeder link by it: neither what is
+/// queued nor what a worker still has in hand, however long that takes.
 #[cfg(feature = "feeder")]
 #[test]
 fn a_description_with_a_feeder_link_loses_nothing_at_the_end() {
@@ -997,6 +1013,15 @@ fn a_description_with_a_feeder_link_loses_nothing_at_the_end() {
         let outputs = description.map("pass", |x: u64| Ok(x)).run(0..3_000u64).unwrap();
         assert_eq!(outputs.len(), 3_000);
     }
+    // Longer in hand than the queues have to read empty for.
+    let mut description = describe::<u64, String>().map("very slow", |x: u64| {
+        std::thread::sleep(Duration::from_millis(200));
+        Ok(x)
+    });
+    let link = description.link();
+    description.builder().feeder_link(link, piper::FeederLinkConfig::new(nz(1), nz(8), nz(64)));
+    let outputs = description.map("pass", |x: u64| Ok(x)).run(0..30u64).unwrap();
+    assert_eq!(outputs.len(), 30);
 }
 
 /// How many of `total` inputs a batching run takes with nobody reading,

@@ -258,14 +258,15 @@ fn the_backlog_limit_counts_inputs_past_the_batched_head() {
 }
 
 /// A function that is batched, and a stage after it that waits and is not.
-fn waiting_tail(batching: Batching) -> Description<u64, u64, String> {
+fn waiting_tail(batching: Batching, sleeper: &support::Sleeper) -> Description<u64, u64, String> {
+    let sleeper = sleeper.clone();
     describe::<u64, String>()
         .map("first", |x: u64| Ok(x))
         .stage(inline_node(
             "wait",
             || -> Result<(), String> { Ok(()) },
-            |_: &mut (), x: u64, ctx: &mut NodeContext<u64, String>| {
-                std::thread::sleep(Duration::from_millis(1));
+            move |_: &mut (), x: u64, ctx: &mut NodeContext<u64, String>| {
+                sleeper.sleep(Duration::from_millis(1));
                 ctx.emit(x);
                 Ok(())
             },
@@ -277,32 +278,39 @@ fn waiting_tail(batching: Batching) -> Description<u64, u64, String> {
 fn a_partly_batched_profile_is_per_input_at_every_stage() {
     let _alone = support::alone();
     const INPUTS: u64 = 3_200;
-    let profile = waiting_tail(Batching::fixed(16)).train(0..INPUTS).unwrap();
+    let sleeper = support::Sleeper::default();
+    let profile = waiting_tail(Batching::fixed(16), &sleeper).train(0..INPUTS).unwrap();
     assert!(profile.is_measured());
     // Both stages are counted in inputs: the first took 200 messages and
-    // the second 3,200 items. (A profile is of what the run's samples saw,
-    // which may be a little short of everything.)
+    // the second 3,200 items. (A profile leaves out samples taken while a
+    // stage was given workers, so it can be well short of everything, but
+    // not as low as a count of messages.)
     let (first, wait) = (profile.node("first").unwrap(), profile.node("wait").unwrap());
-    assert!((2_000..=INPUTS + 16).contains(&first.items), "{} inputs at the batched stage", first.items);
-    assert!((2_000..=INPUTS).contains(&wait.items), "{} inputs at the stage after it", wait.items);
-    // The stage after the batched part is not rescaled: a millisecond an
-    // input, not a sixteenth of one.
-    assert!(wait.service_secs >= 0.001 && wait.service_secs < 0.008, "{} s per input", wait.service_secs);
+    assert!((400..=INPUTS + 16).contains(&first.items), "{} inputs at the batched stage", first.items);
+    assert!((400..=INPUTS).contains(&wait.items), "{} inputs at the stage after it", wait.items);
+    // The stage after the batched part is not rescaled: one sleep an
+    // input, not a sixteenth of one and not sixteen.
+    let one = sleeper.mean_secs();
+    assert!(
+        wait.service_secs >= 0.001 && wait.service_secs < 8.0 * one,
+        "{} s per input, where a sleep took {one} s",
+        wait.service_secs
+    );
     // A function of one item gives one output per input, whatever the
     // batch: not sixteen items per message.
     let between = &profile.links[1];
     assert_eq!(between.outputs_per_input, 1.0);
-    assert!((2_000..=INPUTS).contains(&between.items));
+    assert!((400..=INPUTS).contains(&between.items));
 
     // The same profile from a run that does not batch, to the same figures.
-    let unbatched = waiting_tail(Batching::Off).train(0..INPUTS).unwrap();
+    let unbatched = waiting_tail(Batching::Off, &sleeper).train(0..INPUTS).unwrap();
     assert_eq!(unbatched.graph, profile.graph, "one graph, batched or not");
     assert!((unbatched.links[1].outputs_per_input - 1.0).abs() < 1e-9);
 
     // Either seeds a run at any batch size, and the run does its work.
     for seed in [&profile, &unbatched] {
         for batching in [Batching::fixed(64), Batching::fixed(16), Batching::fixed(1), Batching::Off, Batching::auto()] {
-            let (mut feed, outputs, run) = waiting_tail(batching).seed(seed).start().unwrap();
+            let (mut feed, outputs, run) = waiting_tail(batching, &sleeper).seed(seed).start().unwrap();
             assert!(run.seeded(), "{batching:?}");
             let feeder = std::thread::spawn(move || {
                 for x in 0..1_000u64 {
@@ -326,7 +334,7 @@ fn a_partly_batched_profile_is_per_input_at_every_stage() {
 
     // The batch is sized by the work of the stages it travels through: the
     // millisecond after them does not keep a light head from batching.
-    let (feed, outputs, run) = waiting_tail(Batching::auto()).seed(&profile).start().unwrap();
+    let (feed, outputs, run) = waiting_tail(Batching::auto(), &sleeper).seed(&profile).start().unwrap();
     assert!(run.batch_size().unwrap() >= 8, "the head is light: {:?}", run.batch_size());
     drop(feed);
     drop(outputs);

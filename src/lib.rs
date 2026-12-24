@@ -1207,6 +1207,8 @@ pub struct AnchorSnapshot {
 /// `budget`, `pool` and `cache` look entries up by name.
 #[derive(Clone, Debug)]
 pub struct PiperSnapshot {
+    /// How many times the supervisor has written this snapshot.
+    pub(crate) samples: u64,
     /// One entry per link, in link order: `links[i].index == i`, and 0 is the
     /// pipeline input.
     pub links: Vec<LinkSnapshot>,
@@ -3796,7 +3798,26 @@ enum LinkSenderInner {
     /// A link with weights, a byte bound, a budget or keyed routing.
     Special(Arc<SpecialSender>),
     #[cfg(feature = "feeder")]
-    Feeder(feeder::FeederTx<Message>),
+    Feeder {
+        tx: feeder::FeederTx<Message>,
+        /// Closes the link once every sender's copy and the supervisor's
+        /// are gone.
+        _lease: Arc<FeederLease>,
+    },
+}
+
+/// Closes a feeder link when the last copy is dropped, as a channel closes
+/// when its last sender is. The feeder crate has no such rule: its shutdown
+/// refuses sends at once, so it must not come before the last writer has
+/// finished. What is in the link then is still handed to its readers.
+#[cfg(feature = "feeder")]
+struct FeederLease(Arc<feeder::Feeder<Message>>);
+
+#[cfg(feature = "feeder")]
+impl Drop for FeederLease {
+    fn drop(&mut self) {
+        self.0.graceful_shutdown();
+    }
 }
 
 struct SpecialSender {
@@ -3889,7 +3910,7 @@ impl LinkSender {
                 .map_err(|_| ()),
             LinkSenderInner::Special(special) => special.send(message),
             #[cfg(feature = "feeder")]
-            LinkSenderInner::Feeder(tx) => tx.send(message).map_err(|_| ()),
+            LinkSenderInner::Feeder { tx, .. } => tx.send(message).map_err(|_| ()),
         }
     }
 
@@ -3906,7 +3927,7 @@ impl LinkSender {
             LinkSenderInner::Bounded { sender, .. } => sender.send_deadline(message, deadline),
             LinkSenderInner::Special(special) => special.send_until(message, deadline),
             #[cfg(feature = "feeder")]
-            LinkSenderInner::Feeder(tx) => tx.send(message).map_err(|error| {
+            LinkSenderInner::Feeder { tx, .. } => tx.send(message).map_err(|error| {
                 channel::SendDeadlineError::Closed(match error {
                     feeder::SendError::IngressSealed(m)
                     | feeder::SendError::Cancelled(m)
@@ -3926,7 +3947,7 @@ impl LinkSender {
                 .as_ref()
                 .is_some_and(|sender| special.router.is_none() && sender.is_closed()),
             #[cfg(feature = "feeder")]
-            LinkSenderInner::Feeder(_) => false,
+            LinkSenderInner::Feeder { .. } => false,
         }
     }
 }
@@ -4195,6 +4216,10 @@ impl LinkReceiver {
         }
     }
 
+    /// Whether a reader that found nothing by its timeout is done once
+    /// `shutdown()` was called. A feeder link says itself when nothing more
+    /// can come from it, and finding it empty does not mean that: an item
+    /// may be on its way inside it.
     fn should_stop_on_shutdown_timeout(&self, is_input_stage: bool) -> bool {
         match &self.inner {
             LinkReceiverInner::Standard(receiver)
@@ -4202,7 +4227,7 @@ impl LinkReceiver {
                 is_input_stage && receiver.is_empty()
             }
             #[cfg(feature = "feeder")]
-            LinkReceiverInner::Feeder(_) => true,
+            LinkReceiverInner::Feeder(_) => false,
         }
     }
 }
@@ -4222,6 +4247,7 @@ enum LinkKind {
     #[cfg(feature = "feeder")]
     Feeder {
         feeder: Arc<feeder::Feeder<Message>>,
+        lease: Option<Arc<FeederLease>>,
         low: NonZeroUsize,
         high: NonZeroUsize,
     },
@@ -4267,10 +4293,11 @@ impl Link {
                 },
             },
             #[cfg(feature = "feeder")]
-            LinkKind::Feeder { feeder, .. } => LinkSender {
-                inner: LinkSenderInner::Feeder(
-                    feeder.tx().expect("feeder producer handle unavailable"),
-                ),
+            LinkKind::Feeder { feeder, lease, .. } => LinkSender {
+                inner: LinkSenderInner::Feeder {
+                    tx: feeder.tx().expect("feeder producer handle unavailable"),
+                    _lease: Arc::clone(lease.as_ref().expect("feeder lease exists")),
+                },
             },
         }
     }
@@ -4318,14 +4345,6 @@ impl Link {
             .unwrap_or((0, 0))
     }
 
-    fn is_feeder(&self) -> bool {
-        #[cfg(feature = "feeder")]
-        if matches!(self.kind, LinkKind::Feeder { .. }) {
-            return true;
-        }
-        false
-    }
-
     /// Whether the supervisor still holds a sender a new worker can clone.
     fn can_send(&self) -> bool {
         match &self.kind {
@@ -4333,19 +4352,27 @@ impl Link {
                 sender.is_some()
             }
             #[cfg(feature = "feeder")]
-            LinkKind::Feeder { .. } => false,
+            LinkKind::Feeder { lease, .. } => lease.is_some(),
         }
     }
 
-    fn close(&mut self) {
+    /// Lets the link end once its other senders are gone. The pipeline's
+    /// input (`is_input`) takes nothing more from now on, whoever still
+    /// holds a sender for it.
+    fn close(&mut self, is_input: bool) {
+        #[cfg(not(feature = "feeder"))]
+        let _ = is_input;
         self.router_lease.take();
         match &mut self.kind {
             LinkKind::Standard { sender, .. } | LinkKind::Bounded { sender, .. } => {
                 sender.take();
             }
             #[cfg(feature = "feeder")]
-            LinkKind::Feeder { feeder, .. } => {
-                feeder.graceful_shutdown();
+            LinkKind::Feeder { feeder, lease, .. } => {
+                if is_input {
+                    feeder.graceful_shutdown();
+                }
+                lease.take();
             }
         }
     }
@@ -4360,8 +4387,9 @@ impl Link {
                 sender.take();
             }
             #[cfg(feature = "feeder")]
-            LinkKind::Feeder { feeder, .. } => {
+            LinkKind::Feeder { feeder, lease, .. } => {
                 feeder.cancel();
+                lease.take();
             }
         }
     }
@@ -5022,10 +5050,11 @@ where
     /// each. Telemetry cannot read its length, so `LinkSnapshot::len` is 0 for
     /// it.
     ///
-    /// At `shutdown()`, a graph with a feeder link closes all its links at
-    /// once, and a reader of a feeder link stops the first time it finds the
-    /// link empty. Items still on their way can therefore be left unprocessed
-    /// while `join` returns `Ok`.
+    /// At `shutdown()` a feeder link behaves as any other: it takes items
+    /// until the last node that writes to it has finished, and its readers
+    /// stop once everything in it has been handed out. While the pipeline
+    /// drains, a node that reads one is given no more workers once the
+    /// link's writers have finished.
     #[cfg(feature = "feeder")]
     pub fn feeder_link<T>(&mut self, link: GraphLink<T>, config: FeederLinkConfig)
     where
@@ -6593,11 +6622,14 @@ where
                 }
                 bounded_link_kind(capacity, &abort)?
             } else if let Some(cfg) = feeder_links.get(&link_index) {
-                let feeder = feeder::Feeder::<Message>::builder()
-                    .scheduler_threads(cfg.scheduler_threads)
-                    .build();
+                let feeder = Arc::new(
+                    feeder::Feeder::<Message>::builder()
+                        .scheduler_threads(cfg.scheduler_threads)
+                        .build(),
+                );
                 LinkKind::Feeder {
-                    feeder: Arc::new(feeder),
+                    lease: Some(Arc::new(FeederLease(Arc::clone(&feeder)))),
+                    feeder,
                     low: cfg.water_low,
                     high: cfg.water_high,
                 }
@@ -7016,6 +7048,7 @@ where
         );
 
         let snapshot = Arc::new(RwLock::new(PiperSnapshot {
+            samples: 0,
             links: (0..link_count)
                 .map(|index| LinkSnapshot {
                     index,
@@ -7494,8 +7527,7 @@ where
     /// none.
     ///
     /// This does not wait for any of that: [`Piper::join`] does. Calling it
-    /// again changes nothing. In a graph with a feeder link, items still on
-    /// their way at shutdown can be lost.
+    /// again changes nothing.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         let _ = self.wake.send(WorkerEvent::Stopped);
@@ -8992,7 +9024,6 @@ where
     let mut supervisor_holds_links = true;
     // Links whose supervisor-held sender was dropped (graceful drain).
     let mut links_closed = vec![false; links.len()];
-    let any_feeder_link = links.iter().any(Link::is_feeder);
     let mut last_sample_at = Instant::now();
 
     let mut scalable_extra: Vec<(usize, usize)> = Vec::new();
@@ -9110,15 +9141,12 @@ where
         {
             if supervisor_holds_links {
                 let aborting = abort.load(Ordering::Acquire) || stored_failure.is_some();
-                // A feeder link's readers stop at their first idle poll after
-                // shutdown, so its producers must be refused at once (as
-                // before) rather than kept sending into a queue nobody reads.
-                if aborting || fixed_mode || epoch_rt.is_some() || any_feeder_link {
-                    for link in &mut links {
+                if aborting || fixed_mode || epoch_rt.is_some() {
+                    for (index, link) in links.iter_mut().enumerate() {
                         if aborting {
                             link.abort();
                         } else {
-                            link.close();
+                            link.close(index == input_link);
                         }
                     }
                     supervisor_holds_links = false;
@@ -9136,7 +9164,7 @@ where
                             || producer_nodes(&stages, index)
                                 .all(|node| active_by_node[node].is_empty());
                         if producers_done {
-                            link.close();
+                            link.close(index == input_link);
                             links_closed[index] = true;
                         } else {
                             all_closed = false;
@@ -12110,6 +12138,7 @@ fn update_snapshot<E>(
     E: Debug + Display + Send + 'static,
 {
     let mut snapshot = snapshot.write();
+    snapshot.samples += 1;
     snapshot.budgets = resources.budget_snapshots();
     snapshot.pools = resources.pool_snapshots();
     snapshot.caches = resources.cache_snapshots();

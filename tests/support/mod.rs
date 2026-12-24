@@ -17,7 +17,9 @@
 //! a single failure should be looked at.
 #![allow(dead_code)]
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 static ALONE: Mutex<()> = Mutex::new(());
 
@@ -55,6 +57,44 @@ pub fn load_sensitive(what: &str, mut attempt: impl FnMut() -> Result<(), String
         }
     }
     panic!("{what}: failed {tries} of {tries} attempts: {}", failures.join(" | "));
+}
+
+/// Sleeps, and keeps count of how long the sleeps really were. A sleep of a
+/// millisecond takes ten on some machines (a virtual Mac, a throttled
+/// process), so a test that compares a time with what its stage slept takes
+/// the stage's true time from here and not from the figure it asked for.
+#[derive(Clone, Default)]
+pub struct Sleeper(Arc<(AtomicU64, AtomicU64)>);
+
+impl Sleeper {
+    pub fn sleep(&self, time: Duration) {
+        let started = Instant::now();
+        std::thread::sleep(time);
+        self.0.0.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.0.1.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// All the sleeps together: what one worker alone would have needed.
+    pub fn total(&self) -> Duration {
+        Duration::from_nanos(self.0.0.load(Ordering::Relaxed))
+    }
+
+    /// How long one sleep took, in seconds.
+    pub fn mean_secs(&self) -> f64 {
+        self.total().as_secs_f64() / self.0.1.load(Ordering::Relaxed).max(1) as f64
+    }
+}
+
+/// How many times longer than asked a sleep of 10 ms takes here, now: about
+/// 1 on most machines. Piper's supervisor sleeps that long between samples,
+/// so a limit on how soon it acts is a number of samples, and is stretched
+/// by this.
+pub fn timer_stretch() -> f64 {
+    let sleeper = Sleeper::default();
+    for _ in 0..10 {
+        sleeper.sleep(Duration::from_millis(10));
+    }
+    (sleeper.mean_secs() / 0.010).max(1.0)
 }
 
 /// `Ok` if `condition` holds, otherwise `Err` with the message.

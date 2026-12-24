@@ -195,13 +195,16 @@ fn a_seeded_node_takes_no_more_than_a_slow_source_needs() {
     // The profile comes from a run fed flat out, where the waiting node had
     // all the threads it could get. A source that sends a thousand items a
     // second needs a millisecond's sleep a thousand times a second: a
-    // handful of workers, with or without the profile.
+    // handful of workers, with or without the profile. Where a sleep takes
+    // twenty milliseconds it is twenty, which a cold start does not reach in
+    // the time given; so what the work needs counts beside what cold used.
     let (profile, _, _) = run_chain(NAMES, None, 2_000);
+    let needed = (1_000.0 * profile.node("wait").unwrap().service_secs).ceil() as usize;
     support::load_sensitive("a seeded node is sized for the work that arrives", || {
         let cold = paced_peak(None, 1_000, 600);
         let seeded = paced_peak(Some(&profile), 1_000, 600);
-        support::expect(seeded <= 2 * cold.max(4), || {
-            format!("1,000 items a second: seeded peak {seeded} workers, cold peak {cold}")
+        support::expect(seeded <= 2 * cold.max(4).max(needed), || {
+            format!("1,000 items a second: seeded peak {seeded} workers, cold peak {cold}, needed {needed}")
         })
     });
 }

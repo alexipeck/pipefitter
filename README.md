@@ -374,7 +374,7 @@ piper.join()?;                                    // or join_merged() on a Piper
 
 Once the output has closed, every count is final, so that is the moment to read `error_counts()` and a last `get_telemetry()`.
 
-While a graceful `shutdown()` drains the queued work, nodes can still be given more workers (never fewer), so a batch sent and shut down straight away still spreads out. A node whose input has ended (the node that reads the pipeline's input, or one whose input link no node has a worker left to write; a link written by an external node counts as that from the shutdown on) is given more only while items are still queued for it: its workers are leaving as they find the queue empty, and a worker minimum set with `set_worker_limits` no longer holds there. In epoch mode, for keyed nodes and in graphs with feeder links, the drain runs on the workers there were.
+While a graceful `shutdown()` drains the queued work, nodes can still be given more workers (never fewer), so a batch sent and shut down straight away still spreads out. A node whose input has ended (the node that reads the pipeline's input, or one whose input link no node has a worker left to write; a link written by an external node counts as that from the shutdown on) is given more only while items are still queued for it: its workers are leaving as they find the queue empty, and a worker minimum set with `set_worker_limits` no longer holds there. In epoch mode and for keyed nodes the drain runs on the workers there were; so it does for a node that reads a feeder link, once that link's writers have finished.
 
 Patterns that need nothing more (`tests/recipes.rs`):
 
@@ -856,10 +856,7 @@ if let Some(score) = snapshot.node("score") {
 
 ### Channel backends
 
-Links use crossbeam channels by default. Switch to kanal with `--no-default-features --features channel-kanal`. Idle workers sleep with either; only a kanal channel of capacity 0 makes a receiver that waits with a timeout spin. The `feeder` feature adds `builder.feeder_link(link, FeederLinkConfig { .. })`, an MPMC queue from the [feeder](https://github.com/alexipeck/feeder) crate, for single links ([`examples/scaling_pipeline_feeder.rs`](examples/scaling_pipeline_feeder.rs)). Two cautions before using it:
-
-- **It is slower.** In [`examples/feeder_bench.rs`](examples/feeder_bench.rs), a feeder link cost 34× a standard link per item with no work per item at 1×1, 1.5× at 2 µs of work, and 2% at 20 µs (1×4: 8.8×, 2.9×, 16%).
-- **It can lose items at shutdown (known bug).** A graceful `shutdown()` closes a feeder link at once, and its readers stop at their first idle moment, so items still on their way are dropped and `join()` still returns `Ok`. 68,786 of 200,000 items came out in [`tests/feeder_no_loss.rs`](tests/feeder_no_loss.rs), which is ignored until this is fixed. Use standard links unless you have measured a gain.
+Links use crossbeam channels by default. Switch to kanal with `--no-default-features --features channel-kanal`. Idle workers sleep with either; only a kanal channel of capacity 0 makes a receiver that waits with a timeout spin. The `feeder` feature adds `builder.feeder_link(link, FeederLinkConfig { .. })`, an MPMC queue from the [feeder](https://github.com/alexipeck/feeder) crate, for single links ([`examples/scaling_pipeline_feeder.rs`](examples/scaling_pipeline_feeder.rs)). It is slower, so use standard links unless you have measured a gain. In [`examples/feeder_bench.rs`](examples/feeder_bench.rs), a feeder link cost 34× a standard link per item with no work per item at 1×1, 1.5× at 2 µs of work, and 2% at 20 µs (1×4: 8.8×, 2.9×, 16%).
 
 `Pipe` is a smaller, separate primitive: a fixed number of workers, each folding the messages it receives into its own storage and returning it at the end.
 
@@ -993,7 +990,6 @@ Piper is at 0.1. Its API can still change, and changes are listed in [CHANGELOG.
 | A small `in_flight` limit makes an ordered run many times slower on a busy machine, and not on an idle one | [Let an ordered run size its own limit](#a-pipeline-from-a-description); set one only for large items |
 | A profile file named in a description is not written when the run fails | Check `Finished::profile_saved`; train with `train(sample)` |
 | `use piper::*` brings in `piper::Result`, which shadows `std::result::Result` | Import the names you use |
-| A feeder link can lose items at shutdown | Use standard links ([channel backends](#channel-backends)) |
 
 **Not built.**
 
