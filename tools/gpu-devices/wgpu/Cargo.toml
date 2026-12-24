@@ -1,0 +1,26 @@
+[package]
+name = "gpu-wgpu"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "A Piper device node on wgpu (WebGPU) compute, run by the gpu-harness crate"
+
+# Not part of Piper's build: Piper has no GPU dependency (see the workspace
+# `exclude` in the repository's Cargo.toml). Named gpu-wgpu so that the
+# package does not clash with the `wgpu` dependency.
+
+[dependencies]
+gpu-harness = { path = "../harness" }
+piper = { path = "../../..", features = ["device"] }
+# Exact: wgpu renames and re-shapes calls between major versions (the forms
+# of `Device::poll`, what the mapping calls return). main.rs was written
+# against this one. Its default features bring the Metal, Vulkan, Direct3D 12
+# and OpenGL backends and the WGSL front end.
+wgpu = "=31.0.1"
+# Blocks on the two set-up futures (adapter, device). No async runtime.
+pollster = "=1.0.3"
+# Views `[u32]` as bytes and back without `unsafe`.
+bytemuck = "1.25"
+
+[profile.release]
+debug = 1

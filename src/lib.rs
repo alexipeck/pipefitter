@@ -1,3 +1,62 @@
+//! Piper runs a graph of processing stages on threads, and decides while it
+//! runs how many workers each stage gets and how much memory each may hold.
+//!
+//! - **Scaling:** [`PipelineGraphBuilder::flow_scaling`] sizes every node from
+//!   its measured cost; [`anchor`] scales around a known bottleneck;
+//!   [`PipelineGraphBuilder::fixed_mode`] does not scale at all.
+//! - **Memory budgets:** [`Budget`], charged links, [`Pool`] and [`Cache`]
+//!   keep large items within a bound; [`testing`] checks it in a test.
+//! - **Ordered results:** epoch mode ([`PipelineGraphBuilder::enable_epochs`],
+//!   [`ordered_node`]) gives identical results at any worker count.
+//! - **Per-key state:** [`keyed_node`] sends every item of a key to the same
+//!   worker.
+//! - **Telemetry:** [`Piper::get_telemetry`] and a CSV log say where each
+//!   node's time goes.
+//!
+//! The README has the full guide and a table of which features combine.
+//!
+//! # Example
+//!
+//! ```
+//! use piper::{IntoNodeSpec, NodeContext, PipelineGraphBuilder, Piper, PiperConfig, inline_node};
+//!
+//! // A parallel map, results in input order.
+//! let squares = piper::parallel_map(0..100u64, 4, |x| Ok::<_, String>(x * x)).unwrap();
+//! assert_eq!(squares[9], 81);
+//!
+//! // A two-stage pipeline, sized from measured cost.
+//! let mut builder = PipelineGraphBuilder::<u64, String>::new();
+//! builder.flow_scaling();
+//! let double = inline_node(
+//!     "double",
+//!     || -> Result<(), String> { Ok(()) },
+//!     |_: &mut (), x: u64, ctx: &mut NodeContext<u64, String>| {
+//!         ctx.emit(2 * x);
+//!         Ok(())
+//!     },
+//! )
+//! .into_node_spec()
+//! .scalable_threads(1, 4);
+//! let describe = inline_node(
+//!     "describe",
+//!     || -> Result<(), String> { Ok(()) },
+//!     |_: &mut (), x: u64, ctx: &mut NodeContext<String, String>| {
+//!         ctx.emit(format!("{x}"));
+//!         Ok(())
+//!     },
+//! )
+//! .into_node_spec();
+//! let input = builder.input();
+//! let doubled = builder.add_node(input, double);
+//! let output = builder.add_node(doubled, describe);
+//!
+//! let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
+//! let mut outputs = piper.run_all(0..10u64).unwrap(); // arrival order
+//! outputs.sort_by_key(|s| s.parse::<u64>().unwrap());
+//! assert_eq!(outputs.first().map(String::as_str), Some("0"));
+//! assert_eq!(outputs.last().map(String::as_str), Some("18"));
+//! ```
+
 #[cfg(not(any(feature = "channel-kanal", feature = "channel-crossbeam")))]
 compile_error!("enable `channel-kanal` or `channel-crossbeam`");
 
@@ -30,7 +89,33 @@ mod budget;
 mod cache;
 mod keyed;
 mod pool;
+mod convenience;
+#[cfg(feature = "epoch-data")]
+mod epoch_data;
+#[cfg(feature = "control")]
+mod control;
+#[cfg(feature = "error-policy")]
+mod error_policy;
+#[cfg(feature = "device")]
+pub mod device;
 mod resources;
+pub mod testing;
+pub mod telemetry_log;
+pub mod profile;
+pub mod describe;
+pub use describe::{
+    BacklogLimit, Batching, Description, Feed, Finished, Outputs, Run, Started, describe, map_stage,
+    map_stage_with,
+};
+pub use profile::{LinkProfile, NodeProfile, Profile, ProfileError};
+pub use convenience::{VERSION, parallel_map};
+#[cfg(feature = "epoch-data")]
+pub use epoch_data::EpochDataError;
+#[cfg(feature = "control")]
+pub use control::{ControlError, PiperControl};
+#[cfg(feature = "error-policy")]
+pub use error_policy::{ErrorCount, ErrorReceiver, NodeError, OnError, REPORT_QUEUE};
+pub use resources::available_memory_bytes;
 mod weight;
 pub use budget::{
     Budget, BudgetError, BudgetSnapshot, Charge, Charged, Weighted, forward_input_charge,
@@ -42,79 +127,399 @@ pub use pool::{Pool, PoolError, PoolLease, PoolLimits, PoolSnapshot};
 pub use epoch::{EpochEvent, EpochReceiver, EpochSendError, EpochSender, Tag};
 use epoch::{EpochPort, EpochRuntime, TagAccess, Tagged};
 pub use parking_lot;
-pub use piper_macros::pipeline;
+/// Declares a pipeline as a chain of named stages, with the type each takes
+/// and gives, and what is wanted from running it. The stages themselves are
+/// given when the pipeline is made, as the fields of the struct the macro
+/// generates, so they can hold whatever the calling code has built: paths,
+/// settings, shared tables, thread limits worked out at run time.
+///
+/// ```
+/// use piper::{Node, NodeContext, map_stage};
+///
+/// piper::describe! {
+///     /// Counts the words of each line.
+///     pub struct WordCounts {
+///         type Error = String;          // optional; `String` when left out
+///         split: String => Vec<String>, // stage: what it takes => what it gives
+///         count: Vec<String> => usize,
+///         ordered;                      // outputs in input order
+///     }
+/// }
+///
+/// /// A stage with a setting of its own.
+/// struct Split { separator: char }
+///
+/// impl Node for Split {
+///     type Input = String;
+///     type Output = Vec<String>;
+///     type Error = String;
+///     type State = ();
+///     fn init(&self) -> Result<(), String> { Ok(()) }
+///     fn process(&self, _: &mut (), line: String,
+///                ctx: &mut NodeContext<Vec<String>, String>) -> Result<(), String> {
+///         ctx.emit(line.split(self.separator).map(str::to_string).collect());
+///         Ok(())
+///     }
+/// }
+///
+/// # fn main() -> Result<(), piper::PiperError<String>> {
+/// let separator = ' ';                  // known only at run time
+/// let counts = WordCounts {
+///     split: Split { separator },
+///     count: map_stage(|words: Vec<String>| Ok(words.len())),
+/// }
+/// .run(["a b c".to_string(), "d e".to_string()])?;
+/// assert_eq!(counts, [3, 2]);
+/// # Ok(()) }
+/// ```
+///
+/// # What is declared
+///
+/// - **Stages**, in order: `name: Input => Output,`. The first stage's input
+///   is the pipeline's input and the last stage's output its output. Each
+///   stage must take what the one before it gives; a mismatch is a compile
+///   error at the later stage.
+/// - `type Error = T;`: the error type of every stage (default `String`).
+/// - `ordered;`: outputs in input order ([`Description::ordered`]).
+/// - `in_flight = n;`: at most `n` inputs in the pipeline at once
+///   ([`Description::in_flight`]).
+/// - `profile = "file.json";`: keep a profile in this file
+///   ([`Description::profile`]).
+/// - `batching = piper::Batching::Off;`: whether inputs go through the
+///   stages in batches and who chooses the size ([`Description::batching`]).
+///   Left out, Piper measures and decides; [`Batching`] says when to set it.
+/// - `backlog_limit = piper::BacklogLimit::Unbounded;`: how many inputs may
+///   wait in the queues before the feed waits
+///   ([`Description::backlog_limit`]). Left out, the feed waits at a
+///   default count; [`BacklogLimit`] says when to set it.
+///
+/// The values after `in_flight`, `profile`, `batching` and `backlog_limit` are expressions evaluated when
+/// the pipeline is made, but they cannot see the caller's variables. For a
+/// limit or a path known only at run time, leave the line out and set it on
+/// the description: `Thumbnails { .. }.describe().in_flight(n).run(inputs)`.
+/// A limit by weight ([`Description::in_flight_bytes`]) takes a function and
+/// is set the same way.
+///
+/// # What is generated
+///
+/// A struct with one public field per stage, generic over what each field
+/// holds, and four methods:
+///
+/// | Method | Does |
+/// |---|---|
+/// | `run(inputs)` | Runs a finite batch and returns the outputs ([`Description::run`]) |
+/// | `start()` | Starts the pipeline and returns its [`Feed`], [`Outputs`] and [`Run`] ([`Description::start`]) |
+/// | `train(sample)` | A training run that returns the profile it measured ([`Description::train`]) |
+/// | `describe()` | The [`Description`], to set more on before running |
+///
+/// A field takes anything [`PipelineGraphBuilder::add_node`] takes whose
+/// input and output are the declared types: a [`Node`], `node(..)`,
+/// `inline_node(..)`, `keyed_node(..)`, [`map_stage`], with any thread
+/// setter (`map_stage(f).fixed_threads(64)`). The stage's node is named
+/// after its field, whatever name the value came with, so telemetry, errors
+/// and the profile use the names in the declaration.
+///
+/// Each of the struct's type parameters defaults to the stage as a
+/// [`NodeSpec`], which is what `node(..)`, `keyed_node(..)` and
+/// [`map_stage`] return, and what `inline_node(..)` becomes with a thread
+/// setter or `.into_node_spec()`. So where a type has to be written, the
+/// bare name is enough:
+///
+/// ```
+/// piper::describe! { struct Lengths { measure: String => usize } }
+///
+/// fn lengths(unit: usize) -> Lengths {
+///     Lengths { measure: piper::map_stage(move |line: String| Ok(line.len() / unit)) }
+/// }
+/// assert_eq!(lengths(2).run(["abcd".to_string()]).unwrap(), [2]);
+/// ```
+///
+/// # What is checked at compile time
+///
+/// That every stage is given, that each value takes and gives the declared
+/// types and fails with the declared error, and that the chain's types meet.
+///
+/// A stage that gives the wrong type does not compile:
+///
+/// ```compile_fail
+/// piper::describe! {
+///     struct Lengths {
+///         measure: String => usize,
+///     }
+/// }
+/// // `measure` is declared to give `usize`; this gives a `String`.
+/// let _ = Lengths { measure: piper::map_stage(|line: String| Ok::<_, String>(line)) }.describe();
+/// ```
+///
+/// Nor does a chain whose types do not meet:
+///
+/// ```compile_fail
+/// piper::describe! {
+///     struct Broken {
+///         first: u8 => u16,
+///         second: u32 => u64,   // takes `u32`, but `first` gives `u16`
+///     }
+/// }
+/// let _ = Broken {
+///     first: piper::map_stage(|x: u8| Ok::<_, String>(x as u16)),
+///     second: piper::map_stage(|x: u32| Ok::<_, String>(x as u64)),
+/// }
+/// .describe();
+/// ```
+///
+/// # What it does not cover
+///
+/// Chains only. A graph that forks or joins, or has an external or device
+/// node, is built with [`PipelineGraphBuilder`], where
+/// profiles work too ([`PipelineGraphBuilder::seed_profile`]).
+pub use piper_macros::describe;
 
+/// Counts the items waiting in a pipeline's links at the moment it is
+/// called: those sent into a link and not yet taken from it, the output link
+/// included. Items a worker has taken and not yet finished are in no link.
+/// Called with a link number, it returns what waits on the input link, on
+/// all the links numbered below it, and on all the others.
+pub(crate) type BacklogFn = dyn Fn(usize) -> (usize, usize, usize) + Send + Sync;
+
+/// What one item stands for at a pipeline's leading nodes, for a caller that
+/// sends several of its own units as one item and may change how many while
+/// the pipeline runs (a described pipeline that batches: inputs to a
+/// message). Flow scaling judges a node against figures per item (a
+/// profile's time per item, items a second before workers were added); when
+/// `units` changes it puts those figures of the first `nodes` nodes into the
+/// new unit ([`flow::State::unit_changed`]). All zero until the caller
+/// tells; `start` is told once, before `units`.
+#[derive(Default)]
+pub(crate) struct UnitScale {
+    /// The caller's units to an item when the pipeline started: the unit a
+    /// seeding profile's figures were given in.
+    pub(crate) start: AtomicUsize,
+    /// The caller's units to an item now.
+    pub(crate) units: AtomicUsize,
+    /// The nodes that take such items: the first this many.
+    pub(crate) nodes: AtomicUsize,
+}
 type BoxedAny = Box<dyn Any + Send>;
 type DynAcquire = Arc<dyn Any + Send + Sync>;
 type AcquireFn<Out> = dyn Fn() -> Out + Send + Sync + 'static;
 
+/// The result type of Piper's own calls: `Ok(T)` or a [`PiperError`]. `E` is
+/// the error type of the pipeline's nodes (`String` by default), not the whole
+/// error.
 pub type Result<T, E = String> = std::result::Result<T, PiperError<E>>;
 
+/// Every error Piper returns: from [`Piper::start`] when a graph is refused,
+/// from [`Piper::join`] when a run stopped on a failure, and from [`Pipe`].
+///
+/// `E` is the error type of the pipeline's nodes (`String` by default). The
+/// variants that carry an `E` hold an error a node returned;
+/// [`PiperError::user_error`] and [`PiperError::into_user_error`] give it
+/// back, and [`PiperError::source_name`] names the node or worker it came
+/// from. The enum is `#[non_exhaustive]`: a `match` on it needs a wildcard
+/// arm.
+///
+/// In the variants below, `worker` is the name of the thread that failed. For
+/// a pipeline node it reads `node/piper-worker-N` (worker threads are pooled
+/// and numbered, so the node's name is put in front); for [`Pipe`] it reads
+/// `pipe-worker-N`; for Piper's own threads it is `piper-supervisor`,
+/// `piper-telemetry-log` or `piper-collect` (the collecting thread of
+/// [`Piper::run_all`] and [`parallel_map`]). In a few places it is a bare
+/// `piper-worker-N` or the node's name alone.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum PiperError<E: Debug + Display = String> {
+    /// [`Pipe::new`] was asked for zero workers (`PipeConfig::num_workers`).
+    /// Only `Pipe` returns this.
     #[error("worker count must be greater than 0")]
     ZeroWorkers,
 
+    /// [`Piper::start`] was given a graph with no nodes.
     #[error("Piper requires at least one node")]
     NoNodes,
 
+    /// The graph or its settings break one of Piper's rules; `message` says
+    /// which. Returned by [`Piper::start`], which is where a graph is checked:
+    /// a node naming a link outside the graph, a cycle, a bounded link of
+    /// capacity 0, a byte bound or budget on a link with no weight, a keyed
+    /// node that is not the only reader of its link, a budget smaller than one
+    /// declared item, a feature that epoch mode does not support, and so on.
+    /// [`Piper::epoch_sender`] also returns it, when epoch mode is off or
+    /// every epoch sender has been taken.
     #[error("Piper graph is invalid: {message}")]
-    InvalidGraph { message: String },
+    InvalidGraph {
+        /// Which rule was broken.
+        message: String,
+    },
 
+    /// A node asked for zero threads where at least one is needed, as with
+    /// `fixed_threads(0)`. Returned by [`Piper::start`].
     #[error("node thread count must be greater than 0")]
     InvalidThreadCount,
 
+    /// The settings of the weighted branch named `branch` are invalid;
+    /// `message` says how (`target_queue_seconds` must be positive and finite,
+    /// `ewma_half_life` must be above zero). Returned by [`Piper::start`].
     #[error("invalid weighted branch `{branch}` config: {message}")]
-    InvalidWeightedBranchConfig { branch: String, message: String },
+    InvalidWeightedBranchConfig {
+        /// The weighted branch's name.
+        branch: String,
+        /// Which setting is invalid.
+        message: String,
+    },
 
+    /// An output link of the weighted branch named `branch` was made a feeder
+    /// link (feature `feeder`), which a weighted branch cannot write to.
+    /// `link` is 0 for the branch's left output and 1 for its right, not a
+    /// graph link index. Returned by [`Piper::start`].
     #[error("weighted branch `{branch}` output link {link} cannot use feeder")]
-    UnsupportedWeightedBranchFeederOutput { branch: String, link: usize },
+    UnsupportedWeightedBranchFeederOutput {
+        /// The weighted branch's name.
+        branch: String,
+        /// 0 for the branch's left output, 1 for its right.
+        link: usize,
+    },
 
+    /// The operating system refused to start a thread. Returned by
+    /// [`Pipe::new`], by [`Piper::start`] for the supervisor or the telemetry
+    /// log thread, by [`Piper::run_all`] and [`parallel_map`] for their
+    /// collecting thread, and by [`Piper::join`] when a worker could not be
+    /// added while the pipeline ran. (A starting worker that cannot be started makes
+    /// `start` fail with [`PiperError::Internal`].)
     #[error("failed to spawn worker thread `{worker}`")]
     SpawnFailed {
+        /// The name the thread was to have, such as `piper-supervisor` or
+        /// `piper-worker-3`.
         worker: String,
+        /// The error from the operating system.
         #[source]
         source: std::io::Error,
     },
 
+    /// A thread ended in a panic that was not caught as a node's: the
+    /// supervisor, the telemetry log writer, or a worker outside node code.
+    /// `message` is the panic's message. For [`Pipe`], whose closures run
+    /// uncaught, a panic in `init`, `process` or `finalize` is reported this
+    /// way by [`Pipe::join`]. A panic inside a pipeline node is
+    /// [`PiperError::NodePanicked`] instead.
     #[error("worker thread `{worker}` panicked: {message}")]
-    WorkerPanicked { worker: String, message: String },
+    WorkerPanicked {
+        /// The thread's name.
+        worker: String,
+        /// The panic's message.
+        message: String,
+    },
 
+    /// [`Node::init`] (or the `init` closure of [`inline_node`] or
+    /// [`Pipe::new`]) returned `error` in the thread `worker`. For a pipeline
+    /// this comes from [`Piper::join`], not from `start`, because `init` runs
+    /// on the worker after `start` has returned; an [`ordered_node`] is the
+    /// exception.
     #[error("init closure failed in worker `{worker}`: {error}")]
-    UserInit { worker: String, error: E },
+    UserInit {
+        /// The thread the closure ran in.
+        worker: String,
+        /// The error the closure returned.
+        error: E,
+    },
 
+    /// [`Node::process`] (or the `process` closure of [`inline_node`] or
+    /// [`Pipe::new`]) returned `error` in the thread `worker`. The pipeline
+    /// stops at the first such error unless the node has an error policy
+    /// (feature `error-policy`).
     #[error("process closure failed in worker `{worker}`: {error}")]
-    UserProcess { worker: String, error: E },
+    UserProcess {
+        /// The thread the closure ran in.
+        worker: String,
+        /// The error the closure returned.
+        error: E,
+    },
 
+    /// [`Node::cleanup`] (or the closure given to `with_cleanup`) returned
+    /// `error` in the thread `worker`.
     #[error("cleanup closure failed in worker `{worker}`: {error}")]
-    UserCleanup { worker: String, error: E },
+    UserCleanup {
+        /// The thread the closure ran in.
+        worker: String,
+        /// The error the closure returned.
+        error: E,
+    },
 
+    /// The merge function of [`node_with_state_merge`] returned `error`, while
+    /// a retired worker's state was merged in the thread `worker`, or in
+    /// [`PiperWithState::join_merged`] (then `worker` is `piper-supervisor`).
     #[error("merge closure failed in worker `{worker}`: {error}")]
-    UserMerge { worker: String, error: E },
+    UserMerge {
+        /// The thread the closure ran in.
+        worker: String,
+        /// The error the closure returned.
+        error: E,
+    },
 
+    /// The `finalize` closure of [`Pipe::new`] returned `error` in the thread
+    /// `worker`. Only `Pipe` returns this.
     #[error("finalize closure failed in worker `{worker}`: {error}")]
-    UserFinalize { worker: String, error: E },
+    UserFinalize {
+        /// The thread the closure ran in.
+        worker: String,
+        /// The error the closure returned.
+        error: E,
+    },
 
+    /// The graph was finished with `finish_with_merged_state`, but its last
+    /// node, `node`, was not built with [`node_with_state_merge`]. Returned at
+    /// start.
     #[error("node `{node}` does not provide a state merge function")]
-    MissingStateMerge { node: String },
+    MissingStateMerge {
+        /// The last node's name.
+        node: String,
+    },
 
+    /// The loop of the external node `node` reported `error` through
+    /// [`ExternalNode::fail`].
     #[error("external node `{node}` failed: {error}")]
-    ExternalNode { node: String, error: E },
+    ExternalNode {
+        /// The external node's name.
+        node: String,
+        /// The error the node's loop reported.
+        error: E,
+    },
 
+    /// Piper itself failed or was put in a state it cannot continue from;
+    /// `message` says what and `worker` names the thread (often
+    /// `piper-supervisor`). Examples: a link closed while the pipeline was
+    /// still running, the workers did not start within 10 s, or the `State`
+    /// type given to `finish_with_state` is not the last node's state type.
     #[error("internal Piper failure in worker `{worker}`: {message}")]
-    Internal { worker: String, message: String },
+    Internal {
+        /// The thread that found the failure.
+        worker: String,
+        /// What failed.
+        message: String,
+    },
 
+    /// The CSV telemetry log could not be created (which includes a file that
+    /// already exists at its path) or written; `message` has the path and the
+    /// cause. Creating fails at [`Piper::start`]; a failed write aborts the
+    /// run and is returned by [`Piper::join`].
     #[error("Piper telemetry failure: {message}")]
-    Telemetry { message: String },
+    Telemetry {
+        /// The path and the cause.
+        message: String,
+    },
 
     /// A node's `process`, `init`, `cleanup` or merge call panicked. `epoch`
     /// is the epoch of the item being processed, when it was tagged.
     #[error("node `{node}` panicked in worker `{worker}` (epoch {epoch:?}): {message}")]
     NodePanicked {
+        /// The node's name.
         node: String,
+        /// The worker thread, as `node/piper-worker-N`. For an external node
+        /// it repeats the node's name.
         worker: String,
+        /// The epoch of the item being processed, when the item was tagged.
         epoch: Option<u64>,
+        /// The panic's message, or `<non-string panic payload>` when the panic
+        /// carried something other than a string.
         message: String,
     },
 
@@ -122,24 +527,62 @@ pub enum PiperError<E: Debug + Display = String> {
     /// exactly one item per input in an epoch).
     #[error("epoch error in node `{node}` (epoch {epoch:?}): {message}")]
     Epoch {
+        /// The node the error arose in.
         node: String,
+        /// The epoch concerned, when it is known.
         epoch: Option<u64>,
+        /// What went wrong.
         message: String,
     },
 
     /// Every worker was held up on budgets, pools or links for the deadlock
     /// timeout. `report` names the budgets, who holds them and who waits.
     #[error("budget deadlock: nothing can move\n{report}")]
-    BudgetDeadlock { report: String },
+    BudgetDeadlock {
+        /// The budgets, who holds them and who waits.
+        report: String,
+    },
+
+    /// An external node found its own work stuck past a time limit it was
+    /// given, such as a device node's `submit_deadline`. Reported through
+    /// [`ExternalNode::fail_stuck`].
+    #[error("node `{node}` is stuck: {message}")]
+    NodeStuck {
+        /// The node's name.
+        node: String,
+        /// What was stuck, and the limit it passed.
+        message: String,
+    },
 }
 
+/// Settings for [`Pipe::new`]. There is no default: every field must be given.
 #[derive(Clone)]
 pub struct PipeConfig {
+    /// How many worker threads to start. 0 is refused with
+    /// [`PiperError::ZeroWorkers`].
     pub num_workers: usize,
+    /// How long an idle worker waits for a message before it looks at `cancel`
+    /// again. It bounds how quickly an idle worker notices a cancel.
     pub poll_interval: Duration,
+    /// A flag the caller keeps a clone of. Once it is set to `true`, each
+    /// worker stops at its next check: after the message it is processing, or
+    /// within `poll_interval` when idle. Messages still queued are not
+    /// processed, but `finalize` still runs and [`Pipe::join`] still returns
+    /// each worker's output.
     pub cancel: Arc<AtomicBool>,
 }
 
+/// A fixed set of worker threads that fold messages into per-worker storage.
+/// It is a smaller primitive than [`Piper`] and separate from it: one stage,
+/// no graph, no scaling, no telemetry.
+///
+/// All workers read one unbounded queue, so each message goes to exactly one
+/// worker, whichever takes it first. Each worker calls `init` once to make its
+/// storage, `process` for every message it takes, and `finalize` on the
+/// storage when the queue closes; [`Pipe::join`] collects what `finalize`
+/// returned, one output per worker. To count words on 4 threads, for example:
+/// `init` makes an empty map, `process` adds one line's words to it,
+/// `finalize` returns the map, and the caller adds the 4 maps up.
 pub struct Pipe<Msg, Output, UserErr = String>
 where
     UserErr: Debug + Display + Send + 'static,
@@ -157,6 +600,23 @@ where
     Output: Send + 'static,
     UserErr: Debug + Display + Send + 'static,
 {
+    /// Starts `config.num_workers` threads named `pipe-worker-N` and returns
+    /// at once.
+    ///
+    /// - `init` runs once on each worker thread and makes that worker's
+    ///   storage.
+    /// - `process` runs for each message a worker takes, with that worker's
+    ///   storage.
+    /// - `finalize` turns a worker's storage into its output, when the queue
+    ///   has closed or `config.cancel` was set.
+    ///
+    /// The closures are shared by all workers, hence `Fn + Send + Sync`. An
+    /// error from `init` or `process` ends that worker only: the others carry
+    /// on, and [`Pipe::join`] reports the error. Panics in the closures are
+    /// not caught here; `join` reports them as [`PiperError::WorkerPanicked`].
+    ///
+    /// Fails with [`PiperError::ZeroWorkers`] for 0 workers and
+    /// [`PiperError::SpawnFailed`] if a thread cannot be started.
     pub fn new<Storage, Init, Process, Finalize>(
         config: PipeConfig,
         init: Init,
@@ -231,14 +691,31 @@ where
         Ok(Pipe { sender, workers })
     }
 
+    /// A sender for the pipe's queue. It can be cloned and used from any
+    /// number of threads. The queue is unbounded, so `send` never waits and
+    /// nothing holds a fast producer back; it fails once every worker has
+    /// ended. The workers finish when every sender is gone or
+    /// `PipeConfig::cancel` is set: without a cancel, drop each clone before
+    /// (or while) calling [`Pipe::join`], or `join` waits for ever.
     pub fn sender(&self) -> channel::Sender<Msg> {
         self.sender.clone()
     }
 
+    /// The number of worker threads the pipe started.
     pub fn num_workers(&self) -> usize {
         self.workers.len()
     }
 
+    /// Drops the pipe's own sender, waits for every worker, and returns the
+    /// outputs of `finalize`, one per worker in worker order.
+    ///
+    /// It blocks until the workers end: when the queue is empty and every
+    /// clone from [`Pipe::sender`] has been dropped, or when
+    /// `PipeConfig::cancel` is set. If a worker failed, the first failure in
+    /// worker order is returned ([`PiperError::UserInit`],
+    /// [`PiperError::UserProcess`], [`PiperError::UserFinalize`], or
+    /// [`PiperError::WorkerPanicked`] for a panic) and the workers after it
+    /// are not waited for.
     pub fn join(self) -> Result<Vec<Output>, UserErr> {
         drop(self.sender);
         let mut results = Vec::with_capacity(self.workers.len());
@@ -256,11 +733,32 @@ where
     }
 }
 
+/// Settings for [`Piper::start`]. `PiperConfig::default()` suits most
+/// pipelines. Each field has a builder-style setter of the same name, so
+/// `PiperConfig::default().global_worker_cap(16)` needs no struct literal.
 #[derive(Clone, Debug)]
 pub struct PiperConfig {
+    /// How often the supervisor samples queues and workers, makes one scaling
+    /// decision and refreshes the telemetry snapshot. Default 10 ms. The
+    /// supervisor sleeps this long between samples, so the real period is a
+    /// little longer. Fixed mode does not sample: there the supervisor wakes
+    /// on worker events and at least every 50 ms.
     pub sample_interval: Duration,
+    /// How long an idle worker waits for input before it checks for shutdown,
+    /// abort and requests from the scaler. Default 10 ms. It bounds how
+    /// quickly an idle worker reacts to those; a worker that has input checks
+    /// between items.
     pub poll_interval: Duration,
+    /// The most workers the pipeline runs at once, over all nodes. `None` (the
+    /// default) means 2 per available core, or 16 per core under flow scaling,
+    /// where the cap is only a safety limit. Whatever is given is raised to
+    /// the number of nodes and to the sum of the nodes' starting workers,
+    /// except that `Some(0)` on a graph with no anchor is refused at start.
+    /// Threads of external nodes are the caller's and do not count. Fixed mode
+    /// starts every node's workers regardless.
     pub global_worker_cap: Option<usize>,
+    /// `Some` writes the telemetry snapshot to a CSV file while the pipeline
+    /// runs. `None` (the default) writes nothing.
     pub csv_telemetry: Option<TelemetryLogConfig>,
 }
 
@@ -275,13 +773,24 @@ impl Default for PiperConfig {
     }
 }
 
+/// Where and how often the CSV telemetry log is written
+/// (`PiperConfig::csv_telemetry`). A thread named `piper-telemetry-log`
+/// appends one row per `interval` with the values of the latest
+/// [`PiperSnapshot`], flushes it, and writes a last row when the pipeline
+/// stops. If a write fails, the pipeline is aborted and [`Piper::join`]
+/// returns [`PiperError::Telemetry`].
 #[derive(Clone, Debug)]
 pub struct TelemetryLogConfig {
+    /// The file to create. It must not exist yet: [`Piper::start`] fails with
+    /// [`PiperError::Telemetry`] rather than overwrite a log.
     pub path: PathBuf,
+    /// Time between rows. A row repeats the last snapshot, so an interval
+    /// shorter than `PiperConfig::sample_interval` adds no detail.
     pub interval: Duration,
 }
 
 impl TelemetryLogConfig {
+    /// A log at `path` with a row every 250 ms.
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
@@ -289,29 +798,51 @@ impl TelemetryLogConfig {
         }
     }
 
+    /// Sets the time between rows (250 ms unless changed).
     pub fn interval(mut self, interval: Duration) -> Self {
         self.interval = interval;
         self
     }
 }
 
+/// Which way a link's queue is heading, judged at each sample from the link's
+/// smoothed rates. With `r` the net rate divided by the larger of the arrival
+/// and drain rates (at least 1 item/s): below -0.12 the queue is draining,
+/// above 0.12 it is growing, in between it is stable. Fixed mode does not
+/// sample, so there every link reads `Starved`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum QueueTrend {
+    /// The queue is empty and almost nothing passes through (arrivals plus
+    /// drains under 0.01 items/s). Also the value before the first sample.
     Starved,
+    /// `r` is -0.45 or below: readers take items much faster than they arrive.
     FastDraining,
+    /// `r` is between -0.45 and -0.12.
     Draining,
+    /// Arrivals and drains are in balance, or the queue was empty at this
+    /// sample and the one before (items pass straight through).
     Stable,
+    /// `r` is between 0.12 and 0.45, or the queue is more than 2 items longer
+    /// than at the last sample.
     Growing,
+    /// `r` is 0.45 or above.
     FastGrowing,
+    /// `r` is 0.85 or above and the queue is longer than at the last sample:
+    /// almost nothing that arrives is being taken.
     Runaway,
 }
 
 impl QueueTrend {
+    /// The trend as a number, 0 (`Starved`) to 6 (`Runaway`) in the order the
+    /// variants are declared. The CSV telemetry log writes this in its trend
+    /// columns.
     pub fn code(self) -> u8 {
         self as u8
     }
 
+    /// True for `Starved`, `FastDraining` and `Draining`: the queue is empty
+    /// or shrinking.
     pub fn is_draining(self) -> bool {
         matches!(
             self,
@@ -319,6 +850,8 @@ impl QueueTrend {
         )
     }
 
+    /// True for `Growing`, `FastGrowing` and `Runaway`: items arrive faster
+    /// than they are taken.
     pub fn is_growing(self) -> bool {
         matches!(
             self,
@@ -327,28 +860,77 @@ impl QueueTrend {
     }
 }
 
+/// One link's part of a [`PiperSnapshot`]. `len` and the byte counts are read
+/// when the snapshot is made; the rates and the trend come from the
+/// supervisor's samples and stay at zero and `Starved` in fixed mode.
 #[derive(Clone, Debug)]
 pub struct LinkSnapshot {
+    /// The link's number: 0 is the pipeline input, and [`GraphLink::index`]
+    /// gives it for any link. Also its position in [`PiperSnapshot::links`].
     pub index: usize,
+    /// Items queued on the link now. For the input link of a keyed node it is
+    /// the sum over the workers' queues. A feeder link cannot say and reads 0.
     pub len: usize,
     /// Sum of the weights of the queued items (weighted links; else 0).
     pub bytes: u64,
     /// The most `bytes` has been.
     pub peak_bytes: u64,
+    /// Whether the queue is growing or draining, as of the last sample.
     pub trend: QueueTrend,
+    /// Items per second sent into the link by all its writers, smoothed over
+    /// samples (each new sample weighs 0.35).
     pub arrival_rate: f64,
+    /// Items per second taken from the link by all its readers, smoothed the
+    /// same way.
     pub drain_rate: f64,
+    /// Arrivals minus drains per second, smoothed the same way. Positive while
+    /// the queue grows.
     pub net_rate: f64,
+    /// `len` smoothed over samples (each new sample weighs 0.25).
     pub smoothed_len: f64,
 }
 
+/// How a scalable node is scaled. Pass one to [`NodeSpec::with_scale_policy`];
+/// a node given `scalable_threads`, `max_threads` or `initial_threads`, or
+/// marked [`anchor`], gets the default policy with those thread counts filled
+/// in.
+///
+/// The two thread counts apply under every scaler. The other four fields tune
+/// anchor scaling (the default scaler). Flow scaling reads only
+/// `low_queue_seconds` and `scale_down_after` of them, and fixed mode reads
+/// none.
 #[derive(Clone, Debug)]
 pub struct NodeScalePolicy {
+    /// Workers the node starts with. Default: half the machine's available
+    /// parallelism, rounded up. 0 means half of `max_threads`, rounded up, and
+    /// a value above `max_threads` is lowered to it. The scaler may go below
+    /// it, down to 1. In fixed mode it is the node's worker count for the
+    /// whole run.
     pub initial_threads: usize,
+    /// The most workers the scaler gives the node. Default, and the meaning of
+    /// 0: the machine's available parallelism
+    /// (`std::thread::available_parallelism`). The pipeline's worker cap can
+    /// hold the node below it.
     pub max_threads: usize,
+    /// Anchor scaling: the backlog the node may have before it is grown, in
+    /// seconds of work for one worker (see [`NodeSnapshot::backlog_seconds`]).
+    /// The node is given a worker while its backlog is above this or its input
+    /// link is growing, as long as it runs fewer workers than the scaler wants
+    /// for it and neither its output link nor the pipeline's output link is
+    /// growing. Default 1.0. Flow scaling does not use it.
     pub target_queue_seconds: f64,
+    /// Anchor scaling: the node counts as under-used while its backlog is at
+    /// or below this many seconds and its busy ratio is below
+    /// `underutilized_busy_ratio`. Flow scaling: the time in which the node is
+    /// sized to work its queue off. Default 0.25.
     pub low_queue_seconds: f64,
+    /// How long the node must stay under-used (anchor scaling), or above its
+    /// target worker count (flow scaling), before one worker is retired.
+    /// Default 500 ms.
     pub scale_down_after: Duration,
+    /// Anchor scaling: the [`NodeSnapshot::busy_ratio`] below which a node
+    /// with a short backlog counts as under-used. Default 0.35. Flow scaling
+    /// does not use it.
     pub underutilized_busy_ratio: f64,
 }
 
@@ -370,36 +952,143 @@ impl Default for NodeScalePolicy {
     }
 }
 
+/// How a node's worker count is decided. It is worked out from the node's
+/// thread setters when the pipeline starts and reported in
+/// [`NodeSnapshot::thread_policy_kind`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NodeThreadPolicyKind {
+    /// The node was given `fixed_threads(n)`: it runs exactly `n` workers
+    /// under every scaler. `fixed_threads` wins over any other thread setter
+    /// on the same node.
     Fixed,
+    /// The node has a [`NodeScalePolicy`]: it was given `scalable_threads`,
+    /// `max_threads`, `initial_threads` or `with_scale_policy`, or it is an
+    /// [`anchor`] outside flow scaling. It starts with the policy's
+    /// `initial_threads` and never runs more than its `max_threads`. Anchor
+    /// scaling grows it while its backlog is above `target_queue_seconds` or
+    /// its input link is growing (unless its output link or the pipeline's
+    /// output link is growing too), and shrinks it once it has been under-used
+    /// for `scale_down_after`. Flow scaling sizes it between 1 and
+    /// `max_threads`. Fixed mode keeps it at `initial_threads`.
     Scalable,
+    /// The node has no thread setter and is not an anchor (under flow scaling,
+    /// a bare anchor counts as well). It starts with one worker and has no
+    /// maximum of its own: only the pipeline's worker cap limits it. What
+    /// happens next depends on the scaler.
+    ///
+    /// - Anchor scaling (the default): the node is a support node, scaled only
+    ///   to keep work moving. It is given a worker when its input link is
+    ///   growing and it runs fewer workers than its arrival rate calls for,
+    ///   unless its own output link or the pipeline's output link is growing
+    ///   too; and when it feeds an anchor that is busy and short of input. If
+    ///   the pipeline is at its worker cap, that worker is taken from an
+    ///   anchor that has more than one. It gives a worker back, with no hold
+    ///   time, as soon as it runs more than it needs and neither its input
+    ///   link, its output link nor the pipeline's output link is growing.
+    /// - Flow scaling: it is sized like every other scalable node, between 1
+    ///   worker and the pipeline's worker cap.
+    /// - Fixed mode: it runs one worker for the whole run.
     ImplicitSupport,
 }
 
+/// One node's part of a [`PiperSnapshot`].
+///
+/// The measured fields (`busy_ratio`, `service_time`, `per_worker_throughput`,
+/// `desired_workers`, `backlog_seconds` and the two external rates) come from
+/// the supervisor's last sample. Fixed mode does not sample, so there they
+/// keep their starting values and only `active_threads`, `processed_count`,
+/// `time` and `keys` change.
+///
+/// Piper runs no workers for an external node (or a device node, which is
+/// built on one), so such a node reads 0 workers, 0 processed and an empty
+/// `time`; its own loop keeps its counters, and its traffic shows in the two
+/// external rates and in its links.
 #[derive(Clone, Debug)]
 pub struct NodeSnapshot {
+    /// The node's position in [`PiperSnapshot::nodes`]: nodes are numbered in
+    /// the order they were added to the builder.
     pub index: usize,
+    /// The name the node was given.
     pub name: String,
+    /// The link the node reads, as an index into [`PiperSnapshot::links`].
     pub input_link: usize,
+    /// The link the node writes. For a weighted branch, its left output.
     pub output_link: usize,
+    /// Every link the node writes: one, or two (left, right) for a weighted
+    /// branch.
     pub output_links: Vec<usize>,
+    /// Workers assigned to the node when the snapshot was made. It falls to 0
+    /// once the node's work has drained at shutdown. Always 0 for an external
+    /// node; a weighted branch always reads at least 1.
     pub active_threads: usize,
+    /// Inputs the node's workers have finished since the pipeline started,
+    /// including items an error policy skipped. Workers publish it in runs of
+    /// up to 16 items and the supervisor adds it up once per sample, so it can
+    /// trail the true count slightly. Always 0 for an external node; for a
+    /// weighted branch, the items it routed.
     pub processed_count: u64,
+    /// The share of the node's worker time in the last sample that was not
+    /// spent waiting for input, from 0 to 1. Time inside `process` and time
+    /// held up on a full output link, a budget or a pool all count as busy;
+    /// only waiting for input (and for a key handoff) counts as idle. It
+    /// covers one sample and is not smoothed, and it keeps its last value
+    /// through a sample in which the workers reported no time. 0 for external
+    /// nodes and weighted branches.
     pub busy_ratio: f64,
+    /// Wall-clock time one item takes inside `process`, smoothed over samples
+    /// (each sample's mean weighs 0.30). Time held up on a full output link, a
+    /// budget or a pool is left out. It is updated only by samples in which
+    /// the node finished items, and is zero until the first. Zero for external
+    /// nodes and weighted branches.
     pub service_time: Duration,
+    /// Items per second one worker would process if it never waited: the
+    /// reciprocal of `service_time`. Zero until `service_time` is known.
     pub per_worker_throughput: f64,
+    /// The worker count the scaler was aiming for at the last sample;
+    /// `active_threads` follows it over the next samples. Anchor scaling works
+    /// it out for this node from its input link's arrival rate and backlog;
+    /// flow scaling takes it from its plan for the whole graph. 0 for an
+    /// external node, 1 for a weighted branch, the fixed count for a node with
+    /// `fixed_threads`. Fixed mode does not compute it: there it reads 1
+    /// whatever the node runs.
     pub desired_workers: usize,
+    /// Whether the scaler may change the node now, and if not, why.
     pub scaling_state: NodeScalingState,
+    /// True if the node was built with [`anchor`], also under flow scaling and
+    /// in fixed mode, where the marker does not change how the node is scaled.
     pub is_anchor: bool,
+    /// How the node's worker count is decided.
     pub thread_policy_kind: NodeThreadPolicyKind,
+    /// The worker count of a node with `fixed_threads`; `None` for the other
+    /// kinds.
     pub fixed_thread_count: Option<usize>,
+    /// The most workers a scalable node may have
+    /// (`NodeScalePolicy::max_threads` after defaults); `None` for the other
+    /// kinds.
     pub max_thread_count: Option<usize>,
+    /// A scalable node's `NodeScalePolicy::target_queue_seconds`; `None` for
+    /// the other kinds.
     pub target_queue_seconds: Option<f64>,
+    /// A scalable node's `NodeScalePolicy::low_queue_seconds`; `None` for the
+    /// other kinds.
     pub low_queue_seconds: Option<f64>,
+    /// Scalable nodes only: how long one worker would need to work off the
+    /// node's input queue, in seconds. It is the queue length (the larger of
+    /// the current and the smoothed length, or 0 when the queue is empty)
+    /// divided by `per_worker_throughput`. It is not divided by the number of
+    /// workers, and when several nodes read the link, the whole queue counts
+    /// for each. 0 for the other kinds of node and until `service_time` is
+    /// known.
     pub backlog_seconds: f64,
+    /// True for an external node (and so for a device node).
     pub is_external: bool,
+    /// External nodes only: items per second taken from the node's input link,
+    /// which is that link's [`LinkSnapshot::drain_rate`]. If other nodes read
+    /// the same link, their share is included. 0 for other nodes.
     pub external_input_rate: f64,
+    /// External nodes only: items per second sent into the node's output link,
+    /// which is that link's [`LinkSnapshot::arrival_rate`]. If other nodes
+    /// write the same link, their share is included. 0 for other nodes.
     pub external_output_rate: f64,
     /// Where the node's workers' time went since the start.
     pub time: NodeTimeSplit,
@@ -411,7 +1100,12 @@ pub struct NodeSnapshot {
 /// doing. Summed over the node's workers.
 #[derive(Clone, Debug, Default)]
 pub struct NodeTimeSplit {
+    /// Wall-clock time inside `process`. It includes any time a worker sleeps,
+    /// blocks on I/O or a lock, or is descheduled while in `process`, so it is
+    /// not processor time. Time counted under `blocked_on_output`,
+    /// `blocked_on_budget` and `blocked_on_pool` is left out.
     pub computing: Duration,
+    /// Waiting for an item on an empty input link.
     pub waiting_for_input: Duration,
     /// Held up sending into a full output link.
     pub blocked_on_output: Duration,
@@ -427,93 +1121,230 @@ pub struct NodeTimeSplit {
     pub pools: Vec<(String, Duration)>,
 }
 
+/// Counters of a keyed node ([`keyed_node`]) since the pipeline started,
+/// summed over its workers. Found in [`NodeSnapshot::keys`].
 #[derive(Clone, Debug, Default)]
 pub struct KeySnapshot {
+    /// Keys that have state now: `keys_started` minus `keys_ended`.
     pub keys_open: u64,
+    /// Keys the node has started (calls to `KeyedNode::start_key`).
     pub keys_started: u64,
+    /// Keys the node has ended: by `KeyStep::End` from `process`, or at
+    /// shutdown for keys still open.
     pub keys_ended: u64,
     /// Size of a key's state when it ended (`KeyedNode::state_bytes`).
     pub key_bytes_mean: f64,
+    /// The largest state size seen when a key ended.
     pub key_bytes_max: u64,
     /// Key states handed from one worker to another by rebalancing.
     pub keys_moved: u64,
+    /// Times the node's keys were shared out again because a worker joined or
+    /// left it.
     pub rebalances: u64,
 }
 
+/// Whether the scaler may change a node's worker count right now, and if not,
+/// why. Every node starts as `Eligible`. External nodes stay there; a node
+/// with `fixed_threads` can still read `MemoryBound` while it is held up on a
+/// tracked budget or pool.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NodeScalingState {
+    /// The scaler may add or retire a worker.
     Eligible,
+    /// A worker is being retired and its state merged into another worker's
+    /// ([`node_with_state_merge`]). The node is not scaled again until the
+    /// merge is done.
     Merging,
+    /// A worker was just added or retired. The node is left alone until its
+    /// measurements reflect the change: at least 2 samples, and until it has
+    /// processed something (or 20 samples have passed with no work).
     Settling,
+    /// Not set by the current scalers.
     BackingOff,
     /// Held up on a budget or pool, or the budgets have no room for what one
     /// more worker is expected to hold: the node is not grown.
     MemoryBound,
 }
 
+/// Why anchor scaling last moved a worker on an anchor's account
+/// ([`AnchorSnapshot::last_pressure_reason`]). Flow scaling and fixed mode
+/// never set one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AnchorPressureReason {
+    /// The anchor was busy (busy ratio above 0.6) while its input queue ran
+    /// dry, so a node that writes to its input link was given a worker.
     InputUnderfed,
+    /// Not set by the current scalers.
     OutputBackpressure,
+    /// The pipeline was at its worker cap and another node needed a worker, so
+    /// one was taken from this anchor. The budget meant here is the worker
+    /// cap, not a memory [`Budget`].
     BudgetPressure,
 }
 
+/// One anchor node's part of a [`PiperSnapshot`]: a node built with
+/// [`anchor`].
 #[derive(Clone, Debug)]
 pub struct AnchorSnapshot {
+    /// The anchor's index in [`PiperSnapshot::nodes`].
     pub node_index: usize,
+    /// The anchor's name.
     pub node_name: String,
+    /// Workers assigned to the anchor when the snapshot was made.
     pub active_threads: usize,
+    /// The last reason anchor scaling moved a worker for this anchor. `None`
+    /// until that happens, and not cleared afterwards.
     pub last_pressure_reason: Option<AnchorPressureReason>,
 }
 
+/// The pipeline's telemetry at one moment. [`Piper::get_telemetry`] returns a
+/// copy of the latest one.
+///
+/// The supervisor rewrites it once per sample (`PiperConfig::sample_interval`,
+/// 10 ms by default), so calls closer together than that return the same
+/// values. In fixed mode it is rewritten on worker events and at least every
+/// 50 ms, and the sampled rates stay at zero. [`PiperSnapshot::node`],
+/// `budget`, `pool` and `cache` look entries up by name.
 #[derive(Clone, Debug)]
 pub struct PiperSnapshot {
+    /// One entry per link, in link order: `links[i].index == i`, and 0 is the
+    /// pipeline input.
     pub links: Vec<LinkSnapshot>,
+    /// One entry per node, in the order the nodes were added to the builder.
+    /// External nodes and weighted branches are nodes too.
     pub nodes: Vec<NodeSnapshot>,
+    /// One entry per node built with [`anchor`].
     pub anchors: Vec<AnchorSnapshot>,
+    /// Spare worker threads: started, but assigned to no node. Outside fixed
+    /// mode the supervisor keeps some ready so that growing a node does not
+    /// wait for a thread to start, and workers that leave a node (retired, or
+    /// finished at shutdown) are parked here.
     pub parked_threads: usize,
+    /// Workers assigned to nodes now, summed over the pipeline. Threads of
+    /// external nodes are not counted.
     pub total_active_workers: usize,
+    /// The worker cap in force: `PiperConfig::global_worker_cap` or its
+    /// default, after the minimum is applied, or the last value set through
+    /// the `control` feature.
     pub global_worker_cap: usize,
+    /// True while `total_active_workers` has reached `global_worker_cap`: the
+    /// scaler can add no worker without retiring another. Despite the name it
+    /// is about the worker cap, not about memory budgets (for those see
+    /// `budgets` and [`NodeScalingState::MemoryBound`]).
     pub budget_pressure: bool,
+    /// What flow scaling is multiplying its processor budget by: 1 on a
+    /// quiet machine, more (at most 4) while other work is holding the
+    /// pipeline's workers off the processors and more threads have been
+    /// found to help ([`PipelineGraphBuilder::fair_share`]). Above 1 it is
+    /// the reason for more computing workers than the machine has cores.
+    /// Always 1 outside flow scaling and with `fair_share`.
+    pub processor_budget_factor: f64,
+    /// True while the output link's trend is growing: outputs arrive faster
+    /// than they are received. Anchor scaling changes no worker count while
+    /// this is true. Always false in fixed mode, which computes no trends.
     pub output_backpressure: bool,
+    /// True once [`Piper::shutdown`] (or `join`) has been called.
     pub shutdown_requested: bool,
+    /// True once the pipeline is aborting: [`Piper::abort`] was called or a
+    /// node failed.
     pub abort_requested: bool,
+    /// True while the scaler waits for a worker it is adding or retiring to
+    /// report back. It makes no other change until then.
     pub pending_scale_operation: bool,
+    /// One entry per budget the pipeline knows of: those made or tracked
+    /// through the builder, and those its charged links, pools and caches use.
     pub budgets: Vec<BudgetSnapshot>,
+    /// One entry per pool given to `track_pool`.
     pub pools: Vec<PoolSnapshot>,
+    /// One entry per cache given to `track_cache`.
     pub caches: Vec<CacheSnapshot>,
     /// Bytes charged across the budgets that have none above them.
     pub charged_bytes: u64,
     /// Resident memory of the process (Linux and Apple systems). The gap to
     /// `charged_bytes` is memory nothing was charged for.
     pub process_rss_bytes: Option<u64>,
+    /// The most resident memory the process has had (unix). `None` where it
+    /// cannot be read.
     pub process_peak_rss_bytes: Option<u64>,
 }
 
+/// The link is closed, so the item was not sent and has been dropped.
+/// [`PiperSender::send`] returns it once `shutdown()` has been called or the
+/// pipeline has stopped; [`ExternalNode::send`] returns it when the node's
+/// output link has closed.
 #[derive(Debug, Error)]
 #[error("Piper input channel is closed")]
 pub struct SendInputError;
 
+/// Why [`PiperSender::try_send`] or [`PiperSender::send_timeout`] gave the
+/// input back.
+#[derive(Debug, PartialEq, Eq, Error)]
+pub enum TrySendInputError<T> {
+    /// The input link (bounded by count, by bytes or by a budget) had no
+    /// room, now or before the timeout.
+    #[error("Piper input is full")]
+    Full(T),
+    /// The pipeline has shut down or stopped.
+    #[error("Piper input channel is closed")]
+    Closed(T),
+}
+
+impl<T> TrySendInputError<T> {
+    /// The input that was not sent.
+    pub fn into_inner(self) -> T {
+        match self {
+            Self::Full(value) | Self::Closed(value) => value,
+        }
+    }
+
+    /// True for `Full`: the input was refused for lack of room and can be
+    /// offered again later. False for `Closed`.
+    pub fn is_full(&self) -> bool {
+        matches!(self, Self::Full(_))
+    }
+}
+
+/// Why a blocking receive returned no item. Returned by `recv` and
+/// `recv_timeout` of [`PiperReceiver`] and [`ExternalNode`].
 #[derive(Debug, Error)]
 pub enum RecvOutputError {
+    /// No more items will come: every writer of the link has finished and the
+    /// queue is empty. For the pipeline's output that is after a shutdown has
+    /// drained, or after an abort or a failure.
     #[error("Piper output channel is closed")]
     Closed,
+    /// Nothing arrived within the timeout. The link is still open.
     #[error("Piper output channel timed out")]
     Timeout,
+    /// The item taken from the link was not of the receiver's type, and has
+    /// been dropped. The typed links of the builder rule this out for a graph
+    /// built through it.
     #[error("Piper output type mismatch")]
     TypeMismatch,
 }
 
+/// Why a `try_recv` returned no item. Returned by [`PiperReceiver::try_recv`]
+/// and [`ExternalNode::try_recv`].
 #[derive(Debug, Error)]
 pub enum TryRecvOutputError {
+    /// No more items will come: every writer of the link has finished and the
+    /// queue is empty.
     #[error("Piper output channel is closed")]
     Closed,
+    /// Nothing is queued right now. The link is still open.
     #[error("Piper output channel is empty")]
     Empty,
+    /// The item taken from the link was not of the receiver's type, and has
+    /// been dropped. The typed links of the builder rule this out for a graph
+    /// built through it.
     #[error("Piper output type mismatch")]
     TypeMismatch,
 }
 
+/// Names one external node of a graph and carries its input and output types.
+/// `add_external_node` returns it while the graph is built; after the pipeline
+/// has started, [`Piper::take_external_node`] exchanges it for the
+/// [`ExternalNode`] handle. It is `Copy`.
 pub struct ExternalNodeToken<In, Out>
 where
     In: Send + 'static,
@@ -545,11 +1376,91 @@ where
     In: Send + 'static,
     Out: Send + 'static,
 {
+    /// The node's position among the graph's external nodes, in the order they
+    /// were added (0 for the first). It is not the node's index in
+    /// [`PiperSnapshot::nodes`].
     pub fn index(self) -> usize {
         self.index
     }
 }
 
+/// Counts live external-node handles so the supervisor (and so `join`)
+/// waits for every external loop to finish, and reports a handle dropped
+/// while its thread panics.
+struct ExternalLive {
+    count: Arc<AtomicUsize>,
+    name: String,
+    abort: Arc<AtomicBool>,
+    internal_failure: channel::Sender<InternalFailure>,
+}
+
+impl ExternalLive {
+    fn new(
+        count: Arc<AtomicUsize>,
+        name: String,
+        abort: Arc<AtomicBool>,
+        internal_failure: channel::Sender<InternalFailure>,
+    ) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self {
+            count,
+            name,
+            abort,
+            internal_failure,
+        }
+    }
+}
+
+impl Clone for ExternalLive {
+    fn clone(&self) -> Self {
+        Self::new(
+            Arc::clone(&self.count),
+            self.name.clone(),
+            Arc::clone(&self.abort),
+            self.internal_failure.clone(),
+        )
+    }
+}
+
+impl Drop for ExternalLive {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.internal_failure.send(InternalFailure::ExternalPanic {
+                node: self.name.clone(),
+                message: "an external node's thread panicked".to_string(),
+            });
+            self.abort.store(true, Ordering::Release);
+        }
+        self.count.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// The handle to a stage whose loop the caller runs: on a thread of its own,
+/// in an async runtime, behind a device driver. Piper still owns the stage's
+/// links, telemetry, cancellation and shutdown; the loop calls
+/// [`ExternalNode::recv`] for its input, does its work, and calls
+/// [`ExternalNode::send`] for each output.
+///
+/// The stage is declared with [`PipelineGraphBuilder::add_external_node`], and
+/// the handle is taken with [`Piper::take_external_node`] once the pipeline
+/// runs. The handle can be cloned to run several loops; clones share the input
+/// link, so each item goes to one of them.
+///
+/// - **Ending.** `recv` returns `Closed` when no more input can come; the loop
+///   then finishes its work, sends what is left and drops the handle.
+///   [`Piper::join`] waits until every handle and clone has been dropped, so a
+///   handle kept alive (by the thread that calls `join`, say) makes `join`
+///   wait for ever.
+/// - **Failing.** [`ExternalNode::fail`], [`ExternalNode::fail_panicked`] and
+///   [`ExternalNode::fail_stuck`] stop the pipeline with the matching error. A
+///   handle dropped while its thread panics reports the panic itself.
+/// - **Telemetry.** Piper does not run or count the loop's work: the node's
+///   [`NodeSnapshot`] has `is_external` set, 0 workers, 0 processed and an
+///   empty time split. Its traffic shows in `external_input_rate`,
+///   `external_output_rate` and its links.
+/// - **Limits.** Piper does not scale the stage, and epoch mode refuses
+///   external nodes at start. A budget charge on an input item ends when the
+///   item is received, not when the loop is done with it.
 pub struct ExternalNode<In, Out, E = String>
 where
     In: Send + 'static,
@@ -557,6 +1468,10 @@ where
     E: Debug + Display + Send + 'static,
 {
     name: String,
+    /// Reads the pipeline's input link: stops on shutdown once it is empty,
+    /// as a node reading that link does.
+    is_input_stage: bool,
+    live: ExternalLive,
     input: LinkReceiver,
     input_stats: LinkCounters,
     output: LinkSender,
@@ -565,6 +1480,9 @@ where
     abort: Arc<AtomicBool>,
     internal_failure: channel::Sender<InternalFailure>,
     output_acquire: Option<Arc<AcquireFn<Out>>>,
+    /// Busy guards held across every external node; the budget deadlock
+    /// watch counts a held guard as a worker computing.
+    busy: Arc<AtomicUsize>,
     _marker: PhantomData<fn(In, Out, E)>,
 }
 
@@ -577,6 +1495,8 @@ where
     fn clone(&self) -> Self {
         Self {
             name: self.name.clone(),
+            is_input_stage: self.is_input_stage,
+            live: self.live.clone(),
             input: self.input.clone_for_external(),
             input_stats: self.input_stats.clone(),
             output: self.output.clone(),
@@ -585,6 +1505,7 @@ where
             abort: Arc::clone(&self.abort),
             internal_failure: self.internal_failure.clone(),
             output_acquire: self.output_acquire.clone(),
+            busy: Arc::clone(&self.busy),
             _marker: PhantomData,
         }
     }
@@ -596,6 +1517,10 @@ where
     Out: Send + 'static,
     E: Debug + Display + Send + 'static,
 {
+    /// Takes a reusable output buffer from the node's free list, or makes one
+    /// with the factory when the list is empty. It never waits. Only a node
+    /// added with `add_external_node_with_reusable_output` (or its `_to_`
+    /// form) has a factory: on any other node this panics.
     pub fn acquire_output(&self) -> Out {
         let acquire = self.output_acquire.as_ref().unwrap_or_else(|| {
             panic!(
@@ -605,7 +1530,18 @@ where
         acquire()
     }
 
+    /// Waits for the next input. `Closed` once no more can come: the
+    /// upstream nodes have finished, or, for a stage reading the pipeline's
+    /// input, `shutdown()` was called and the input is empty.
     pub fn recv(&self) -> std::result::Result<In, RecvOutputError> {
+        if self.is_input_stage {
+            loop {
+                match self.recv_timeout(EXTERNAL_SHUTDOWN_POLL) {
+                    Err(RecvOutputError::Timeout) => continue,
+                    other => return other,
+                }
+            }
+        }
         let input = self.input.recv().map_err(|_| RecvOutputError::Closed)?;
         self.input_stats.drain();
         epoch::unpack::<In>(input)
@@ -613,24 +1549,48 @@ where
             .map_err(|_| RecvOutputError::TypeMismatch)
     }
 
+    /// True when a stage reading the pipeline's input should treat it as
+    /// closed: shutdown was called and nothing is queued.
+    fn input_finished_by_shutdown(&self) -> bool {
+        self.is_input_stage
+            && self.shutdown.load(Ordering::Acquire)
+            && self.input.should_stop_on_shutdown_timeout(self.is_input_stage)
+            && !self.input.has_queued()
+    }
+
+    /// Like [`ExternalNode::recv`], but waits at most `duration`. Returns
+    /// `Timeout` when nothing arrived in time and more input can still come,
+    /// `Closed` when it cannot.
     pub fn recv_timeout(&self, duration: Duration) -> std::result::Result<In, RecvOutputError> {
-        let input = self
-            .input
-            .recv_timeout(duration)
-            .map_err(|error| match error {
-                LinkRecvError::Timeout => RecvOutputError::Timeout,
-                LinkRecvError::Closed => RecvOutputError::Closed,
-            })?;
+        let input = match self.input.recv_timeout(duration) {
+            Ok(input) => input,
+            Err(LinkRecvError::Closed) => return Err(RecvOutputError::Closed),
+            Err(LinkRecvError::Timeout) => {
+                return Err(if self.input_finished_by_shutdown() {
+                    RecvOutputError::Closed
+                } else {
+                    RecvOutputError::Timeout
+                });
+            }
+        };
         self.input_stats.drain();
         epoch::unpack::<In>(input)
             .map(|(value, _)| value)
             .map_err(|_| RecvOutputError::TypeMismatch)
     }
 
+    /// Takes an input if one is queued, without waiting. Returns `Empty` when
+    /// none is queued and more can still come, `Closed` when it cannot.
     pub fn try_recv(&self) -> std::result::Result<In, TryRecvOutputError> {
         let input = match self.input.try_recv() {
             Ok(input) => input,
-            Err(LinkTryRecvError::Empty) => return Err(TryRecvOutputError::Empty),
+            Err(LinkTryRecvError::Empty) => {
+                return Err(if self.input_finished_by_shutdown() {
+                    TryRecvOutputError::Closed
+                } else {
+                    TryRecvOutputError::Empty
+                });
+            }
             Err(LinkTryRecvError::Closed) => return Err(TryRecvOutputError::Closed),
         };
         self.input_stats.drain();
@@ -639,6 +1599,12 @@ where
             .map_err(|_| TryRecvOutputError::TypeMismatch)
     }
 
+    /// Sends one output downstream. It waits while the output link is bounded
+    /// and full; the wait ends when there is room, or with an error when the
+    /// pipeline aborts. It fails when the link has closed, and the output is
+    /// then dropped. If that happens while the pipeline is neither shutting
+    /// down nor aborting, the pipeline is failed and `join` returns
+    /// [`PiperError::Internal`].
     pub fn send(&self, output: Out) -> std::result::Result<(), SendInputError> {
         match self.output.send(Message::new(output)) {
             Ok(()) => {
@@ -660,30 +1626,110 @@ where
         }
     }
 
+    /// True once [`Piper::shutdown`] (or `join`) has been called. The loop
+    /// need not watch it: the end of input arrives through `recv`.
     pub fn is_shutting_down(&self) -> bool {
         self.shutdown.load(Ordering::Acquire)
     }
 
+    /// True once the pipeline is aborting: `abort()` was called or a node
+    /// failed. The loop should stop soon and drop its handle; what it has not
+    /// sent is no longer wanted.
     pub fn is_aborting(&self) -> bool {
         self.abort.load(Ordering::Acquire)
     }
 
+    /// Aborts the whole pipeline, as [`Piper::abort`] does. No error is
+    /// recorded: `join` returns `Ok(())` unless a node failed.
     pub fn abort(&self) {
         self.abort.store(true, Ordering::Release);
     }
 
+    /// Fails the pipeline with the loop's own error: the pipeline aborts and
+    /// [`Piper::join`] returns [`PiperError::ExternalNode`] with this node's
+    /// name and `error`.
     pub fn fail(&self, error: E) {
         let _ = self
             .internal_failure
             .send(InternalFailure::external(self.name.clone(), error));
         self.abort.store(true, Ordering::Release);
     }
+
+    /// Fails the pipeline with [`PiperError::NodePanicked`], for an external
+    /// loop that caught a panic (the message is the panic's). A handle
+    /// dropped while its thread panics reports this by itself, without the
+    /// message. That includes a clone of the handle dropped while a panic
+    /// unwinds through it, even if a `catch_unwind` further out catches the
+    /// panic and the loop carries on: keep handles outside the code you
+    /// catch panics in, as with a mutex that would be poisoned.
+    pub fn fail_panicked(&self, message: impl Into<String>) {
+        let _ = self.internal_failure.send(InternalFailure::ExternalPanic {
+            node: self.name.clone(),
+            message: message.into(),
+        });
+        self.abort.store(true, Ordering::Release);
+    }
+
+    /// Fails the pipeline with [`PiperError::NodeStuck`], for an external
+    /// loop that gave up on work past a time limit (a device whose slot is
+    /// busy past `submit_deadline`, a call that never returns).
+    pub fn fail_stuck(&self, message: impl Into<String>) {
+        let _ = self.internal_failure.send(InternalFailure::ExternalStuck {
+            node: self.name.clone(),
+            message: message.into(),
+        });
+        self.abort.store(true, Ordering::Release);
+    }
+
+    /// Marks this node as computing until the guard is dropped. The budget
+    /// deadlock watch fails a run when requests wait on a budget and nothing
+    /// moves for `budget_deadlock_timeout`; a pipeline worker inside
+    /// `process` counts as moving, and so does an external node while it
+    /// holds this guard. Hold it around long work that sends nothing, such
+    /// as a GPU kernel, so the watch does not take a busy loop for a stuck
+    /// one. A loop that holds it forever turns the watch off: bound the work
+    /// some other way (a device node's `submit_deadline` does).
+    pub fn busy(&self) -> BusyGuard {
+        self.busy.fetch_add(1, Ordering::AcqRel);
+        BusyGuard {
+            busy: Arc::clone(&self.busy),
+        }
+    }
 }
 
+/// Returned by [`ExternalNode::busy`]; the node counts as computing until it
+/// is dropped.
+#[must_use = "the node counts as busy only while the guard is held"]
+pub struct BusyGuard {
+    busy: Arc<AtomicUsize>,
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.busy.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+const EXTERNAL_SHUTDOWN_POLL: Duration = Duration::from_millis(20);
+
+/// The way items get into a pipeline: it sends onto the pipeline's input link.
+/// [`Piper::sender`] returns one. It is cheap to clone, and clones can be used
+/// from several threads at once; they all feed the same link.
+///
+/// The input link is unbounded unless the builder bounded it, so by default
+/// `send` returns at once and nothing holds a fast producer back: items it
+/// sends faster than the pipeline works queue up in memory. For backpressure,
+/// bound the link with `bounded_link`, `byte_bounded_link` or `charge_link` on
+/// `builder.input()`.
+///
+/// Dropping every sender does not end the pipeline. Only [`Piper::shutdown`],
+/// [`Piper::join`] or [`Piper::abort`] does.
 pub struct PiperSender<In> {
     inner: LinkSender,
     stats: LinkCounters,
     shutdown: Arc<AtomicBool>,
+    /// Nanoseconds senders have waited for room since the last sample.
+    held: Arc<AtomicU64>,
     _marker: PhantomData<fn(In)>,
 }
 
@@ -693,6 +1739,7 @@ impl<In> Clone for PiperSender<In> {
             inner: self.inner.clone(),
             stats: self.stats.clone(),
             shutdown: Arc::clone(&self.shutdown),
+            held: Arc::clone(&self.held),
             _marker: PhantomData,
         }
     }
@@ -702,22 +1749,120 @@ impl<In> PiperSender<In>
 where
     In: Send + 'static,
 {
+    /// Queues `input` for the node or nodes that read the input link.
+    ///
+    /// On an unbounded input link (the default) it returns at once. On a
+    /// bounded one it waits while the link is full; the wait ends when a node
+    /// makes room, or with an error when the pipeline aborts.
+    ///
+    /// It fails once `shutdown()` has been called, and once the pipeline has
+    /// stopped after an abort or a failure; the input is then dropped
+    /// (`try_send` gives it back instead). A send made just as the pipeline
+    /// aborts may still be accepted, and its item is then discarded with the
+    /// rest of the queue.
     pub fn send(&self, input: In) -> std::result::Result<(), SendInputError> {
         if self.shutdown.load(Ordering::Acquire) {
             return Err(SendInputError);
         }
-        self.inner
-            .send(Message::new(input))
-            .map_err(|_| SendInputError)?;
+        if self.inner.can_block() {
+            // A wait for room is demand the pipeline does not see arrive:
+            // flow scaling is told how long senders were held back. It is
+            // told when the send returns, so a wait longer than a sample is
+            // seen at its end; and clones of a sender add their waits
+            // together, so several held at once read as one held for longer
+            // (the share is capped, see `flow::offered_factor`).
+            let started = Instant::now();
+            let sent = self.inner.send(Message::new(input));
+            let waited = started.elapsed();
+            if waited >= SOURCE_HELD_LEAST {
+                self.held.fetch_add(duration_nanos_u64(waited), Ordering::Relaxed);
+            }
+            sent.map_err(|_| SendInputError)?;
+        } else {
+            self.inner
+                .send(Message::new(input))
+                .map_err(|_| SendInputError)?;
+        }
         self.stats.arrival();
         Ok(())
     }
 
+    /// Sends `input` only if the input link has room now; otherwise gives
+    /// it back at once. Use it for a source that must not stall, such as a
+    /// live sensor that would rather drop or coalesce a reading than fall
+    /// behind. Only a bounded input (`bounded_link`, `byte_bounded_link` or
+    /// `charge_link` on `builder.input()`) can be full.
+    pub fn try_send(&self, input: In) -> std::result::Result<(), TrySendInputError<In>> {
+        self.send_until(input, Instant::now())
+    }
+
+    /// Sends `input`, waiting at most `timeout` for room on the input link.
+    pub fn send_timeout(
+        &self,
+        input: In,
+        timeout: Duration,
+    ) -> std::result::Result<(), TrySendInputError<In>> {
+        let started = Instant::now();
+        let sent = self.send_until(input, started + timeout);
+        // As `send`: the wait is demand flow scaling did not see arrive,
+        // whether or not room came in time.
+        if self.inner.can_block() && !matches!(sent, Err(TrySendInputError::Closed(_))) {
+            let waited = started.elapsed();
+            if waited >= SOURCE_HELD_LEAST {
+                self.held.fetch_add(duration_nanos_u64(waited), Ordering::Relaxed);
+            }
+        }
+        sent
+    }
+
+    fn send_until(
+        &self,
+        input: In,
+        deadline: Instant,
+    ) -> std::result::Result<(), TrySendInputError<In>> {
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(TrySendInputError::Closed(input));
+        }
+        match self.inner.send_until(Message::new(input), deadline) {
+            Ok(()) => {
+                self.stats.arrival();
+                Ok(())
+            }
+            Err(channel::SendDeadlineError::Full(message)) => Err(TrySendInputError::Full(
+                message.downcast::<In>().ok().expect("a refused input comes back as itself"),
+            )),
+            Err(channel::SendDeadlineError::Closed(message)) => match message.downcast::<In>() {
+                Ok(input) => Err(TrySendInputError::Closed(input)),
+                // Admitted to a weighted or keyed link, then the link was
+                // aborted before delivery: the item is gone, as with a
+                // plain `send` racing an abort. Only an abort does this.
+                Err(_) => Ok(()),
+            },
+        }
+    }
+
+    /// True once `shutdown()` has been called, or once the pipeline has
+    /// stopped and nothing reads the input link any more: a `send` would fail.
+    /// When the input link feeds a keyed node or is a feeder link, only the
+    /// shutdown is seen.
     pub fn is_closed(&self) -> bool {
         self.shutdown.load(Ordering::Acquire) || self.inner.is_closed()
     }
 }
 
+/// The way results leave a pipeline: it receives from the pipeline's output
+/// link. [`Piper::receiver`] returns one. It is cheap to clone, and clones can
+/// be used from several threads; each output goes to exactly one of them, not
+/// to all.
+///
+/// Outputs come in the order they reach the output link, which with more than
+/// one worker is not the order of the inputs. For results in input order use
+/// [`parallel_map`] or epoch mode ([`Piper::epoch_receiver`]).
+///
+/// The output link is unbounded unless the builder bounded it, so outputs
+/// nobody receives queue up in memory. If it is bounded, the last node waits
+/// while it is full, and something must keep receiving for the pipeline to
+/// move.
 pub struct PiperReceiver<Out> {
     inner: LinkReceiver,
     stats: LinkCounters,
@@ -738,6 +1883,11 @@ impl<Out> PiperReceiver<Out>
 where
     Out: Send + 'static,
 {
+    /// Waits for the next output. Returns `Closed` once no more can come:
+    /// after `shutdown()`, when all queued work has been processed and every
+    /// output has been taken, or when the pipeline has stopped after an abort
+    /// or a failure. An idle pipeline is not a closed one: until one of those
+    /// happens, this waits.
     pub fn recv(&self) -> std::result::Result<Out, RecvOutputError> {
         loop {
             let output = self.inner.recv().map_err(|_| RecvOutputError::Closed)?;
@@ -751,6 +1901,9 @@ where
         }
     }
 
+    /// Like [`PiperReceiver::recv`], but waits at most `duration` in all.
+    /// Returns `Timeout` when no output arrived in time and the output link is
+    /// still open.
     pub fn recv_timeout(&self, duration: Duration) -> std::result::Result<Out, RecvOutputError> {
         let deadline = Instant::now() + duration;
         loop {
@@ -771,6 +1924,9 @@ where
         }
     }
 
+    /// Takes an output if one is queued, without waiting. Returns `Empty` when
+    /// none is queued and the output link is still open, `Closed` when no more
+    /// can come.
     pub fn try_recv(&self) -> std::result::Result<Out, TryRecvOutputError> {
         loop {
             let output = match self.inner.try_recv() {
@@ -789,7 +1945,13 @@ where
     }
 }
 
+/// A buffer that can be emptied for reuse. Reusable outputs need it
+/// (`with_reusable_output`, [`BufferLease`]). It is implemented for `Vec<T>`,
+/// which is cleared and keeps its capacity.
 pub trait Recycle {
+    /// Returns the value to its empty state, keeping its allocation. Called
+    /// when a [`BufferLease`] is dropped, before the buffer goes back to the
+    /// free list.
     fn recycle(&mut self);
 }
 
@@ -806,6 +1968,16 @@ struct LeaseRuntime {
     internal_failure: channel::Sender<InternalFailure>,
 }
 
+/// A reusable output buffer on loan from a node's free list. A node set up
+/// with `with_reusable_output` has `BufferLease<T>` as its output type, and
+/// [`NodeContext::acquire_output`] (or [`ExternalNode::acquire_output`]) hands
+/// one out. It dereferences to the `T` inside.
+///
+/// The lease travels downstream as the node's output. When whoever holds it
+/// last drops it, the buffer is emptied with [`Recycle::recycle`] and put back
+/// on the list for the next `acquire_output`. The list never waits and has no
+/// bound: when it is empty a new buffer is made. For a bounded set of buffers
+/// use a [`Pool`].
 pub struct BufferLease<T>
 where
     T: Recycle + Send + 'static,
@@ -827,6 +1999,8 @@ where
         }
     }
 
+    /// Takes the buffer out of the lease for good. It is not recycled and does
+    /// not go back to the free list.
     pub fn into_inner(mut self) -> T {
         self.value
             .take()
@@ -889,6 +2063,20 @@ where
     }
 }
 
+/// What [`Node::process`] uses to talk to the pipeline about the item at hand:
+/// it emits outputs, hands out reusable output buffers, tells the item's epoch
+/// tag, and says whether the pipeline is stopping. `Out` and `E` are the
+/// node's output and error types. Each worker has one context, which it passes
+/// to every `process` call.
+///
+/// A `process` call may `emit` no output, one or many; each goes onto the
+/// node's one output link. `emit` returns nothing and does not fail. When the
+/// output link is bounded and full, or charged to a budget with no room, it
+/// waits: that wait is the pipeline's backpressure, and telemetry counts it as
+/// blocked, not as computing. When the pipeline aborts, a waiting `emit`
+/// returns and the output is dropped. In epoch mode, emitting more than the
+/// node's `max_outputs_per_item` for one tagged input fails the pipeline with
+/// [`PiperError::Epoch`] once `process` returns.
 pub struct NodeContext<Out, E = String>
 where
     Out: Send + 'static,
@@ -918,10 +2106,15 @@ where
     /// call's index within the `process` call (see `max_outputs_per_item`).
     #[inline]
     pub fn emit(&mut self, output: Out) {
-        let Some((tag, src)) = self.input_meta else {
-            self.send_message(Message::new(output));
-            return;
-        };
+        match self.input_meta {
+            None => self.send_message(Message::new(output)),
+            Some((tag, src)) => self.emit_for_tagged(output, tag, src),
+        }
+    }
+
+    /// `emit` for an output of a tagged input: derives its tag.
+    #[inline(never)]
+    fn emit_for_tagged(&mut self, output: Out, tag: Tag, src: u32) {
         let k = self.emit_index;
         self.emit_index += 1;
         if let Some(base) = self.seq_base {
@@ -1020,22 +2213,27 @@ where
     #[inline]
     fn send_message(&mut self, message: Message) {
         match self.output.send(message) {
-            Ok(()) => {
-                self.output_stats.arrival();
-            }
-            Err(_)
-                if !self.shutdown.load(Ordering::Acquire)
-                    && !self.abort.load(Ordering::Acquire) =>
-            {
-                self.abort.store(true, Ordering::Release);
-                let _ = self.internal_failure.send(InternalFailure::internal(
-                    "node output channel closed unexpectedly",
-                ));
-            }
-            Err(_) => {}
+            Ok(()) => self.output_stats.arrival(),
+            Err(()) => self.output_closed(),
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn output_closed(&self) {
+        if !self.shutdown.load(Ordering::Acquire) && !self.abort.load(Ordering::Acquire) {
+            self.abort.store(true, Ordering::Release);
+            let _ = self.internal_failure.send(InternalFailure::internal(
+                "node output channel closed unexpectedly",
+            ));
+        }
+    }
+
+    /// Takes a reusable output buffer from the node's free list, or makes one
+    /// with the factory when the list is empty. It never waits. Fill the
+    /// buffer and pass it to `emit`. Only a node built with
+    /// `with_reusable_output` has a factory: on any other node this panics,
+    /// and the panic fails the pipeline with [`PiperError::NodePanicked`].
     pub fn acquire_output(&self) -> Out {
         let acquire = self.output_acquire.as_ref().unwrap_or_else(|| {
             panic!("ctx.acquire_output() was called for a node without a reusable output factory")
@@ -1043,23 +2241,99 @@ where
         acquire()
     }
 
+    /// True once the pipeline is aborting: `abort()` was called or a node
+    /// failed. A `process` call is never interrupted, so one that runs long
+    /// should check this now and then and return early; what it emits from
+    /// then on is not delivered.
     pub fn is_aborting(&self) -> bool {
         self.abort.load(Ordering::Acquire)
     }
 
+    /// True once `shutdown()` (or `join`) has been called. Items already
+    /// queued are still processed after that, so a node normally carries on;
+    /// check it only to cut short work that is not worth finishing.
     pub fn is_shutting_down(&self) -> bool {
         self.shutdown.load(Ordering::Acquire)
     }
 }
 
+/// One stage of a pipeline: it takes items of type `Input` and emits items of
+/// type `Output`.
+///
+/// Piper runs a node on one or more worker threads at once, as many as the
+/// scaler gives it. The node value itself is shared by all of them, which is
+/// why the methods take `&self` and the trait needs `Sync`: what is in `self`
+/// is configuration, read by every worker. What one worker changes from item
+/// to item goes in `State`. Each worker has its own, so `process` gets it as
+/// `&mut` and needs no lock.
+///
+/// A worker's life on a node:
+///
+/// - [`Node::init`] once, when the worker is assigned to the node: at start,
+///   and again whenever scaling adds a worker;
+/// - [`Node::process`] for each item the worker takes from the node's input
+///   link;
+/// - [`Node::cleanup`] once, when the worker leaves the node gracefully.
+///
+/// [`node`] gives a `Node` a name and makes the [`NodeSpec`] a graph takes;
+/// [`inline_node`] builds one from closures instead of an `impl`. A `Node` can
+/// also be passed to `add_node` directly, and is then named after its type.
+///
+/// An `Err` from any method stops the whole pipeline, and [`Piper::join`]
+/// returns it. A panic in any method is caught and does the same, as
+/// [`PiperError::NodePanicked`].
 pub trait Node: Send + Sync + 'static {
+    /// The items the node takes from its input link.
     type Input: Send + 'static;
+    /// The items the node emits. A `process` call may emit any number of them,
+    /// but all of this one type.
     type Output: Send + 'static;
+    /// The error the node's methods return. It must be the pipeline's error
+    /// type: the `E` of `PipelineGraphBuilder<In, E>`, shared by every node of
+    /// the graph.
     type Error: Debug + Display + Send + 'static;
+    /// What one worker keeps between items: scratch buffers, counters, an open
+    /// connection. There is one per worker, made by [`Node::init`]; use `()`
+    /// when the node needs none. It ends with its worker unless it is merged
+    /// ([`node_with_state_merge`]) or returned (`finish_with_state`).
     type State: Send + 'static;
 
+    /// Makes the state for one worker.
+    ///
+    /// It runs on the worker's own thread, once each time a worker is assigned
+    /// to the node: for every starting worker when the pipeline starts, and
+    /// again each time scaling adds a worker. A node with several workers
+    /// therefore has several states, and a worker added later starts from a
+    /// fresh one, not from a copy.
+    ///
+    /// [`Piper::start`] does not wait for it. An `Err` from here
+    /// ([`PiperError::UserInit`]) or a panic stops the pipeline and is
+    /// returned by [`Piper::join`], not by `start`. An [`ordered_node`] is the
+    /// exception: it has one state for all its workers, made by one call
+    /// inside `start`.
+    ///
+    /// Not every state made here reaches [`Node::cleanup`]: see there for when
+    /// it is called.
     fn init(&self) -> std::result::Result<Self::State, Self::Error>;
 
+    /// Handles one input.
+    ///
+    /// It runs on a worker thread, once per item, with that worker's state.
+    /// Emit outputs with `ctx.emit(..)`: none, one or many. One worker
+    /// processes its items one at a time, but the node's workers call this at
+    /// the same time, each with its own state and in no fixed order between
+    /// them, so outputs do not come out in input order (epoch mode restores
+    /// it).
+    ///
+    /// Returning `Err` stops the pipeline, and [`Piper::join`] returns it as
+    /// [`PiperError::UserProcess`], unless the node has an error policy
+    /// (feature `error-policy`) that skips the item. A panic is caught and
+    /// stops the pipeline as [`PiperError::NodePanicked`]. An abort does not
+    /// interrupt the call: a long one should check `ctx.is_aborting()`.
+    ///
+    /// The wall-clock time spent in here is what telemetry reports as the
+    /// node's service time and computing time, and what the scalers size the
+    /// node from.
     fn process(
         &self,
         state: &mut Self::State,
@@ -1067,6 +2341,32 @@ pub trait Node: Send + Sync + 'static {
         ctx: &mut NodeContext<Self::Output, Self::Error>,
     ) -> std::result::Result<(), Self::Error>;
 
+    /// Takes over a worker's state when the worker leaves the node gracefully.
+    /// The default does nothing. It runs on the worker's thread, except for an
+    /// [`ordered_node`] and for a retirement overtaken by shutdown, where the
+    /// supervisor's thread calls it. An `Err` stops the pipeline with
+    /// [`PiperError::UserCleanup`].
+    ///
+    /// It is called:
+    ///
+    /// - at a graceful end: after `shutdown()`, when the worker's input has
+    ///   ended and it has finished the items that were queued;
+    /// - when scaling retires the worker while the pipeline runs, if the node
+    ///   has no state merge.
+    ///
+    /// It is not called, and the state is dropped or handed on instead:
+    ///
+    /// - after an abort or a failure: workers stop without cleaning up, and
+    ///   their states are dropped;
+    /// - when the node was built with [`node_with_state_merge`] and scaling
+    ///   retires the worker: the state is merged into another worker's;
+    /// - at a graceful end of the last node of a graph finished with
+    ///   `finish_with_state` or `finish_with_merged_state`: the state is
+    ///   returned by `join` instead.
+    ///
+    /// So do not rely on `cleanup` alone for something that must happen on
+    /// every path (use `Drop` on the state for that). An [`ordered_node`] has
+    /// one state, cleaned up once after the pipeline has drained.
     fn cleanup(&self, _state: Self::State) -> std::result::Result<(), Self::Error> {
         Ok(())
     }
@@ -1244,7 +2544,12 @@ where
         stage.process(state, input, ctx)
     })) {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => return Err(NodeFailure::Process(error)),
+        Ok(Err(error)) => {
+            // An error policy may skip this item: nothing it set up for the
+            // item may leak into the next one.
+            ctx.failure = None;
+            return Err(NodeFailure::Process(error, epoch));
+        }
         Err(payload) => {
             return Err(NodeFailure::Panic {
                 message: panic_payload_to_string(payload),
@@ -1451,6 +2756,27 @@ struct ThreadPolicyHints {
     scale_policy: Option<NodeScalePolicy>,
 }
 
+/// A node ready to be added to a graph: the node itself, its name, how many
+/// threads it may have, and its other options. [`node`], [`inline_node`]
+/// (through a thread setter or `into_node_spec`), [`ordered_node`],
+/// [`keyed_node`], [`node_with_state_merge`], [`anchor`] and [`epoch_join`]
+/// make one; [`PipelineGraphBuilder::add_node`] takes it. Its methods are
+/// builder-style: each takes the spec and returns it.
+///
+/// The name shows in telemetry and error messages, and is what lookups by name
+/// use ([`PiperSnapshot::node`]). Names need not be unique, but a lookup finds
+/// only the first node of a name.
+///
+/// The thread setters decide how the node is scaled (see
+/// [`NodeThreadPolicyKind`]):
+///
+/// - `fixed_threads(n)`: exactly `n` workers, never scaled;
+/// - `scalable_threads(initial, max)`, `max_threads(n)`, `initial_threads(n)`,
+///   `with_scale_policy(..)`, or [`anchor`]: scalable within a maximum;
+/// - none of them: an implicit support node, which starts with one worker and,
+///   depending on the scaler, is grown only to keep work moving (anchor
+///   scaling), is sized like any other node (flow scaling), or stays at one
+///   worker (fixed mode).
 pub struct NodeSpec<In, Out, E>
 where
     In: Send + 'static,
@@ -1459,11 +2785,25 @@ where
 {
     name: String,
     stage: Arc<dyn DynNode<E>>,
+    /// The same stage in its two forms over batches, for a stage that is a
+    /// function of one item ([`map_stage`]): as a node from `Batch<In>` to
+    /// `Batch<Out>`, and as one from `Batch<In>` to single `Out`s. A
+    /// described pipeline sends its items in batches through its leading
+    /// stages that have them; the last of those runs in the second form.
+    batched: Option<(Arc<dyn DynNode<E>>, Arc<dyn DynNode<E>>)>,
     output_acquire_builder: Option<Arc<dyn OutputAcquireBuilder + Send + Sync>>,
     is_anchor: bool,
     thread_hints: ThreadPolicyHints,
     options: NodeOptions,
     _marker: PhantomData<fn(In) -> Out>,
+}
+
+/// Items as a described pipeline that batches sends them: one, or several in
+/// input order. One item travels without a `Vec`, so a pipeline that could
+/// batch and does not pays for no allocation.
+pub(crate) enum Batch<T> {
+    One(T),
+    Many(Vec<T>),
 }
 
 /// Per-node options that are not thread policy.
@@ -1476,6 +2816,10 @@ struct NodeOptions {
     partition: Option<PartitionFn>,
     /// What one item's worth of work needs of each budget, as declared.
     requires: Vec<(Budget, u64)>,
+    #[cfg(feature = "error-policy")]
+    on_error: error_policy::OnError,
+    #[cfg(feature = "error-policy")]
+    error_limit: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -1504,6 +2848,10 @@ impl Default for NodeOptions {
             commutative: false,
             partition: None,
             requires: Vec::new(),
+            #[cfg(feature = "error-policy")]
+            on_error: error_policy::OnError::Stop,
+            #[cfg(feature = "error-policy")]
+            error_limit: None,
         }
     }
 }
@@ -1514,6 +2862,112 @@ where
     Out: Send + 'static,
     E: Debug + Display + Send + 'static,
 {
+    /// Gives the spec the same stage in its two forms over batches: batches
+    /// in and batches out, and batches in and single items out.
+    pub(crate) fn with_batched(
+        mut self,
+        batched: NodeSpec<Batch<In>, Batch<Out>, E>,
+        unbatching: NodeSpec<Batch<In>, Out, E>,
+    ) -> Self {
+        self.batched = Some((batched.stage, unbatching.stage));
+        self
+    }
+
+    /// The stage's two forms over batches, or why it cannot run on batches:
+    /// it is not a function of one item, or a setting on it is counted per
+    /// item (an error policy that skips, a budget need, a free list of
+    /// outputs).
+    fn batch_forms(&self) -> std::result::Result<&(Arc<dyn DynNode<E>>, Arc<dyn DynNode<E>>), &'static str> {
+        let Some(forms) = &self.batched else {
+            return Err("is not a function of one item (`map`, `map_stage`, `map_stage_with`)");
+        };
+        if self.output_acquire_builder.is_some() {
+            return Err("has reusable outputs");
+        }
+        if self.options.fanout != 1 || self.options.partition.is_some() {
+            return Err("emits several outputs per input or is keyed");
+        }
+        if !self.options.requires.is_empty() {
+            return Err("declares a budget need per item");
+        }
+        #[cfg(feature = "error-policy")]
+        if self.options.on_error != error_policy::OnError::Stop || self.options.error_limit.is_some() {
+            return Err("has an error policy that skips single items");
+        }
+        Ok(forms)
+    }
+
+    /// The node as it runs on batches, with this spec's name, thread setters
+    /// and options, or why it cannot ([`NodeSpec::batch_forms`]).
+    pub(crate) fn batched(&self) -> std::result::Result<NodeSpec<Batch<In>, Batch<Out>, E>, &'static str> {
+        let (stage, _) = self.batch_forms()?;
+        Ok(NodeSpec {
+            name: self.name.clone(),
+            stage: Arc::clone(stage),
+            batched: None,
+            output_acquire_builder: None,
+            is_anchor: self.is_anchor,
+            thread_hints: self.thread_hints.clone(),
+            options: self.options.clone(),
+            _marker: PhantomData,
+        })
+    }
+
+    /// The node as it takes batches and emits single items, with this spec's
+    /// name, thread setters and options, or why it cannot
+    /// ([`NodeSpec::batch_forms`]). In epoch mode a batch is one tagged
+    /// input, so the node may emit up to `most` outputs for one.
+    pub(crate) fn unbatching(&self, most: u64) -> std::result::Result<NodeSpec<Batch<In>, Out, E>, &'static str> {
+        let (_, stage) = self.batch_forms()?;
+        let mut options = self.options.clone();
+        options.fanout = most.max(1);
+        Ok(NodeSpec {
+            name: self.name.clone(),
+            stage: Arc::clone(stage),
+            batched: None,
+            output_acquire_builder: None,
+            is_anchor: self.is_anchor,
+            thread_hints: self.thread_hints.clone(),
+            options,
+            _marker: PhantomData,
+        })
+    }
+
+    /// The same spec again, sharing the stage: a described pipeline adds a
+    /// stage to each of the graphs it may start, and starts one.
+    pub(crate) fn duplicate(&self) -> Self {
+        NodeSpec {
+            name: self.name.clone(),
+            stage: Arc::clone(&self.stage),
+            batched: self.batched.clone(),
+            output_acquire_builder: self.output_acquire_builder.clone(),
+            is_anchor: self.is_anchor,
+            thread_hints: self.thread_hints.clone(),
+            options: self.options.clone(),
+            _marker: PhantomData,
+        }
+    }
+
+    /// Whether the stage works by whole epochs (an `ordered_node`, an epoch
+    /// join): what it does depends on where one epoch ends and the next
+    /// begins.
+    pub(crate) fn works_by_epochs(&self) -> bool {
+        self.stage.epoch_hook().is_some()
+    }
+
+    /// Renames the node. The name shows in telemetry and errors, and is part
+    /// of a [`Profile`]'s fingerprint of its graph.
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// Gives the node a free list of output buffers, so that it does not
+    /// allocate one per item. The node's output type must be `BufferLease<T>`.
+    /// `ctx.acquire_output()` then takes a buffer from the list, or calls
+    /// `factory` when the list is empty, and the buffer returns to the list
+    /// when the lease is dropped downstream (see [`BufferLease`]). The list is
+    /// shared by the node's workers, has no bound and never waits.
     pub fn with_reusable_output<T, Factory>(mut self, factory: Factory) -> Self
     where
         Out: BufferLeaseOutput<T>,
@@ -1524,27 +2978,83 @@ where
         self
     }
 
+    /// Makes the node scalable under `policy` instead of the default
+    /// [`NodeScalePolicy`]. Thread counts given with `scalable_threads`,
+    /// `max_threads` or `initial_threads` replace the policy's, whichever is
+    /// called first, and `fixed_threads` overrides the policy altogether.
     pub fn with_scale_policy(mut self, policy: NodeScalePolicy) -> Self {
         self.thread_hints.scale_policy = Some(policy);
         self
     }
 
+    /// Makes the node scalable: it starts with `initial_threads` workers, and
+    /// the scaler may then run it on anything from 1 to `max_threads`. The
+    /// first number is where the node starts, not a minimum. 0 for
+    /// `max_threads` means the machine's available parallelism; 0 for
+    /// `initial_threads` means half of the maximum, rounded up; an initial
+    /// count above the maximum is lowered to it.
+    ///
+    /// Anchor scaling (the default) grows the node while its backlog is above
+    /// the policy's `target_queue_seconds` or its input link is growing, and
+    /// shrinks it when it is under-used. Flow scaling sizes it from its
+    /// measured cost, within the same maximum. In fixed mode it runs
+    /// `initial_threads` workers throughout.
+    ///
+    /// A node with no thread setter at all is not scalable in this sense: it
+    /// is an implicit support node
+    /// ([`NodeThreadPolicyKind::ImplicitSupport`]).
     pub fn scalable_threads(mut self, initial_threads: usize, max_threads: usize) -> Self {
         self.thread_hints.initial_threads = Some(initial_threads);
         self.thread_hints.max_threads = Some(max_threads);
         self
     }
 
+    /// Makes the node scalable with at most `max_threads` workers (0 means the
+    /// machine's available parallelism).
+    ///
+    /// It sets only the maximum. The starting count stays the policy's
+    /// `initial_threads`, by default half the machine's available parallelism
+    /// rounded up, lowered to the maximum if it is above it. So
+    /// `.max_threads(4)` on a 16-core machine starts with 4 workers, not 1;
+    /// `scalable_threads(1, 4)` starts with one. In fixed mode the node runs
+    /// that starting count throughout.
+    ///
+    /// Without this or another thread setter the node is an implicit support
+    /// node ([`NodeThreadPolicyKind::ImplicitSupport`]), whose only maximum is
+    /// the pipeline's worker cap.
     pub fn max_threads(mut self, max_threads: usize) -> Self {
         self.thread_hints.max_threads = Some(max_threads);
         self
     }
 
+    /// Makes the node scalable, starting with `initial_threads` workers (0
+    /// means half of the maximum, rounded up).
+    ///
+    /// It sets only the starting count. The maximum stays the policy's
+    /// `max_threads`, by default the machine's available parallelism, and a
+    /// starting count above it is lowered to it. In fixed mode the node runs
+    /// the starting count throughout.
+    ///
+    /// Without this or another thread setter the node is an implicit support
+    /// node ([`NodeThreadPolicyKind::ImplicitSupport`]), which starts with one
+    /// worker.
     pub fn initial_threads(mut self, initial_threads: usize) -> Self {
         self.thread_hints.initial_threads = Some(initial_threads);
         self
     }
 
+    /// Runs the node on exactly `fixed_threads` workers for the whole run. No
+    /// scaler changes the count (only run-time limits set through the
+    /// `control` feature can), and this setter wins over every other thread
+    /// setter on the same spec, in whatever order they are called.
+    /// `fixed_threads(1)` is the way to keep a node from running on two
+    /// threads at once. 0 makes [`Piper::start`] fail with
+    /// [`PiperError::InvalidThreadCount`].
+    ///
+    /// Without this or another thread setter the node is an implicit support
+    /// node ([`NodeThreadPolicyKind::ImplicitSupport`]), which is not fixed:
+    /// outside fixed mode the scaler may give it more than its one starting
+    /// worker.
     pub fn fixed_threads(mut self, fixed_threads: usize) -> Self {
         self.thread_hints.fixed_threads = Some(fixed_threads);
         self
@@ -1574,6 +3084,9 @@ where
 
     /// Epoch mode, ordered nodes: items within an epoch may be applied in
     /// arrival order (epochs are still applied in increasing order).
+    ///
+    /// Epoch mode, keyed nodes: the node's results do not depend on the
+    /// order a key's items arrive in, so it may be fed by several workers.
     pub fn commutative(mut self) -> Self {
         self.options.commutative = true;
         self
@@ -1584,6 +3097,23 @@ where
     /// start if the budget, or one above it, is smaller than that.
     pub fn requires(mut self, budget: &Budget, bytes: u64) -> Self {
         self.options.requires.push((budget.clone(), bytes));
+        self
+    }
+
+    /// What to do when `process` returns an error (feature `error-policy`):
+    /// stop the pipeline (the default), skip the item, or skip it and report
+    /// the error on [`Piper::errors`].
+    #[cfg(feature = "error-policy")]
+    pub fn on_error(mut self, policy: error_policy::OnError) -> Self {
+        self.options.on_error = policy;
+        self
+    }
+
+    /// With `on_error(Skip | Report)`: the error after the first `limit`
+    /// skipped ones stops the pipeline (feature `error-policy`).
+    #[cfg(feature = "error-policy")]
+    pub fn error_limit(mut self, limit: u64) -> Self {
+        self.options.error_limit = Some(limit);
         self
     }
 }
@@ -1607,6 +3137,7 @@ where
             stats: Arc::new(keyed::KeyStats::default()),
         }),
         output_acquire_builder: None,
+        batched: None,
         is_anchor: false,
         thread_hints: ThreadPolicyHints::default(),
         options,
@@ -1614,17 +3145,30 @@ where
     }
 }
 
+/// Marks an output type that is a `BufferLease<T>`. It is the bound that ties
+/// a node's output type to the buffer type its `with_reusable_output` factory
+/// makes. [`BufferLease`] is its only implementation, and it is not meant to
+/// be implemented elsewhere.
 pub trait BufferLeaseOutput<T> {}
 
 impl<T> BufferLeaseOutput<T> for BufferLease<T> where T: Recycle + Send + 'static {}
 
+/// Anything `add_node` accepts as a node: a [`NodeSpec`] (which converts to
+/// itself), any [`Node`] value (named after its type, without the module
+/// path), and the [`InlineNodeBuilder`] that [`inline_node`] returns. `E` is
+/// the pipeline's error type.
 pub trait IntoNodeSpec<E>
 where
     E: Debug + Display + Send + 'static,
 {
+    /// The items the resulting node takes: the type of the link it reads.
     type Input: Send + 'static;
+    /// The items the resulting node emits: the type of the link it writes.
     type Output: Send + 'static;
 
+    /// Converts into a [`NodeSpec`] with no thread setter and default options.
+    /// Call it to reach the `NodeSpec` setters that the value does not offer
+    /// itself, as in `inline_node(..).into_node_spec().core_affinity([0])`.
     fn into_node_spec(self) -> NodeSpec<Self::Input, Self::Output, E>;
 }
 
@@ -1654,7 +3198,12 @@ where
     }
 }
 
+/// Lets a [`Node`] be given reusable outputs without naming it first.
+/// Implemented for every `Node`.
 pub trait NodeExt: Node + Sized {
+    /// `self.with_reusable_output(factory)` is `node(name,
+    /// self).with_reusable_output(factory)` with the node named after its
+    /// type. See [`NodeSpec::with_reusable_output`].
     fn with_reusable_output<T, Factory>(
         self,
         factory: Factory,
@@ -1670,6 +3219,20 @@ pub trait NodeExt: Node + Sized {
 
 impl<S> NodeExt for S where S: Node {}
 
+/// Gives a [`Node`] a name and makes its [`NodeSpec`]: the usual way to put a
+/// hand-written node in a graph.
+///
+/// Each worker of the node has its own state, made by [`Node::init`], and that
+/// state ends with its worker ([`Node::cleanup`]). The name shows in telemetry
+/// and errors. The spec has no thread setter yet, which makes it an implicit
+/// support node ([`NodeThreadPolicyKind::ImplicitSupport`]); chain
+/// `.scalable_threads(..)`, `.fixed_threads(..)` or another setter to choose
+/// otherwise.
+///
+/// The other constructors change what happens to state:
+/// [`node_with_state_merge`] keeps the state of a worker retired by scaling,
+/// [`ordered_node`] has one state shared by all workers, and [`keyed_node`]
+/// has a state per key. [`inline_node`] builds a node from closures.
 pub fn node<S>(name: impl Into<String>, stage_impl: S) -> NodeSpec<S::Input, S::Output, S::Error>
 where
     S: Node,
@@ -1678,6 +3241,7 @@ where
         name: name.into(),
         stage: Arc::new(NodeAdapter { stage: stage_impl }),
         output_acquire_builder: None,
+        batched: None,
         is_anchor: false,
         thread_hints: ThreadPolicyHints::default(),
         options: NodeOptions::default(),
@@ -1701,6 +3265,7 @@ where
         }),
         name,
         output_acquire_builder: None,
+        batched: None,
         is_anchor: false,
         thread_hints: ThreadPolicyHints::default(),
         options: NodeOptions::default(),
@@ -1743,6 +3308,7 @@ where
         }),
         name,
         output_acquire_builder: None,
+        batched: None,
         is_anchor: false,
         thread_hints: ThreadPolicyHints::default(),
         options: NodeOptions::default(),
@@ -1750,6 +3316,24 @@ where
     }
 }
 
+/// Like [`node`], with a function that folds one worker's state into
+/// another's, for states that can be added up: counters, histograms, sets.
+///
+/// When scaling retires a worker of this node, the worker's state is not
+/// passed to [`Node::cleanup`]. It is handed to a worker that stays, which
+/// calls `merge(into, from)` on its own thread between two items, with its own
+/// state as `into`. With plain [`node`] a retired worker's state goes to
+/// `cleanup` and is gone.
+///
+/// `finish_with_merged_state` and [`PiperWithState::join_merged`] need the
+/// last node of the graph to be built this way: `join_merged` uses the same
+/// function to fold the states of the workers that remained into one.
+///
+/// Which state is merged into which is up to the scaler, so write a merge
+/// whose result does not depend on it. An `Err` from `merge` stops the
+/// pipeline with [`PiperError::UserMerge`]. At a graceful end, each remaining
+/// worker's state still goes to `cleanup` unless the graph returns it; after
+/// an abort or a failure neither `merge` nor `cleanup` is called.
 pub fn node_with_state_merge<S, Merge>(
     name: impl Into<String>,
     stage_impl: S,
@@ -1769,6 +3353,7 @@ where
             merge,
         }),
         output_acquire_builder: None,
+        batched: None,
         is_anchor: false,
         thread_hints: ThreadPolicyHints::default(),
         options: NodeOptions::default(),
@@ -1776,6 +3361,27 @@ where
     }
 }
 
+/// Marks a node as an anchor for anchor scaling (the default scaler): a known
+/// bottleneck that the nodes around it are scaled to keep fed. It takes
+/// anything `add_node` takes and returns a [`NodeSpec`], so setters can
+/// follow: `anchor(node("resize", Resize)).scalable_threads(1, 16)`.
+///
+/// Under anchor scaling the marker does this:
+///
+/// - the node is scalable even with no thread setter, under the default
+///   [`NodeScalePolicy`] (it starts with half the machine's available
+///   parallelism and may use all of it);
+/// - when the anchor is busy and its input queue runs dry, a node that writes
+///   to its input link is given a worker (nodes with `fixed_threads`
+///   excepted);
+/// - when the pipeline is at its worker cap and a support node needs a worker,
+///   one is taken from an anchor that has more than one;
+/// - the node is listed in [`PiperSnapshot::anchors`].
+///
+/// Under flow scaling the marker changes nothing about scaling: a bare anchor
+/// is sized like any other node. In fixed mode a bare anchor runs the default
+/// policy's starting count (half the available parallelism, rounded up), not
+/// one worker.
 pub fn anchor<S, E>(node_like: S) -> NodeSpec<S::Input, S::Output, E>
 where
     S: IntoNodeSpec<E>,
@@ -1794,6 +3400,11 @@ fn default_node_name<S>() -> String {
         .to_string()
 }
 
+/// A node made from closures by [`inline_node`], before it becomes a
+/// [`NodeSpec`]. Pass it to `add_node` as it is, add a cleanup with
+/// [`InlineNodeBuilder::with_cleanup`], or call a thread setter or
+/// `into_node_spec()` to get a `NodeSpec`. The setters here are shortcuts that
+/// return a `NodeSpec`, so `with_cleanup` has to come before them.
 pub struct InlineNodeBuilder<Init, Process, Cleanup, State, In, Out, E>
 where
     Init: Fn() -> std::result::Result<State, E> + Send + Sync + 'static,
@@ -1828,6 +3439,11 @@ where
     Out: Send + 'static,
     E: Debug + Display + Send + 'static,
 {
+    /// Sets the closure that does the job of [`Node::cleanup`]: it takes a
+    /// worker's state when the worker leaves the node gracefully, under the
+    /// same rules (not after an abort or a failure, and not for a state that
+    /// is merged or returned). Without it, the state is dropped. It returns
+    /// the builder, so call it before any thread setter.
     pub fn with_cleanup<NextCleanup>(
         self,
         cleanup: NextCleanup,
@@ -1844,6 +3460,8 @@ where
         }
     }
 
+    /// Shortcut for `.into_node_spec().with_reusable_output(factory)`. See
+    /// [`NodeSpec::with_reusable_output`].
     pub fn with_reusable_output<T, Factory>(self, factory: Factory) -> NodeSpec<In, Out, E>
     where
         Out: BufferLeaseOutput<T>,
@@ -1851,6 +3469,33 @@ where
         Factory: Fn() -> T + Send + Sync + 'static,
     {
         self.into_node_spec().with_reusable_output(factory)
+    }
+
+    /// Shortcut for `.into_node_spec().scalable_threads(initial, max)`.
+    pub fn scalable_threads(self, initial_threads: usize, max_threads: usize) -> NodeSpec<In, Out, E> {
+        self.into_node_spec().scalable_threads(initial_threads, max_threads)
+    }
+
+    /// Shortcut for `.into_node_spec().fixed_threads(n)`.
+    pub fn fixed_threads(self, fixed_threads: usize) -> NodeSpec<In, Out, E> {
+        self.into_node_spec().fixed_threads(fixed_threads)
+    }
+
+    /// Shortcut for `.into_node_spec().max_threads(n)`.
+    pub fn max_threads(self, max_threads: usize) -> NodeSpec<In, Out, E> {
+        self.into_node_spec().max_threads(max_threads)
+    }
+
+    /// Shortcut for `.into_node_spec().requires(budget, bytes)`.
+    pub fn requires(self, budget: &Budget, bytes: u64) -> NodeSpec<In, Out, E> {
+        self.into_node_spec().requires(budget, bytes)
+    }
+
+    /// Shortcut for `.into_node_spec().on_error(policy)` (feature
+    /// `error-policy`).
+    #[cfg(feature = "error-policy")]
+    pub fn on_error(self, policy: error_policy::OnError) -> NodeSpec<In, Out, E> {
+        self.into_node_spec().on_error(policy)
     }
 }
 
@@ -1888,6 +3533,25 @@ fn default_inline_cleanup<State, E>(_state: State) -> std::result::Result<(), E>
     Ok(())
 }
 
+/// Makes a node from two closures instead of an `impl Node`.
+///
+/// - `init` makes one worker's state, as [`Node::init`] does: once per worker,
+///   on the worker's thread.
+/// - `process(&mut state, input, ctx)` handles one item, as [`Node::process`]
+///   does, and emits outputs with `ctx.emit(..)`.
+///
+/// Both closures are shared by all the node's workers (hence `Fn + Send +
+/// Sync`), so what a worker changes belongs in the state. A node with no state
+/// returns `Ok(())` from `init` and takes `_: &mut ()`.
+///
+/// Write the types of the closure's parameters out, as in `|_: &mut (), x:
+/// u64, ctx: &mut NodeContext<String, MyError>|`: they are what fixes the
+/// node's input, output and error types.
+///
+/// The result is an [`InlineNodeBuilder`]. `add_node` takes it directly;
+/// `.with_cleanup(..)` adds a cleanup; a thread setter such as
+/// `.scalable_threads(1, 4)`, or `.into_node_spec()`, turns it into a
+/// [`NodeSpec`].
 pub fn inline_node<Init, Process, State, In, Out, E>(
     name: impl Into<String>,
     init: Init,
@@ -1959,7 +3623,8 @@ where
 #[derive(Debug)]
 enum NodeFailure<E> {
     Init(E),
-    Process(E),
+    /// The error and the epoch of the item (in epoch mode).
+    Process(E, #[cfg_attr(not(feature = "error-policy"), allow(dead_code))] Option<u64>),
     Cleanup(E),
     Merge(E),
     Internal(String),
@@ -1977,6 +3642,8 @@ enum InternalFailure {
     Internal { message: String },
     Telemetry { message: String },
     External { node: String, error: BoxedAny },
+    ExternalPanic { node: String, message: String },
+    ExternalStuck { node: String, message: String },
     /// A failure in code run outside the worker loop (epoch hooks); `failure`
     /// is a boxed `NodeFailure<E>`.
     Node { node: String, failure: BoxedAny },
@@ -2008,6 +3675,8 @@ impl InternalFailure {
 
 struct UntypedExternalNode {
     name: String,
+    is_input_stage: bool,
+    live: ExternalLive,
     input: LinkReceiver,
     input_stats: LinkCounters,
     output: LinkSender,
@@ -2016,6 +3685,7 @@ struct UntypedExternalNode {
     abort: Arc<AtomicBool>,
     internal_failure: channel::Sender<InternalFailure>,
     output_acquire: Option<DynAcquire>,
+    busy: Arc<AtomicUsize>,
 }
 
 impl UntypedExternalNode {
@@ -2025,17 +3695,14 @@ impl UntypedExternalNode {
         Out: Send + 'static,
         E: Debug + Display + Send + 'static,
     {
-        let output_acquire = match self.output_acquire {
-            Some(acquire) => Some(
-                Arc::downcast::<Arc<AcquireFn<Out>>>(acquire)
+        let output_acquire = self.output_acquire.map(|acquire| Arc::downcast::<Arc<AcquireFn<Out>>>(acquire)
                     .unwrap_or_else(|_| panic!("external node output factory type mismatch"))
                     .as_ref()
-                    .clone(),
-            ),
-            None => None,
-        };
+                    .clone());
         ExternalNode {
             name: self.name,
+            is_input_stage: self.is_input_stage,
+            live: self.live,
             input: self.input,
             input_stats: self.input_stats,
             output: self.output,
@@ -2044,21 +3711,35 @@ impl UntypedExternalNode {
             abort: self.abort,
             internal_failure: self.internal_failure,
             output_acquire,
+            busy: self.busy,
             _marker: PhantomData,
         }
     }
 }
 
+/// Settings for a feeder link (feature `feeder`): a link that uses a queue
+/// from the `feeder` crate in place of a channel. Pass it to
+/// `PipelineGraphBuilder::feeder_link`. The fields are handed to that crate as
+/// they are. The default is 4 scheduler threads and water marks of 16 and 64.
 #[cfg(feature = "feeder")]
 #[derive(Debug, Clone)]
 pub struct FeederLinkConfig {
+    /// Threads the feeder runs for this link to move items from its writers to
+    /// its readers.
     pub scheduler_threads: NonZeroUsize,
+    /// A reader asks the feeder for more items when fewer than this many are
+    /// on their way to it. It must be below `water_high`. Otherwise the feeder
+    /// refuses to make a reader for the link, and [`Piper::start`] panics or
+    /// fails with [`PiperError::Internal`].
     pub water_low: NonZeroUsize,
+    /// How many items a reader's request tops its outstanding items up to.
     pub water_high: NonZeroUsize,
 }
 
 #[cfg(feature = "feeder")]
 impl FeederLinkConfig {
+    /// A config with these three values, in the order of the fields. It does
+    /// not check that `water_low` is below `water_high`.
     pub fn new(
         scheduler_threads: NonZeroUsize,
         water_low: NonZeroUsize,
@@ -2144,7 +3825,49 @@ impl SpecialSender {
     }
 }
 
+impl SpecialSender {
+    fn send_until(
+        &self,
+        message: Message,
+        deadline: Instant,
+    ) -> std::result::Result<(), channel::SendDeadlineError<Message>> {
+        use channel::SendDeadlineError as Fail;
+        let partition = self.router.as_ref().map(|router| router.0.partition(&message));
+        let message = match &self.policy {
+            Some(policy) => match policy.seal_until(message, deadline) {
+                Ok(message) => message,
+                Err((message, true)) => return Err(Fail::Full(message)),
+                Err((message, false)) => return Err(Fail::Closed(message)),
+            },
+            None => message,
+        };
+        // Admitted: the queues behind the gate are unbounded, so delivery
+        // does not wait. It fails only when the link has closed meanwhile,
+        // and then the item (sealed in its envelope) is dropped.
+        let delivered = match (&self.router, partition) {
+            (Some(router), Some(partition)) => router.0.deliver(partition, message),
+            _ => match &self.sender {
+                Some(sender) => sender.send(message).map_err(|_| ()),
+                None => Err(()),
+            },
+        };
+        delivered.map_err(|()| Fail::Closed(Message::new(())))
+    }
+}
+
 impl LinkSender {
+    /// The policy of a link that charges a budget for what it carries.
+    fn charged_policy(&self) -> Option<Arc<weight::LinkPolicy>> {
+        match &self.inner {
+            LinkSenderInner::Special(special) => special
+                .policy
+                .as_ref()
+                .filter(|policy| policy.charges())
+                .cloned(),
+            _ => None,
+        }
+    }
+
     /// Whether a send can be held up by a full link.
     fn can_block(&self) -> bool {
         match &self.inner {
@@ -2157,6 +3880,7 @@ impl LinkSender {
         }
     }
 
+    #[inline]
     fn send(&self, message: Message) -> std::result::Result<(), ()> {
         match &self.inner {
             LinkSenderInner::Standard(sender) => sender.send(message).map_err(|_| ()),
@@ -2166,6 +3890,30 @@ impl LinkSender {
             LinkSenderInner::Special(special) => special.send(message),
             #[cfg(feature = "feeder")]
             LinkSenderInner::Feeder(tx) => tx.send(message).map_err(|_| ()),
+        }
+    }
+
+    /// A send that gives the message back if the link has no room by
+    /// `deadline` (a deadline already past: one try). Unbounded links never
+    /// refuse for lack of room.
+    fn send_until(
+        &self,
+        message: Message,
+        deadline: Instant,
+    ) -> std::result::Result<(), channel::SendDeadlineError<Message>> {
+        match &self.inner {
+            LinkSenderInner::Standard(sender) => sender.send_deadline(message, deadline),
+            LinkSenderInner::Bounded { sender, .. } => sender.send_deadline(message, deadline),
+            LinkSenderInner::Special(special) => special.send_until(message, deadline),
+            #[cfg(feature = "feeder")]
+            LinkSenderInner::Feeder(tx) => tx.send(message).map_err(|error| {
+                channel::SendDeadlineError::Closed(match error {
+                    feeder::SendError::IngressSealed(m)
+                    | feeder::SendError::Cancelled(m)
+                    | feeder::SendError::NoMoreWork(m)
+                    | feeder::SendError::SchedulerStopped(m) => m,
+                })
+            }),
         }
     }
 
@@ -2303,6 +4051,7 @@ impl LinkReceiver {
         self
     }
 
+    #[inline]
     fn recv(&self) -> std::result::Result<Message, LinkRecvError> {
         match &self.inner {
             LinkReceiverInner::Standard(receiver) => {
@@ -2365,6 +4114,7 @@ impl LinkReceiver {
         }
     }
 
+    #[inline]
     fn try_recv(&self) -> std::result::Result<Message, LinkTryRecvError> {
         match &self.inner {
             LinkReceiverInner::Standard(receiver) => match receiver.try_recv() {
@@ -2566,6 +4316,25 @@ impl Link {
             .as_ref()
             .map(|policy| (policy.gate.bytes(), policy.gate.peak_bytes()))
             .unwrap_or((0, 0))
+    }
+
+    fn is_feeder(&self) -> bool {
+        #[cfg(feature = "feeder")]
+        if matches!(self.kind, LinkKind::Feeder { .. }) {
+            return true;
+        }
+        false
+    }
+
+    /// Whether the supervisor still holds a sender a new worker can clone.
+    fn can_send(&self) -> bool {
+        match &self.kind {
+            LinkKind::Standard { sender, .. } | LinkKind::Bounded { sender, .. } => {
+                sender.is_some()
+            }
+            #[cfg(feature = "feeder")]
+            LinkKind::Feeder { .. } => false,
+        }
     }
 
     fn close(&mut self) {
@@ -2783,9 +4552,23 @@ impl LinkCounters {
     }
 }
 
+/// Settings for a weighted branch
+/// ([`PipelineGraphBuilder::add_single_thread_weighted_branch`]).
+///
+/// The branch gives each of its two outputs a virtual capacity: the rate at
+/// which that output's queue is drained (smoothed) times
+/// `target_queue_seconds`, at least one item. An item goes to the output whose
+/// queue is the smaller share of its capacity, and the two alternate when they
+/// are level.
 #[derive(Clone, Copy, Debug)]
 pub struct SingleThreadWeightedBranchConfig {
+    /// How many seconds of an output's drain rate count as a full queue.
+    /// Default 4.0. It must be positive and finite, or [`Piper::start`] fails
+    /// with [`PiperError::InvalidWeightedBranchConfig`].
     pub target_queue_seconds: f64,
+    /// The half-life of the smoothing applied to each output's drain rate and
+    /// queue length. Default 1 s. It must be above zero, or [`Piper::start`]
+    /// fails with [`PiperError::InvalidWeightedBranchConfig`].
     pub ewma_half_life: Duration,
 }
 
@@ -2798,14 +4581,29 @@ impl Default for SingleThreadWeightedBranchConfig {
     }
 }
 
+/// The two output links of a weighted branch, returned by
+/// [`PipelineGraphBuilder::add_single_thread_weighted_branch`]. Attach one
+/// alternative to each, for example an external GPU node to one and scalable
+/// CPU workers to the other. The two are treated alike: only the names differ.
 pub struct WeightedBranchLinks<T>
 where
     T: Send + 'static,
 {
+    /// The branch's first output link.
     pub left: GraphLink<T>,
+    /// The branch's second output link.
     pub right: GraphLink<T>,
 }
 
+/// A handle to one link of a graph being built. A link is a queue of items of
+/// type `T` between nodes; the handle is `Copy`.
+/// [`PipelineGraphBuilder::input`], [`PipelineGraphBuilder::link`] and
+/// [`PipelineGraphBuilder::add_node`] return one.
+///
+/// Nodes that are given the same link as input share its items: each item goes
+/// to one of them. Nodes that are given the same link as output all write into
+/// it. The handle is only a typed index, so one used with a builder other than
+/// the one that made it is not caught at compile time.
 pub struct GraphLink<T>
 where
     T: Send + 'static,
@@ -2829,11 +4627,20 @@ impl<T> GraphLink<T>
 where
     T: Send + 'static,
 {
+    /// The link's number in its graph: 0 is the pipeline input, and the others
+    /// are numbered in the order they were made. It is the index into
+    /// [`PiperSnapshot::links`] and the `N` of the `linkN_` columns of the CSV
+    /// telemetry log.
     pub fn index(self) -> usize {
         self.index
     }
 }
 
+/// A finished description of a pipeline, made by
+/// [`PipelineGraphBuilder::finish`] and taken by [`Piper::start`]. `In` is
+/// what the pipeline is sent, `Out` what it gives back, `E` its nodes' error
+/// type. It is only a description: nothing runs, and nothing has been checked,
+/// until `start`.
 pub struct PipelineGraph<In, Out, E = String>
 where
     In: Send + 'static,
@@ -2858,8 +4665,15 @@ struct GraphExtras {
     bounded_links: Vec<(usize, usize)>,
     fixed_mode: bool,
     flow_scaling: bool,
+    /// Flow scaling keeps to its threads' share of a busy machine
+    /// (`fair_share`).
+    fair_share: bool,
     epochs: bool,
     epoch_window: Option<usize>,
+    /// A profile to start from (`seed_profile`).
+    seed_profile: Option<profile::Profile>,
+    /// Epoch senders the pipeline takes (`epoch_sources`); `None` is one.
+    epoch_sources: Option<usize>,
     /// `(from_link, zip_link, input index)`: the producer of `from_link`
     /// writes into `zip_link` as producer `input index`.
     zip_aliases: Vec<(usize, usize, u32)>,
@@ -2872,6 +4686,11 @@ struct GraphExtras {
     deadlock_timeout: Option<Duration>,
 }
 
+/// A finished description of a pipeline that returns its last node's state at
+/// the end. [`PipelineGraphBuilder::finish_with_state`] makes one with `MERGE
+/// = false` and [`PipelineGraphBuilder::finish_with_merged_state`] one with
+/// `MERGE = true`; [`PiperWithState::start`] takes it. `State` has to be the
+/// last node's [`Node::State`], which is not checked at compile time.
 pub struct PipelineGraphWithState<In, Out, State, E = String, const MERGE: bool = false>
 where
     In: Send + 'static,
@@ -2888,6 +4707,28 @@ struct StateReturnConfig {
     require_merge: bool,
 }
 
+/// Builds the graph of a pipeline: links joined by nodes. `In` is the type of
+/// the items sent into the pipeline, and `E` the error type every node of the
+/// graph shares.
+///
+/// - A link ([`GraphLink`]) is a queue of items of one type. [`Self::input`]
+///   is the link the pipeline's senders write to.
+/// - A node reads one link and writes one link. [`Self::add_node`] makes a new
+///   link for the node's output and returns it, so chaining calls builds a
+///   line of stages.
+/// - A fork is several nodes reading the same link. They share the work: each
+///   item goes to exactly one of them, whichever takes it first. A link does
+///   not broadcast, and it cannot route by content.
+/// - A join is several nodes writing to the same link: make it with
+///   [`Self::link`] and pass it to [`Self::add_node_to`] for each of them.
+/// - [`Self::finish`] names the link whose items the pipeline's receivers get.
+///
+/// The graph must have no cycles. Links are unbounded unless bounded here
+/// ([`Self::bounded_link`], [`Self::byte_bounded_link`],
+/// [`Self::charge_link`]). The scaler is anchor scaling unless
+/// [`Self::flow_scaling`] or [`Self::fixed_mode`] is called. Nothing is
+/// checked while building: [`Piper::start`] validates the whole graph and
+/// reports what is wrong as [`PiperError::InvalidGraph`].
 pub struct PipelineGraphBuilder<In, E = String>
 where
     In: Send + 'static,
@@ -2907,6 +4748,9 @@ where
     In: Send + 'static,
     E: Debug + Display + Send + 'static,
 {
+    /// An empty graph: just the input link, with anchor scaling, unbounded
+    /// links and no epoch mode. The type parameters usually have to be written
+    /// out, as in `PipelineGraphBuilder::<u64, String>::new()`.
     pub fn new() -> Self {
         Self {
             link_count: 1,
@@ -2919,6 +4763,10 @@ where
         }
     }
 
+    /// The pipeline's input link: what [`PiperSender::send`] writes to. Pass
+    /// it to [`Self::add_node`] for the first node; several nodes may read it
+    /// and then share its items. It is unbounded unless bounded, as with
+    /// `builder.bounded_link(builder.input(), 64)`.
     pub fn input(&self) -> GraphLink<In> {
         GraphLink {
             index: 0,
@@ -2926,6 +4774,10 @@ where
         }
     }
 
+    /// Makes a new link with no node attached yet, for forks and joins: pass
+    /// it to [`Self::add_node_to`] as the output of each node that writes to
+    /// it, and to `add_node` as the input of each node that reads it. `T` is
+    /// the type of its items.
     pub fn link<T>(&mut self) -> GraphLink<T>
     where
         T: Send + 'static,
@@ -2938,6 +4790,17 @@ where
         }
     }
 
+    /// Adds a node that reads `input`, makes a new link for its output, and
+    /// returns that link.
+    ///
+    /// `stage_like` is anything [`IntoNodeSpec`] covers: a [`NodeSpec`], a
+    /// [`Node`] value, or what [`inline_node`] returns. The node's input type
+    /// must be the link's type, which the compiler checks. Calling this twice
+    /// with the same `input` makes a fork: the two nodes share the link's
+    /// items, each item going to one of them.
+    ///
+    /// Pass the returned link to the next `add_node`, or to [`Self::finish`]
+    /// as the pipeline's output.
     pub fn add_node<S>(
         &mut self,
         input: GraphLink<S::Input>,
@@ -2951,6 +4814,10 @@ where
         output
     }
 
+    /// Adds a node that reads `input` and writes to an existing link,
+    /// `output`. Use it to join: several nodes given the same `output` all
+    /// write into it, and its readers get their items in the order they
+    /// arrive. See [`Self::add_node`] for the rest.
     pub fn add_node_to<S>(
         &mut self,
         input: GraphLink<S::Input>,
@@ -2975,6 +4842,20 @@ where
         });
     }
 
+    /// Adds a router that splits `input` between two new links by load, and
+    /// returns the two links.
+    ///
+    /// Each item goes to the output whose queue is least full relative to how
+    /// fast it is drained ([`SingleThreadWeightedBranchConfig`]); until both
+    /// outputs have had a queue, items alternate. The items are passed on
+    /// unchanged. A typical use puts an external GPU node on one output and
+    /// scalable CPU workers on the other.
+    ///
+    /// The branch runs on one worker thread of its own and is not scaled. In
+    /// telemetry it is a node named `name` with two output links. The queue
+    /// lengths it compares are the ones the supervisor read at its last
+    /// sample; fixed mode does not sample, so there the branch alternates
+    /// between its outputs. Neither output may be a feeder link.
     pub fn add_single_thread_weighted_branch<T>(
         &mut self,
         input: GraphLink<T>,
@@ -2990,6 +4871,8 @@ where
         WeightedBranchLinks { left, right }
     }
 
+    /// [`Self::add_single_thread_weighted_branch`] with two existing links,
+    /// `left` and `right`, as the outputs.
     pub fn add_single_thread_weighted_branch_to<T>(
         &mut self,
         input: GraphLink<T>,
@@ -3015,6 +4898,15 @@ where
         });
     }
 
+    /// Adds a stage whose loop the caller runs (see [`ExternalNode`]), makes a
+    /// new link for its output, and returns that link with a token.
+    ///
+    /// After the pipeline has started, [`Piper::take_external_node`] exchanges
+    /// the token for the handle the loop uses. Piper starts no workers for the
+    /// stage and does not scale it. `ExtIn` is the type of `input`; `ExtOut`
+    /// usually has to be written out, as in `add_external_node::<Frame,
+    /// Detection>(input, "gpu")`. Epoch mode refuses external nodes when the
+    /// pipeline starts.
     pub fn add_external_node<ExtIn, ExtOut>(
         &mut self,
         input: GraphLink<ExtIn>,
@@ -3029,6 +4921,8 @@ where
         (output, token)
     }
 
+    /// [`Self::add_external_node`] writing to an existing link, `output`.
+    /// Returns the token.
     pub fn add_external_node_to<ExtIn, ExtOut>(
         &mut self,
         input: GraphLink<ExtIn>,
@@ -3060,6 +4954,10 @@ where
         token
     }
 
+    /// [`Self::add_external_node`] with a free list of output buffers, so that
+    /// [`ExternalNode::acquire_output`] works. `ExtOut` must be
+    /// `BufferLease<T>`; `factory` makes a buffer when the list is empty (see
+    /// [`BufferLease`]).
     pub fn add_external_node_with_reusable_output<ExtIn, ExtOut, T, Factory>(
         &mut self,
         input: GraphLink<ExtIn>,
@@ -3078,6 +4976,8 @@ where
         (output, token)
     }
 
+    /// [`Self::add_external_node_with_reusable_output`] writing to an existing
+    /// link, `output`. Returns the token.
     pub fn add_external_node_to_with_reusable_output<ExtIn, ExtOut, T, Factory>(
         &mut self,
         input: GraphLink<ExtIn>,
@@ -3112,6 +5012,20 @@ where
         token
     }
 
+    /// Makes `link` a feeder link (feature `feeder`): it uses a queue from the
+    /// `feeder` crate, set up by `config`, in place of a channel. Calling it
+    /// again for the same link replaces the config.
+    ///
+    /// A feeder link cannot also be bounded, weighted, byte-bounded or
+    /// charged, cannot feed a keyed node, cannot be an output of a weighted
+    /// branch, and cannot be used in epoch mode: [`Piper::start`] refuses
+    /// each. Telemetry cannot read its length, so `LinkSnapshot::len` is 0 for
+    /// it.
+    ///
+    /// At `shutdown()`, a graph with a feeder link closes all its links at
+    /// once, and a reader of a feeder link stops the first time it finds the
+    /// link empty. Items still on their way can therefore be left unprocessed
+    /// while `join` returns `Ok`.
     #[cfg(feature = "feeder")]
     pub fn feeder_link<T>(&mut self, link: GraphLink<T>, config: FeederLinkConfig)
     where
@@ -3143,7 +5057,7 @@ where
         T: Send + 'static,
     {
         let erased: weight::WeighFn = Arc::new(move |message: &Message| {
-            message.downcast_ref::<T>().map(&weigh).unwrap_or(0)
+            epoch::peek::<T>(message).map(&weigh).unwrap_or(0)
         });
         self.extras.link_weights.retain(|(index, _)| *index != link.index);
         self.extras.link_weights.push((link.index, LinkWeigh(erased)));
@@ -3253,20 +5167,25 @@ where
 
     /// Fixed mode: no auto-scaling, no parked spare workers, and no periodic
     /// sampling; the supervisor only wakes for worker events and shutdown.
-    /// Every node runs its starting worker count (`fixed_threads(n)`,
-    /// `scalable_threads(initial, _)`'s initial, or 1).
+    /// Every node runs its starting worker count: `fixed_threads(n)`,
+    /// the initial count of `scalable_threads(initial, _)` or
+    /// `initial_threads(n)`, half the machine's cores (at most the maximum)
+    /// for a node given only `max_threads(n)` or marked `anchor`, and 1 for
+    /// a node with no thread setter.
     pub fn fixed_mode(&mut self) -> &mut Self {
         self.extras.fixed_mode = true;
         self
     }
 
-    /// Flow scaling (experimental, opt-in): no anchors are needed. Every node
+    /// Flow scaling (opt-in; the scaler to start with): no anchors are needed. Every node
     /// without `fixed_threads` scales, and worker counts for the whole graph
     /// are worked out together from each node's measured rate per worker and
     /// outputs per input. The budget is processor time (one core's worth per
     /// core), so a node that mostly waits can be given many threads; the
     /// worker cap (`PiperConfig::global_worker_cap`, by default 16 per core
-    /// in this mode) is only a safety limit.
+    /// in this mode) is only a safety limit. Beside other work on the
+    /// machine the budget grows, so that the pipeline takes more than its
+    /// threads' share; [`Self::fair_share`] says how and turns it off.
     ///
     /// `fixed_threads`, `max_threads` and `initial_threads` are kept. An
     /// `anchor(..)` marker has no effect in this mode. Processor time is
@@ -3277,6 +5196,50 @@ where
         self
     }
 
+    /// Under flow scaling, keeps the pipeline to its threads' share of a
+    /// busy machine.
+    ///
+    /// Flow scaling budgets one core's worth of processor time per core.
+    /// When other work is running, the pipeline's threads get only their
+    /// share of the cores, and by default flow scaling then asks for more
+    /// threads, because more threads get a larger share: it multiplies the
+    /// budget by how far short of a processor each its computing workers
+    /// fall (at most fourfold), tries that for about half a second, and
+    /// keeps it only if the pipeline then processes at least 5 % more. It
+    /// goes back when the workers get their processors again. What it gains
+    /// it takes from the other work.
+    ///
+    /// Call this when that other work matters more than the pipeline: your
+    /// own threads in the same process (a device thread, a renderer, a
+    /// second pipeline), or a machine shared with other people. It has no
+    /// effect outside flow scaling.
+    pub fn fair_share(&mut self) -> &mut Self {
+        self.extras.fair_share = true;
+        self
+    }
+
+    /// Starts the pipeline from a profile of an earlier run of the same
+    /// graph ([`Piper::profile`]), under flow scaling. Each node begins with
+    /// the time per item, the processor time and the outputs per input the
+    /// profile recorded, in place of no measurements at all. Worker counts
+    /// are still planned from the work that arrives, on this machine: a
+    /// seeded node starts with the workers it would start with anyway, and
+    /// takes its planned count in one step once there is input, where a node
+    /// with no history grows by judged steps. The node's own measurements
+    /// replace the profile's within a sample or two, so a profile that no
+    /// longer fits is corrected while the pipeline runs.
+    ///
+    /// The profile is ignored, and the pipeline starts as it would without
+    /// one, when it was measured on a graph with other node names or links,
+    /// when it has no measurements, and outside flow scaling;
+    /// [`Piper::seeded`] says which happened. A profile changes no limit:
+    /// `fixed_threads`, a node's maximum, the worker cap and budgets hold as
+    /// they do without one.
+    pub fn seed_profile(&mut self, profile: &Profile) -> &mut Self {
+        self.extras.seed_profile = Some(profile.clone());
+        self
+    }
+
     /// Enables epoch mode (tags, stoppers, ordered release). Using an epoch
     /// node (`ordered_node`, `epoch_join`, a zip) enables it too.
     pub fn enable_epochs(&mut self) -> &mut Self {
@@ -3284,10 +5247,26 @@ where
         self
     }
 
-    /// How many epochs may be in flight at once (default 64, rounded up to a
-    /// power of two). The source waits when it would exceed it.
+    /// How many epochs may be in flight at once (default 64, at least 1). The
+    /// source waits when it would exceed it. When the links into ordered
+    /// nodes, epoch joins or the output are weighted and charged, the source
+    /// also waits while the items held back to be put in order would leave
+    /// no room in that budget for another epoch of the size seen lately; the
+    /// oldest epoch always opens.
     pub fn epoch_window(&mut self, epochs: usize) -> &mut Self {
         self.extras.epoch_window = Some(epochs);
+        self
+    }
+
+    /// Epoch mode with `sources` epoch senders (default 1), for example one
+    /// per sensor thread. Take them with [`Piper::epoch_sender`], once each.
+    /// Each numbers its own items, and an epoch closes once every sender has
+    /// closed it, so every sender must close every epoch, in order, even
+    /// one it sent nothing to. Outputs are ordered by seq, then by sender,
+    /// so results stay identical at any worker count.
+    pub fn epoch_sources(&mut self, sources: usize) -> &mut Self {
+        self.extras.epochs = true;
+        self.extras.epoch_sources = Some(sources);
         self
     }
 
@@ -3375,6 +5354,10 @@ where
         output
     }
 
+    /// Ends the build. `output` becomes the link whose items the pipeline's
+    /// receivers get, usually the last node's output link, and the builder is
+    /// used up. Pass the result to [`Piper::start`], which is where the graph
+    /// is checked: this call accepts anything.
     pub fn finish<Out>(self, output: GraphLink<Out>) -> PipelineGraph<In, Out, E>
     where
         Out: Send + 'static,
@@ -3393,6 +5376,26 @@ where
         }
     }
 
+    /// Like [`Self::finish`], for a pipeline that hands back the state of its
+    /// last node when it ends.
+    ///
+    /// Start the result with [`PiperWithState::start`], not [`Piper::start`].
+    /// [`PiperWithState::join`] then returns the states of the last node's
+    /// workers instead of passing them to [`Node::cleanup`].
+    ///
+    /// - Only the last node's state is returned: the node that writes
+    ///   `output`. It must be the only writer of that link and an ordinary
+    ///   node (not an external node or a weighted branch), or `start` fails
+    ///   with [`PiperError::InvalidGraph`].
+    /// - `State` must be that node's [`Node::State`]. Nothing ties the two
+    ///   together at compile time, and `State` cannot be inferred from the
+    ///   arguments, so it is written out: `finish_with_state::<Out,
+    ///   MyState>(output)`. A wrong type compiles, and `join` then fails with
+    ///   [`PiperError::Internal`].
+    /// - A worker that scaling retires before the end takes its state with it:
+    ///   it goes to `cleanup` and is missing from what `join` returns. To keep
+    ///   every state, build the node with [`node_with_state_merge`] or give it
+    ///   `fixed_threads`.
     pub fn finish_with_state<Out, State>(
         self,
         output: GraphLink<Out>,
@@ -3411,6 +5414,12 @@ where
         }
     }
 
+    /// Like [`Self::finish_with_state`], for a last node built with
+    /// [`node_with_state_merge`]. The resulting [`PiperWithState`] also has
+    /// [`PiperWithState::join_merged`], which returns the workers' states
+    /// merged into one. If the last node has no merge function, `start` fails
+    /// with [`PiperError::MissingStateMerge`]. The same warning about the
+    /// `State` type applies.
     pub fn finish_with_merged_state<Out, State>(
         self,
         output: GraphLink<Out>,
@@ -3526,6 +5535,8 @@ where
     is_external: bool,
     external_index: Option<usize>,
     return_state_on_exit: bool,
+    #[cfg(feature = "error-policy")]
+    error_sink: Option<Arc<error_policy::ErrorSink<E>>>,
 }
 
 enum WorkerCommand<E>
@@ -3565,6 +5576,8 @@ where
     /// Keyed nodes: where other workers send the key states they give up.
     key_handoff: Option<channel::Receiver<keyed::Handoff>>,
     track_resources: bool,
+    #[cfg(feature = "error-policy")]
+    error_sink: Option<Arc<error_policy::ErrorSink<E>>>,
 }
 
 struct MergeRequest {
@@ -3854,17 +5867,33 @@ impl RetireControl {
         self.requested.store(true, Ordering::Release);
     }
 
+    /// Takes back a request made with `request_cleanup`. False if the worker
+    /// has already taken it, and is leaving.
+    fn withdraw(&self) -> bool {
+        self.requested.swap(false, Ordering::AcqRel)
+    }
+
     fn request_transfer(&self, sender: channel::Sender<BoxedAny>) {
         *self.transfer_sender.lock() = Some(sender);
         self.requested.store(true, Ordering::Release);
     }
 
+    #[inline]
     fn take_request(&self) -> Option<RetireAction> {
         if !self.requested.load(Ordering::Acquire) {
             return None;
         }
+        self.take_requested()
+    }
+
+    #[cold]
+    fn take_requested(&self) -> Option<RetireAction> {
+        // The supervisor may take a request back (`withdraw`): only one of the
+        // two gets it.
+        if !self.requested.swap(false, Ordering::AcqRel) {
+            return None;
+        }
         let transfer = self.transfer_sender.lock().take();
-        self.requested.store(false, Ordering::Release);
         Some(match transfer {
             Some(sender) => RetireAction::Transfer(sender),
             None => RetireAction::Cleanup,
@@ -3889,6 +5918,9 @@ struct WorkerStats {
     /// on them, plus one (zero means no sample).
     off_cpu_sample: AtomicU64,
     processed_items: AtomicU64,
+    /// Items the worker finished in the supervisor's last sample. Written and
+    /// read by the supervisor only.
+    last_sample_items: AtomicU64,
     /// Bumped by the supervisor each time it collects these stats, so the
     /// worker publishes what it has before the next collection.
     collections: AtomicU64,
@@ -3992,6 +6024,8 @@ struct NodeControl {
     last_sample_processed: u64,
     last_sample_cpu_nanos: u64,
     last_sample_cpu_items: u64,
+    /// Worker time spent on items in the last sample, by the clock.
+    last_sample_process_nanos: u64,
     /// This sample's per-worker measurements of time off the processors per
     /// item, in nanoseconds.
     off_cpu_samples: Vec<u64>,
@@ -4005,6 +6039,14 @@ struct NodeControl {
     /// The last ratio of the two that was backed by at least one item, in
     /// seconds; zero until there is one. Kept while the node is idle.
     occupied_service_secs: f64,
+    /// This sample's occupied time and the items it covers, for the profile;
+    /// both zero while the node settles after a change of workers.
+    last_sample_occupied_nanos: f64,
+    last_sample_occupied_items: u64,
+    /// What workers that have left the node measured between the last
+    /// sample and leaving, not yet in the profile: time taken up, items,
+    /// processor time and the items it was measured over.
+    left_for_profile: (f64, u64, u64, u64),
     scaling_state: NodeScalingState,
     settling: bool,
     settle_samples: u32,
@@ -4013,6 +6055,9 @@ struct NodeControl {
     last_anchor_pressure_reason: Option<AnchorPressureReason>,
     last_operation: Option<(ScaleDirection, Instant)>,
     times: NodeTimes,
+    /// Worker limits set through `PiperControl`.
+    #[cfg(feature = "control")]
+    limit_override: Option<(usize, usize)>,
 }
 
 #[derive(Default)]
@@ -4084,6 +6129,43 @@ where
     })
 }
 
+/// Whether the items on `link` arrive in the same order every run, in epoch
+/// mode: written by the input with one epoch source, by a node that releases
+/// in tag order (ordered, join, zip), or by a node limited to one worker
+/// whose own input arrives in order. The one-worker nodes relied on are
+/// added to `pinned`.
+fn epoch_link_in_order<E>(
+    link: usize,
+    input_link: usize,
+    epoch_sources: usize,
+    stages: &[GraphNodeSpec<E>],
+    link_producers: &[Vec<usize>],
+    pinned: &mut Vec<usize>,
+) -> bool
+where
+    E: Debug + Display + Send + 'static,
+{
+    let producers = &link_producers[link];
+    if link == input_link {
+        return producers.is_empty() && epoch_sources == 1;
+    }
+    let [producer] = producers[..] else {
+        return false;
+    };
+    let stage = &stages[producer];
+    if stage.stage.as_ref().is_some_and(|node| node.epoch_hook().is_some()) && !stage.options.commutative {
+        return true;
+    }
+    let hints = &stage.thread_hints;
+    let one_worker = hints.fixed_threads == Some(1)
+        || (hints.fixed_threads.is_none() && hints.max_threads == Some(1));
+    if !one_worker || stage.options.partition.is_some() {
+        return false;
+    }
+    pinned.push(producer);
+    epoch_link_in_order(stage.input_link, input_link, epoch_sources, stages, link_producers, pinned)
+}
+
 fn resolve_thread_policy<E>(
     is_anchor: bool,
     hints: ThreadPolicyHints,
@@ -4137,10 +6219,14 @@ where
             last_sample_processed: 0,
             last_sample_cpu_nanos: 0,
             last_sample_cpu_items: 0,
+            last_sample_process_nanos: 0,
             off_cpu_samples: Vec::new(),
             occupied_nanos: 0.0,
             occupied_items: 0.0,
             occupied_service_secs: 0.0,
+            last_sample_occupied_nanos: 0.0,
+            last_sample_occupied_items: 0,
+            left_for_profile: (0.0, 0, 0, 0),
             scaling_state: NodeScalingState::Eligible,
             settling: false,
             settle_samples: 0,
@@ -4149,6 +6235,8 @@ where
             last_anchor_pressure_reason: None,
             last_operation: None,
             times: NodeTimes::default(),
+            #[cfg(feature = "control")]
+            limit_override: None,
         })
         .collect()
 }
@@ -4207,9 +6295,7 @@ where
     for (producer_index, producer) in stages.iter().enumerate() {
         for (consumer_index, consumer) in stages.iter().enumerate() {
             if producer
-                .output_links
-                .iter()
-                .any(|&output| output == consumer.input_link)
+                .output_links.contains(&consumer.input_link)
             {
                 adjacency[producer_index].push(consumer_index);
             }
@@ -4251,6 +6337,36 @@ where
     Ok(())
 }
 
+/// A running pipeline.
+///
+/// [`Piper::start`] starts a supervisor thread (`piper-supervisor`), which
+/// samples the queues, scales the nodes and publishes telemetry, and a pool of
+/// worker threads (`piper-worker-N`) that it assigns to nodes. A run then
+/// goes:
+///
+/// 1. feed it through [`Piper::sender`] and collect results through
+///    [`Piper::receiver`], from as many threads as needed;
+/// 2. call [`Piper::shutdown`] when there is no more input: what is queued is
+///    still processed;
+/// 3. keep receiving until the receiver reports `Closed`;
+/// 4. call [`Piper::join`], which waits for the threads and returns `Ok(())`
+///    or the error that stopped the run.
+///
+/// For a finite batch, [`Piper::run_all`] does all four. It consumes the
+/// pipeline, so nothing else can be called while it runs: to read
+/// [`Piper::get_telemetry`] during a run, write the loop above with `sender()`
+/// and `receiver()`.
+///
+/// Things to know:
+///
+/// - The pipeline does not end by itself. Dropping every sender is not a
+///   shutdown, and a receiver waits until `shutdown()`, `abort()` or a
+///   failure.
+/// - There is no `Drop`: a `Piper` dropped without `shutdown`, `abort` or
+///   `join` leaves its threads running. End every pipeline with `join`.
+/// - An error or a panic in any node stops the whole pipeline; `join` returns
+///   it.
+/// - Outputs come in arrival order, not input order.
 pub struct Piper<In, Out, E = String>
 where
     In: Send + 'static,
@@ -4262,11 +6378,25 @@ where
     shutdown: Arc<AtomicBool>,
     abort: Arc<AtomicBool>,
     snapshot: Arc<RwLock<PiperSnapshot>>,
+    profile: Arc<parking_lot::Mutex<profile::Profile>>,
+    /// Items waiting now on the input link, and in all the links together,
+    /// read from the queues themselves and not from the last sample.
+    backlog: Arc<BacklogFn>,
+    unit_scale: Arc<UnitScale>,
+    seeded: bool,
     supervisor: Option<JoinHandle<Result<SupervisorResult, E>>>,
     external_nodes: Vec<Option<UntypedExternalNode>>,
     state_return_stage: Option<Arc<dyn DynNode<E>>>,
     epoch: Option<Arc<EpochRuntime>>,
     wake: channel::Sender<WorkerEvent<E>>,
+    /// How often telemetry is sampled (used by `run_all`).
+    sample_interval: Duration,
+    #[cfg(feature = "control")]
+    control: control::PiperControl,
+    #[cfg(feature = "error-policy")]
+    error_reports: Option<channel::Receiver<error_policy::NodeError<E>>>,
+    #[cfg(feature = "error-policy")]
+    error_sinks: Vec<Arc<error_policy::ErrorSink<E>>>,
 }
 
 impl<In, Out, E> Piper<In, Out, E>
@@ -4275,7 +6405,28 @@ where
     Out: Send + 'static,
     E: Debug + Display + Send + 'static,
 {
+    /// Checks the graph, makes the links, and starts the supervisor and every
+    /// node's starting workers. It returns when those threads have been
+    /// started.
+    ///
+    /// It does not wait for [`Node::init`], which each worker runs afterwards
+    /// on its own thread: an error from `init` stops the pipeline and is
+    /// returned by [`Piper::join`]. (The one state of an [`ordered_node`] is
+    /// made here, and its error returned here.)
+    ///
+    /// Errors: [`PiperError::NoNodes`]; [`PiperError::InvalidGraph`], with a
+    /// message naming the rule that was broken;
+    /// [`PiperError::InvalidThreadCount`];
+    /// [`PiperError::InvalidWeightedBranchConfig`];
+    /// [`PiperError::MissingStateMerge`]; [`PiperError::Telemetry`] when the
+    /// CSV log cannot be created (its file must not exist yet);
+    /// [`PiperError::SpawnFailed`]; and [`PiperError::Internal`] if the
+    /// starting workers cannot be started, or are not within 10 s.
+    ///
+    /// A graph made by `finish_with_state` or `finish_with_merged_state` is
+    /// started with [`PiperWithState::start`] instead.
     pub fn start(config: PiperConfig, graph: PipelineGraph<In, Out, E>) -> Result<Self, E> {
+        let sample_interval = config.sample_interval;
         if graph.nodes.is_empty() {
             return Err(PiperError::NoNodes);
         }
@@ -4374,9 +6525,7 @@ where
                 .enumerate()
                 .filter_map(|(index, stage)| {
                     stage
-                        .output_links
-                        .iter()
-                        .any(|&link| link == output_link)
+                        .output_links.contains(&output_link)
                         .then_some(index)
                 })
                 .collect();
@@ -4480,24 +6629,6 @@ where
 
         // Links that weigh, bound by bytes, charge a budget or route by key.
         let mut resources = extras.resources.clone();
-        let special_links = !extras.link_weights.is_empty()
-            || !extras.byte_bounds.is_empty()
-            || !extras.link_budgets.is_empty()
-            || stages.iter().any(|stage| stage.options.partition.is_some());
-        if special_links
-            && (extras.epochs
-                || stages.iter().any(|stage| {
-                    stage
-                        .stage
-                        .as_ref()
-                        .is_some_and(|stage| stage.epoch_hook().is_some())
-                }))
-        {
-            return Err(PiperError::InvalidGraph {
-                message: "epoch mode does not support weighted, byte-bounded, charged or partitioned links"
-                    .to_string(),
-            });
-        }
         for &(index, _) in extras
             .byte_bounds
             .iter()
@@ -4547,13 +6678,13 @@ where
                     ),
                 });
             }
-            if partition.is_some() {
-                if link_index == output_link
+            if partition.is_some()
+                && (link_index == output_link
                     || stages
                         .iter()
                         .filter(|stage| stage.input_link == link_index)
                         .count()
-                        != 1
+                        != 1)
                 {
                     return Err(PiperError::InvalidGraph {
                         message: format!(
@@ -4561,14 +6692,12 @@ where
                         ),
                     });
                 }
-            }
             if let Some(&(_, declared)) = extras
                 .item_bytes
                 .iter()
                 .find(|(index, _)| *index == link_index)
-            {
-                if let Some(budget) = &budget {
-                    if declared > budget.tightest_capacity() {
+                && let Some(budget) = &budget
+                    && declared > budget.tightest_capacity() {
                         let node = stages
                             .iter()
                             .find(|stage| stage.output_links.contains(&link_index))
@@ -4582,8 +6711,6 @@ where
                             ),
                         });
                     }
-                }
-            }
             let count_bound = extras
                 .bounded_links
                 .iter()
@@ -4605,6 +6732,8 @@ where
                         budget,
                         gate: weight::Gate::new(count_bound, byte_bound),
                         cancel: Arc::clone(&abort),
+                        recent: Default::default(),
+                        first: Default::default(),
                     }));
                 }
             }
@@ -4666,8 +6795,15 @@ where
                 .position(|&producer| producer == node)
                 .unwrap_or(0) as u32
         };
+        let epoch_sources = extras.epoch_sources.unwrap_or(1);
+        if epoch_sources == 0 || epoch_sources > u32::MAX as usize {
+            return Err(PiperError::InvalidGraph {
+                message: "epoch_sources must be at least 1".to_string(),
+            });
+        }
+        // The pipeline input has one producer per epoch sender.
         let link_producer_count = |link: usize| -> usize {
-            link_producers[link].len() + usize::from(link == input_link)
+            link_producers[link].len() + if link == input_link { epoch_sources } else { 0 }
         };
         let mut node_extras: Vec<NodeExtra> = stages
             .iter()
@@ -4727,6 +6863,37 @@ where
                 }
             }
         }
+        // A keyed node carries state from item to item of a key, so its
+        // results are identical at any worker count only if each key's items
+        // reach it in the same order every run. The nodes that order relies
+        // on are kept to one worker (`single_worker_for_order`).
+        let mut single_worker_for_order = vec![false; stages.len()];
+        if epochs_enabled {
+            for stage in &stages {
+                if stage.options.partition.is_none() || stage.options.commutative {
+                    continue;
+                }
+                let mut pinned = Vec::new();
+                if !epoch_link_in_order(
+                    stage.input_link,
+                    input_link,
+                    epoch_sources,
+                    &stages,
+                    &link_producers,
+                    &mut pinned,
+                ) {
+                    return Err(PiperError::InvalidGraph {
+                        message: format!(
+                            "epoch mode: keyed node `{}` would see a key's items in a different order from run to run. Feed it from the input with one epoch source, from an ordered node, or through nodes limited to one worker; or mark it `.commutative()` if its results do not depend on that order",
+                            stage.name
+                        ),
+                    });
+                }
+                for node in pinned {
+                    single_worker_for_order[node] = true;
+                }
+            }
+        }
         let epoch_link_specs: Vec<epoch::EpochLinkSpec> = (0..link_count)
             .map(|link| epoch::EpochLinkSpec {
                 producers: link_producer_count(link),
@@ -4740,10 +6907,48 @@ where
         let epoch_node_outputs: Vec<Vec<usize>> =
             stages.iter().map(|stage| stage.output_links.clone()).collect();
 
+        #[cfg(feature = "error-policy")]
+        let (error_report_tx, error_report_rx) = {
+            if stages
+                .iter()
+                .any(|stage| stage.options.on_error == error_policy::OnError::Report)
+            {
+                let (tx, rx) = channel::bounded(error_policy::REPORT_QUEUE);
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            }
+        };
+        #[cfg(feature = "error-policy")]
+        let mut error_sinks = Vec::new();
         let runtime_stages: Vec<_> = stages
             .into_iter()
             .enumerate()
             .map(|(index, stage)| {
+                #[cfg(feature = "error-policy")]
+                let error_sink = match stage.options.on_error {
+                    error_policy::OnError::Stop => None,
+                    policy => {
+                        if stage.stage.as_ref().is_some_and(|node| {
+                            node.has_shared_state() || node.epoch_hook().is_some()
+                        }) {
+                            return Err(PiperError::InvalidGraph {
+                                message: format!(
+                                    "node `{}`: on_error is not supported on ordered nodes and epoch joins",
+                                    stage.name
+                                ),
+                            });
+                        }
+                        let sink = Arc::new(error_policy::ErrorSink::new(
+                            stage.name.clone(),
+                            policy,
+                            stage.options.error_limit,
+                            error_report_tx.clone(),
+                        ));
+                        error_sinks.push(Arc::clone(&sink));
+                        Some(sink)
+                    }
+                };
                 // Under flow scaling an anchor marker by itself changes
                 // nothing: the node scales like any other. Explicit thread
                 // hints on it still apply.
@@ -4766,16 +6971,29 @@ where
                     is_external,
                     external_index: stage.external_index,
                     return_state_on_exit: return_state_node_index == Some(index),
+                    #[cfg(feature = "error-policy")]
+                    error_sink,
                 })
             })
             .collect::<Result<Vec<_>, E>>()?;
+        #[cfg(feature = "error-policy")]
+        drop(error_report_tx);
 
+        let external_live = Arc::new(AtomicUsize::new(0));
+        let external_busy = Arc::new(AtomicUsize::new(0));
         let mut external_nodes: Vec<Option<UntypedExternalNode>> =
             (0..external_count).map(|_| None).collect();
         for stage in &runtime_stages {
             if let Some(external_index) = stage.external_index {
                 external_nodes[external_index] = Some(UntypedExternalNode {
                     name: stage.name.clone(),
+                    is_input_stage: stage.input_link == input_link,
+                    live: ExternalLive::new(
+                        Arc::clone(&external_live),
+                        stage.name.clone(),
+                        Arc::clone(&abort),
+                        internal_failure_sender.clone(),
+                    ),
                     input: links[stage.input_link].make_input(),
                     input_stats: links[stage.input_link].stats.counters(),
                     output: links[stage.output_links[0]].make_output(),
@@ -4784,6 +7002,7 @@ where
                     abort: Arc::clone(&abort),
                     internal_failure: internal_failure_sender.clone(),
                     output_acquire: stage.output_acquire.clone(),
+                    busy: Arc::clone(&external_busy),
                 });
             }
         }
@@ -4847,19 +7066,18 @@ where
             anchors: runtime_stages
                 .iter()
                 .enumerate()
-                .filter_map(|(index, stage)| {
-                    stage.is_anchor.then(|| AnchorSnapshot {
+                .filter(|&(_index, stage)| stage.is_anchor).map(|(index, stage)| AnchorSnapshot {
                         node_index: index,
                         node_name: stage.name.clone(),
                         active_threads: 0,
                         last_pressure_reason: None,
                     })
-                })
                 .collect(),
             parked_threads: 0,
             total_active_workers: 0,
             global_worker_cap,
             budget_pressure: false,
+            processor_budget_factor: 1.0,
             output_backpressure: false,
             shutdown_requested: false,
             abort_requested: false,
@@ -4882,10 +7100,37 @@ where
         )?;
 
         let epoch_rt = if epochs_enabled {
-            let hooks = runtime_stages
+            let hooks: Vec<Option<Arc<dyn epoch::EpochHook>>> = runtime_stages
                 .iter()
                 .map(|stage| stage.stage.as_ref().and_then(|stage| stage.epoch_hook()))
                 .collect();
+            // Items a buffering node or the receiver holds back are weighed
+            // with their input link's weight function, if it has one.
+            let hold_total = Arc::new(epoch::HoldTotal::default());
+            let meter_for = |link: usize| {
+                links[link].policy.as_ref().and_then(|policy| {
+                    policy.weigh.as_ref().map(|weigh| {
+                        Arc::new(epoch::HoldMeter::new(
+                            Arc::clone(weigh),
+                            policy.budget.clone(),
+                            Arc::clone(&hold_total),
+                        ))
+                    })
+                })
+            };
+            let mut meters = Vec::new();
+            for (stage, hook) in runtime_stages.iter().zip(&hooks) {
+                if let (Some(hook), Some(meter)) = (hook, meter_for(stage.input_link)) {
+                    hook.set_hold_meter(Arc::clone(&meter));
+                    meters.push(meter);
+                }
+            }
+            let output_meter = meter_for(output_link);
+            if let Some(meter) = &output_meter {
+                // Active once an epoch receiver is made (`epoch_receiver`).
+                meter.set_active(false);
+            }
+            meters.extend(output_meter.clone());
             let rt = Arc::new(EpochRuntime::new(
                 extras.epoch_window.unwrap_or(64),
                 epoch_link_specs,
@@ -4896,6 +7141,9 @@ where
                 links[output_link].make_output(),
                 Arc::clone(&abort),
                 Arc::clone(&shutdown),
+                meters,
+                output_meter,
+                hold_total,
             ));
             for (index, stage) in runtime_stages.iter().enumerate() {
                 let out_link = stage.output_links[0];
@@ -4942,17 +7190,87 @@ where
         let supervisor_snapshot = Arc::clone(&snapshot);
         let supervisor_shutdown = Arc::clone(&shutdown);
         let supervisor_abort = Arc::clone(&abort);
+        #[cfg(feature = "control")]
+        let (control_handle, control_commands) = {
+            let (commands, receiver) = channel::unbounded();
+            (
+                control::PiperControl {
+                    commands,
+                    names: runtime_stages.iter().map(|stage| stage.name.clone()).collect(),
+                    fixed_mode: extras.fixed_mode,
+                    single_worker: single_worker_for_order.into(),
+                },
+                receiver,
+            )
+        };
+        let fingerprint = profile::fingerprint(
+            runtime_stages
+                .iter()
+                .map(|stage| (stage.name.as_str(), stage.input_link, stage.output_links.as_slice())),
+        );
+        let stage_names: Vec<String> =
+            runtime_stages.iter().map(|stage| stage.name.clone()).collect();
+        let profile_cell = Arc::new(parking_lot::Mutex::new(profile::Profile::empty(
+            fingerprint.clone(),
+            &stage_names,
+            links.len(),
+        )));
+        // A profile is used only by flow scaling, and only when it was
+        // measured on this graph.
+        let seed = extras
+            .seed_profile
+            .clone()
+            .filter(|seed| {
+                extras.flow_scaling
+                    && !extras.fixed_mode
+                    && seed.version == profile::PROFILE_VERSION
+                    && seed.graph == fingerprint
+                    && seed.nodes.len() == runtime_stages.len()
+                    && seed.links.len() == links.len()
+                    && seed.is_measured()
+            });
+        let seeded = seed.is_some();
+        // The links' counters, to count what waits in them at any moment.
+        // Their totals and not the queues: a copy of a link's receiver or
+        // sender kept here would keep the link open after its real ends
+        // were dropped.
+        let backlog: Arc<BacklogFn> = {
+            let stats: Vec<Arc<LinkStats>> = links.iter().map(|link| Arc::clone(&link.stats)).collect();
+            Arc::new(move |head: usize| {
+                let waiting = |stats: &Arc<LinkStats>| {
+                    let (arrivals, drains) = stats.cells.lock().sweep();
+                    arrivals.saturating_sub(drains) as usize
+                };
+                let head = head.min(stats.len());
+                (
+                    waiting(&stats[input_link]),
+                    stats[..head].iter().map(waiting).sum(),
+                    stats[head..].iter().map(waiting).sum(),
+                )
+            })
+        };
+        let source_held = Arc::new(AtomicU64::new(0));
+        let unit_scale = Arc::new(UnitScale::default());
         let supervisor_extras = SupervisorExtras {
             node_extras,
             epoch: epoch_rt.clone(),
             fixed_mode: extras.fixed_mode,
             flow_scaling: extras.flow_scaling,
+            fair_share: extras.fair_share,
+            source_held: Arc::clone(&source_held),
+            unit_scale: Arc::clone(&unit_scale),
             worker_event_sender,
             worker_event_receiver,
             resources: resources.clone(),
             deadlock_timeout: extras
                 .deadlock_timeout
                 .unwrap_or(Duration::from_secs(10)),
+            external_live: Arc::clone(&external_live),
+            external_busy,
+            profile: Arc::clone(&profile_cell),
+            seed,
+            #[cfg(feature = "control")]
+            control_commands,
         };
         let (startup_ready_tx, startup_ready_rx) = channel::unbounded();
         let supervisor = thread::Builder::new()
@@ -5001,6 +7319,7 @@ where
                 inner: input_sender,
                 stats: input_stats,
                 shutdown: Arc::clone(&shutdown),
+                held: source_held,
                 _marker: PhantomData,
             },
             receiver: PiperReceiver {
@@ -5011,27 +7330,91 @@ where
             shutdown,
             abort,
             snapshot,
+            profile: profile_cell,
+            backlog,
+            unit_scale,
+            seeded,
             supervisor: Some(supervisor),
             external_nodes,
             state_return_stage,
             epoch: epoch_rt,
             wake,
+            sample_interval,
+            #[cfg(feature = "control")]
+            control: control_handle,
+            #[cfg(feature = "error-policy")]
+            error_reports: error_report_rx,
+            #[cfg(feature = "error-policy")]
+            error_sinks,
         })
     }
 
+    /// What the run has measured so far about each node and link, in a form
+    /// a later run can start from
+    /// ([`PipelineGraphBuilder::seed_profile`]). Read it after the work has
+    /// drained and before [`Piper::join`], which consumes the pipeline. The
+    /// figures are totals over the run, refreshed once per sample; fixed mode
+    /// does not sample, so its profile has no measurements
+    /// ([`Profile::is_measured`]). See [`profile`].
+    pub fn profile(&self) -> Profile {
+        self.profile.lock().clone()
+    }
+
+    /// Whether the pipeline started from a profile. False when none was
+    /// given, and when the one given was not used: it was measured on a
+    /// graph with other nodes or links, has no measurements, or the graph
+    /// does not use flow scaling.
+    pub fn seeded(&self) -> bool {
+        self.seeded
+    }
+
+    /// A handle that changes worker limits while the pipeline runs (feature
+    /// `control`). Requests are applied at the supervisor's next sample.
+    #[cfg(feature = "control")]
+    pub fn control(&self) -> control::PiperControl {
+        self.control.clone()
+    }
+
+    /// Errors skipped by nodes with `on_error(OnError::Report)` (feature
+    /// `error-policy`). `None` when no node reports. The receiver ends once
+    /// the pipeline has finished.
+    #[cfg(feature = "error-policy")]
+    pub fn errors(&self) -> Option<error_policy::ErrorReceiver<E>> {
+        self.error_reports
+            .as_ref()
+            .map(|receiver| error_policy::ErrorReceiver {
+                receiver: receiver.clone(),
+            })
+    }
+
+    /// Errors skipped so far by each node with an error policy (feature
+    /// `error-policy`).
+    #[cfg(feature = "error-policy")]
+    pub fn error_counts(&self) -> Vec<error_policy::ErrorCount> {
+        self.error_sinks.iter().map(|sink| sink.count()).collect()
+    }
+
     /// Epoch mode: the sender that tags items and closes epochs. There is one
-    /// per pipeline; a second call fails. Plain `sender()` keeps working for
-    /// untagged items.
+    /// per pipeline, or as many as `epoch_sources(n)`; a further call fails.
+    /// Plain `sender()` keeps working for untagged items.
+    ///
+    /// With several sources, a sender's rank is the order of these calls:
+    /// the first call returns source 0, the next source 1, and items with
+    /// the same seq are ordered by that rank. Take every sender on one
+    /// thread, in a fixed order, and then move each to its producer thread.
+    /// Calling this from the producer threads makes the ranks, and so the
+    /// order of the output, depend on which thread gets here first.
     pub fn epoch_sender(&self) -> Result<EpochSender<In>, E> {
         let rt = self.epoch.as_ref().ok_or_else(|| PiperError::InvalidGraph {
             message: "epoch mode is not enabled (call enable_epochs() on the builder)".to_string(),
         })?;
-        if !rt.take_sender_slot() {
+        let Some(src) = rt.take_sender_slot() else {
             return Err(PiperError::InvalidGraph {
-                message: "the epoch sender was already taken".to_string(),
+                message: "every epoch sender was already taken".to_string(),
             });
-        }
+        };
         Ok(EpochSender {
+            src,
             rt: Arc::clone(rt),
             inner: self.sender.inner.clone(),
             stats: self.sender.stats.clone(),
@@ -5052,6 +7435,14 @@ where
             pending: Default::default(),
             gate: epoch::EpochGateHandle::new(),
             ready: Default::default(),
+            meter: self.epoch.as_ref().and_then(|rt| rt.output_meter.clone()).inspect(|meter| meter.set_active(true)),
+            ready_bytes: Default::default(),
+            #[cfg(feature = "epoch-data")]
+            ended_data: Default::default(),
+            #[cfg(feature = "epoch-data")]
+            last_data: None,
+            #[cfg(feature = "epoch-data")]
+            marker_data: Default::default(),
         }
     }
 
@@ -5060,28 +7451,137 @@ where
         self.epoch.as_ref().map_or(0, |rt| rt.open_epochs())
     }
 
+    /// Epoch mode: bytes that ordered nodes, epoch joins and the epoch
+    /// receiver hold back to put items in order, now and at most, as weighed
+    /// by their input links' weight functions (0 on unweighted links).
+    pub fn held_epoch_bytes(&self) -> (u64, u64) {
+        self.epoch.as_ref().map_or((0, 0), |rt| rt.held_bytes())
+    }
+
+    /// A sender for the pipeline's input link. Call it as often as needed, or
+    /// clone the result: every sender feeds the same link, and each can be
+    /// moved to a producer thread.
+    ///
+    /// `send` returns at once when the input link is unbounded (the default),
+    /// waits for room when it is bounded, and fails once `shutdown()` has been
+    /// called or the pipeline has stopped. See [`PiperSender`]. In epoch mode
+    /// this sender carries untagged items; [`Piper::epoch_sender`] tags them.
     pub fn sender(&self) -> PiperSender<In> {
         self.sender.clone()
     }
 
+    /// A receiver for the pipeline's output link. Call it as often as needed,
+    /// or clone the result, and move receivers to consumer threads: each
+    /// output goes to exactly one of them.
+    ///
+    /// `recv` waits for the next output, and reports `Closed` only after
+    /// `shutdown()` once everything queued has been processed and received, or
+    /// after an abort or a failure. See [`PiperReceiver`]. For results in
+    /// order in epoch mode, use [`Piper::epoch_receiver`] and do not also read
+    /// from this one.
     pub fn receiver(&self) -> PiperReceiver<Out> {
         self.receiver.clone()
     }
 
+    /// Asks for a graceful stop and returns at once.
+    ///
+    /// From now on `send` fails. Everything already queued is still processed
+    /// and its outputs delivered: the nodes that read the input link stop when
+    /// it is empty, and each later node stops when the nodes before it have
+    /// finished and its own queue is empty. Workers then run
+    /// [`Node::cleanup`], and receivers get `Closed` after the last output.
+    /// While the queues drain the scaler may still add workers, but retires
+    /// none.
+    ///
+    /// This does not wait for any of that: [`Piper::join`] does. Calling it
+    /// again changes nothing. In a graph with a feeder link, items still on
+    /// their way at shutdown can be lost.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         let _ = self.wake.send(WorkerEvent::Stopped);
     }
 
+    /// The count of nanoseconds senders were held back, which flow scaling
+    /// reads and clears each sample. A caller that holds its own senders
+    /// back before the input link adds its waits here.
+    pub(crate) fn source_held(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.sender.held)
+    }
+
+    /// Where a caller that sends several of its units as one item says how
+    /// many, for flow scaling ([`UnitScale`]).
+    pub(crate) fn unit_scale(&self) -> Arc<UnitScale> {
+        Arc::clone(&self.unit_scale)
+    }
+
+    /// Counts the items waiting in the links at the moment it is called
+    /// ([`BacklogFn`]).
+    pub(crate) fn backlog_fn(&self) -> Arc<BacklogFn> {
+        Arc::clone(&self.backlog)
+    }
+
+    /// The profile the supervisor keeps up to date.
+    pub(crate) fn profile_handle(&self) -> Arc<Mutex<Profile>> {
+        Arc::clone(&self.profile)
+    }
+
+    /// The telemetry snapshot the supervisor keeps up to date.
+    pub(crate) fn snapshot_handle(&self) -> Arc<RwLock<PiperSnapshot>> {
+        Arc::clone(&self.snapshot)
+    }
+
+    /// Something that can call [`Piper::shutdown`] without the pipeline.
+    pub(crate) fn shutdown_fn(&self) -> Box<dyn Fn() + Send + Sync> {
+        let shutdown = Arc::clone(&self.shutdown);
+        let wake = self.wake.clone();
+        Box::new(move || {
+            shutdown.store(true, Ordering::Release);
+            let _ = wake.send(WorkerEvent::Stopped);
+        })
+    }
+
+    /// Stops the pipeline as fast as it can, discarding work, and returns at
+    /// once.
+    ///
+    /// Each worker stops after the item it is processing (a `process` call is
+    /// not interrupted; a long one can check `ctx.is_aborting()`). Items still
+    /// queued for a node are dropped; outputs already on the output link can
+    /// still be received before it reads `Closed`. Waits on full links,
+    /// budgets and pools are cancelled, and a node that returns the error of
+    /// such a cancelled wait makes `join` return that error. [`Node::cleanup`] is not called, and no state is returned.
+    ///
+    /// An abort is not an error: [`Piper::join`] afterwards returns `Ok(())`
+    /// unless a node failed. The same stop happens by itself when a node
+    /// fails.
     pub fn abort(&self) {
         self.abort.store(true, Ordering::Release);
         let _ = self.wake.send(WorkerEvent::Stopped);
     }
 
+    /// A copy of the latest telemetry snapshot: workers, rates and time split
+    /// per node, queue lengths per link, budgets, pools, caches and memory.
+    /// See [`PiperSnapshot`].
+    ///
+    /// The supervisor refreshes the snapshot once per sample interval (10 ms
+    /// by default), so calling this more often returns the same values. In
+    /// fixed mode it is refreshed on worker events and at least every 50 ms,
+    /// and the sampled rates stay at zero. The call takes a read lock and
+    /// clones the snapshot; it does not disturb the workers.
+    ///
+    /// [`Piper::run_all`] consumes the pipeline, so this cannot be called
+    /// during it: for telemetry during a run, feed and collect with `sender()`
+    /// and `receiver()` and call this from the same loop or another thread.
     pub fn get_telemetry(&self) -> PiperSnapshot {
         self.snapshot.read().clone()
     }
 
+    /// Exchanges a token from `add_external_node` for the [`ExternalNode`]
+    /// handle its loop uses. Call it once per token after `start`, and move
+    /// the handle to the thread that runs the loop.
+    ///
+    /// It panics if the handle of this token was already taken. Handles that
+    /// are never taken are dropped by `join`; a handle that was taken must be
+    /// dropped by its loop before [`Piper::join`] can return.
     pub fn take_external_node<ExtIn, ExtOut>(
         &mut self,
         token: ExternalNodeToken<ExtIn, ExtOut>,
@@ -5114,6 +7614,30 @@ where
         }
     }
 
+    /// Shuts the pipeline down and waits for it to finish.
+    ///
+    /// It calls [`Piper::shutdown`] itself, so queued work is still processed
+    /// first; to stop without finishing it, call [`Piper::abort`] before. It
+    /// then waits until every worker has left its node and every
+    /// [`ExternalNode`] handle has been dropped.
+    ///
+    /// Returns `Ok(())` when the run ended without a failure. That includes a
+    /// run ended by `abort()`: after an abort, `join` returns `Ok(())` if no
+    /// node failed. Otherwise it returns the failure that stopped the
+    /// pipeline: a node's error ([`PiperError::UserInit`],
+    /// [`PiperError::UserProcess`], [`PiperError::UserCleanup`],
+    /// [`PiperError::UserMerge`]), [`PiperError::NodePanicked`],
+    /// [`PiperError::ExternalNode`], [`PiperError::NodeStuck`],
+    /// [`PiperError::BudgetDeadlock`], [`PiperError::Epoch`],
+    /// [`PiperError::Telemetry`] or [`PiperError::Internal`]. The first
+    /// failure aborts the pipeline, so there is normally one. If several
+    /// workers fail before they see the abort, one failure is returned: the
+    /// last the supervisor recorded, except that a budget deadlock report is
+    /// kept over the worker failures that follow from it.
+    ///
+    /// It waits for ever if an external node's handle is never dropped, if the
+    /// output link is bounded, full and nobody receives from it, or if a
+    /// `process` call never returns.
     pub fn join(self) -> Result<(), E> {
         self.join_supervisor().map(|_| ())
     }
@@ -5176,6 +7700,15 @@ where
     }
 }
 
+/// A running pipeline that hands back its last node's state when it ends: a
+/// [`Piper`] whose `join` returns states. It is made from a graph finished
+/// with [`PipelineGraphBuilder::finish_with_state`] (`MERGE = false`) or
+/// [`PipelineGraphBuilder::finish_with_merged_state`] (`MERGE = true`, which
+/// adds [`PiperWithState::join_merged`]).
+///
+/// Everything else works as on [`Piper`], and the methods here pass straight
+/// through to it. There is no `run_all`: feed it with `sender()` and collect
+/// with `receiver()`.
 pub struct PiperWithState<In, Out, State, E = String, const MERGE: bool = false>
 where
     In: Send + 'static,
@@ -5194,6 +7727,12 @@ where
     State: Send + 'static,
     E: Debug + Display + Send + 'static,
 {
+    /// Starts the pipeline, as [`Piper::start`] does and with the same errors.
+    /// Two more apply to the returned state: [`PiperError::InvalidGraph`]
+    /// unless exactly one ordinary node (not an external node or a weighted
+    /// branch) writes the output link, and [`PiperError::MissingStateMerge`]
+    /// when the graph came from `finish_with_merged_state` and that node was
+    /// not built with [`node_with_state_merge`].
     pub fn start(
         config: PiperConfig,
         graph: PipelineGraphWithState<In, Out, State, E, MERGE>,
@@ -5204,26 +7743,46 @@ where
         })
     }
 
+    /// A sender for the pipeline's input link. See [`Piper::sender`].
     pub fn sender(&self) -> PiperSender<In> {
         self.inner.sender()
     }
 
+    /// A receiver for the pipeline's output link. See [`Piper::receiver`].
     pub fn receiver(&self) -> PiperReceiver<Out> {
         self.inner.receiver()
     }
 
+    /// Asks for a graceful stop: no more input, queued work is finished. See
+    /// [`Piper::shutdown`].
     pub fn shutdown(&self) {
         self.inner.shutdown();
     }
 
+    /// Stops at once and discards queued work. No state is returned after an
+    /// abort. See [`Piper::abort`].
     pub fn abort(&self) {
         self.inner.abort();
     }
 
+    /// What the run has measured so far, in a form a later run can start
+    /// from. See [`Piper::profile`].
+    pub fn profile(&self) -> Profile {
+        self.inner.profile()
+    }
+
+    /// Whether the pipeline started from a profile. See [`Piper::seeded`].
+    pub fn seeded(&self) -> bool {
+        self.inner.seeded()
+    }
+
+    /// A copy of the latest telemetry snapshot. See [`Piper::get_telemetry`].
     pub fn get_telemetry(&self) -> PiperSnapshot {
         self.inner.get_telemetry()
     }
 
+    /// Exchanges a token for its external node's handle. See
+    /// [`Piper::take_external_node`].
     pub fn take_external_node<ExtIn, ExtOut>(
         &mut self,
         token: ExternalNodeToken<ExtIn, ExtOut>,
@@ -5235,18 +7794,67 @@ where
         self.inner.take_external_node(token)
     }
 
+    /// Epoch mode: the sender that tags items and closes epochs. See
+    /// [`Piper::epoch_sender`].
     pub fn epoch_sender(&self) -> Result<EpochSender<In>, E> {
         self.inner.epoch_sender()
     }
 
+    /// Epoch mode: an ordered receiver on the pipeline output. See
+    /// [`Piper::epoch_receiver`].
     pub fn epoch_receiver(&self) -> EpochReceiver<Out> {
         self.inner.epoch_receiver()
     }
 
+    /// Epochs opened by the source and not yet complete at the output. See
+    /// [`Piper::open_epochs`].
     pub fn open_epochs(&self) -> usize {
         self.inner.open_epochs()
     }
 
+    /// See [`Piper::held_epoch_bytes`].
+    pub fn held_epoch_bytes(&self) -> (u64, u64) {
+        self.inner.held_epoch_bytes()
+    }
+
+    /// A handle that changes worker limits while the pipeline runs (feature
+    /// `control`). See `Piper::control`.
+    #[cfg(feature = "control")]
+    pub fn control(&self) -> control::PiperControl {
+        self.inner.control()
+    }
+
+    /// Errors skipped by nodes with `on_error(OnError::Report)` (feature
+    /// `error-policy`). See `Piper::errors`.
+    #[cfg(feature = "error-policy")]
+    pub fn errors(&self) -> Option<error_policy::ErrorReceiver<E>> {
+        self.inner.errors()
+    }
+
+    /// Errors skipped so far by each node with an error policy (feature
+    /// `error-policy`). See `Piper::error_counts`.
+    #[cfg(feature = "error-policy")]
+    pub fn error_counts(&self) -> Vec<error_policy::ErrorCount> {
+        self.inner.error_counts()
+    }
+
+    /// Shuts down and waits as [`Piper::join`] does, then returns the last
+    /// node's states.
+    ///
+    /// There is one state per worker that the last node still had when it
+    /// finished, in no particular order: each is what that worker's
+    /// [`Node::init`] made and its `process` calls changed, and
+    /// [`Node::cleanup`] is not called for it. An [`ordered_node`] gives one
+    /// state. The list can be shorter than the most workers the node ever had:
+    /// the state of a worker that scaling retired earlier was merged into
+    /// another ([`node_with_state_merge`]) or passed to `cleanup` (plain
+    /// [`node`]).
+    ///
+    /// It returns an error when the pipeline failed, as `Piper::join` does.
+    /// Aborted workers return no state: after `abort()` it returns `Ok` with
+    /// an empty list, or with only the states of workers that had already
+    /// finished after an earlier `shutdown()`. If `State` is not the last
+    /// node's state type, it returns [`PiperError::Internal`].
     pub fn join(self) -> Result<Vec<State>, E> {
         self.inner.join_returned_states()
     }
@@ -5290,10 +7898,26 @@ where
     epoch: Option<Arc<EpochRuntime>>,
     fixed_mode: bool,
     flow_scaling: bool,
+    fair_share: bool,
+    /// Nanoseconds the pipeline's senders were held back since the last
+    /// sample: at a bounded input link, or at a described pipeline's limit.
+    source_held: Arc<AtomicU64>,
+    /// What an item stands for at the leading nodes, where a caller told.
+    unit_scale: Arc<UnitScale>,
     worker_event_sender: channel::Sender<WorkerEvent<E>>,
     worker_event_receiver: channel::Receiver<WorkerEvent<E>>,
     resources: resources::ResourceSet,
     deadlock_timeout: Duration,
+    /// Live external-node handles; the supervisor finishes only at zero.
+    external_live: Arc<AtomicUsize>,
+    /// Busy guards held by external nodes (see `ExternalNode::busy`).
+    external_busy: Arc<AtomicUsize>,
+    /// The profile the supervisor keeps up to date (`Piper::profile`).
+    profile: Arc<parking_lot::Mutex<profile::Profile>>,
+    /// The profile to start from, already checked against this graph.
+    seed: Option<profile::Profile>,
+    #[cfg(feature = "control")]
+    control_commands: channel::Receiver<control::Command>,
 }
 
 impl<In, Out, State, E> PiperWithState<In, Out, State, E, true>
@@ -5303,6 +7927,15 @@ where
     State: Send + 'static,
     E: Debug + Display + Send + 'static,
 {
+    /// [`PiperWithState::join`], with the returned states merged into one by
+    /// the last node's merge function. The merging happens on the calling
+    /// thread, one state after another into the first.
+    ///
+    /// It exists only for a pipeline from `finish_with_merged_state`. Beyond
+    /// the errors of `join`, it returns [`PiperError::UserMerge`] when the
+    /// merge function fails, and [`PiperError::Internal`] when there is no
+    /// state to return, as after `abort()`, or when `State` is not the last
+    /// node's state type.
     pub fn join_merged(self) -> Result<State, E> {
         self.inner.join_merged_state()
     }
@@ -5317,7 +7950,7 @@ where
             worker: worker.to_string(),
             error,
         },
-        NodeFailure::Process(error) => PiperError::UserProcess {
+        NodeFailure::Process(error, _) => PiperError::UserProcess {
             worker: worker.to_string(),
             error,
         },
@@ -5353,7 +7986,7 @@ where
 {
     match failure {
         NodeFailure::Init(error) => PiperError::UserInit { worker, error },
-        NodeFailure::Process(error) => PiperError::UserProcess { worker, error },
+        NodeFailure::Process(error, _) => PiperError::UserProcess { worker, error },
         NodeFailure::Cleanup(error) => PiperError::UserCleanup { worker, error },
         NodeFailure::Merge(error) => PiperError::UserMerge { worker, error },
         NodeFailure::Internal(message) => PiperError::Internal { worker, message },
@@ -5709,11 +8342,9 @@ fn build_telemetry_manifest(
                 .nodes
                 .iter()
                 .find(|stage| node_object_id(stage.index) == *consumer_id)
-            {
-                if stage.output_links.iter().any(|&link| link == output_link) {
+                && stage.output_links.contains(&output_link) {
                     consumers_by_link[link_index] = vec!["output".to_string()];
                 }
-            }
         }
     }
 
@@ -6096,8 +8727,8 @@ fn telemetry_log_metric_value(column: &str, snapshot: &PiperSnapshot) -> String 
                 Some((index.parse().ok()?, metric))
             };
             let millis = |duration: Duration| format!("{:.3}", duration.as_secs_f64() * 1000.0);
-            if let Some((index, metric)) = indexed("budget") {
-                if let Some(budget) = snapshot.budgets.get(index) {
+            if let Some((index, metric)) = indexed("budget")
+                && let Some(budget) = snapshot.budgets.get(index) {
                     return match metric {
                         "capacity" => budget.capacity.to_string(),
                         "charged" => budget.charged.to_string(),
@@ -6108,9 +8739,8 @@ fn telemetry_log_metric_value(column: &str, snapshot: &PiperSnapshot) -> String 
                         _ => String::new(),
                     };
                 }
-            }
-            if let Some((index, metric)) = indexed("pool") {
-                if let Some(pool) = snapshot.pools.get(index) {
+            if let Some((index, metric)) = indexed("pool")
+                && let Some(pool) = snapshot.pools.get(index) {
                     return match metric {
                         "buffers" => pool.buffers.to_string(),
                         "leased" => pool.leased.to_string(),
@@ -6120,9 +8750,8 @@ fn telemetry_log_metric_value(column: &str, snapshot: &PiperSnapshot) -> String 
                         _ => String::new(),
                     };
                 }
-            }
-            if let Some((index, metric)) = indexed("cache") {
-                if let Some(cache) = snapshot.caches.get(index) {
+            if let Some((index, metric)) = indexed("cache")
+                && let Some(cache) = snapshot.caches.get(index) {
                     return match metric {
                         "bytes" => cache.bytes.to_string(),
                         "entries" => cache.entries.to_string(),
@@ -6132,9 +8761,8 @@ fn telemetry_log_metric_value(column: &str, snapshot: &PiperSnapshot) -> String 
                         _ => String::new(),
                     };
                 }
-            }
-            if let Some((node_index, metric)) = indexed("node") {
-                if let Some(stage) = snapshot.nodes.iter().find(|stage| stage.index == node_index)
+            if let Some((node_index, metric)) = indexed("node")
+                && let Some(stage) = snapshot.nodes.iter().find(|stage| stage.index == node_index)
                 {
                     let named = |list: &[(String, Duration)], name: Option<&str>| {
                         name.and_then(|name| list.iter().find(|(known, _)| known == name))
@@ -6171,11 +8799,10 @@ fn telemetry_log_metric_value(column: &str, snapshot: &PiperSnapshot) -> String 
                         _ => {}
                     }
                 }
-            }
-            if let Some(rest) = column.strip_prefix("link") {
-                if let Some((index, metric)) = rest.split_once('_') {
-                    if let Ok(link_index) = index.parse::<usize>() {
-                        if let Some(link) =
+            if let Some(rest) = column.strip_prefix("link")
+                && let Some((index, metric)) = rest.split_once('_')
+                    && let Ok(link_index) = index.parse::<usize>()
+                        && let Some(link) =
                             snapshot.links.iter().find(|link| link.index == link_index)
                         {
                             return match metric {
@@ -6190,13 +8817,10 @@ fn telemetry_log_metric_value(column: &str, snapshot: &PiperSnapshot) -> String 
                                 _ => String::new(),
                             };
                         }
-                    }
-                }
-            }
-            if let Some(rest) = column.strip_prefix("node") {
-                if let Some((index, metric)) = rest.split_once('_') {
-                    if let Ok(node_index) = index.parse::<usize>() {
-                        if let Some(stage) = snapshot
+            if let Some(rest) = column.strip_prefix("node")
+                && let Some((index, metric)) = rest.split_once('_')
+                    && let Ok(node_index) = index.parse::<usize>()
+                        && let Some(stage) = snapshot
                             .nodes
                             .iter()
                             .find(|stage| stage.index == node_index)
@@ -6242,13 +8866,10 @@ fn telemetry_log_metric_value(column: &str, snapshot: &PiperSnapshot) -> String 
                                 _ => String::new(),
                             };
                         }
-                    }
-                }
-            }
-            if let Some(rest) = column.strip_prefix("anchor") {
-                if let Some((index, metric)) = rest.split_once('_') {
-                    if let Ok(anchor_index) = index.parse::<usize>() {
-                        if let Some(anchor) = snapshot.anchors.get(anchor_index) {
+            if let Some(rest) = column.strip_prefix("anchor")
+                && let Some((index, metric)) = rest.split_once('_')
+                    && let Ok(anchor_index) = index.parse::<usize>()
+                        && let Some(anchor) = snapshot.anchors.get(anchor_index) {
                             return match metric {
                                 "active_threads" => anchor.active_threads.to_string(),
                                 "last_pressure_reason" => anchor
@@ -6258,9 +8879,6 @@ fn telemetry_log_metric_value(column: &str, snapshot: &PiperSnapshot) -> String 
                                 _ => String::new(),
                             };
                         }
-                    }
-                }
-            }
             String::new()
         }
     }
@@ -6304,10 +8922,19 @@ where
         epoch: epoch_rt,
         fixed_mode,
         flow_scaling,
+        fair_share,
+        source_held,
+        unit_scale,
         worker_event_sender,
         worker_event_receiver,
         resources,
         deadlock_timeout,
+        external_live,
+        external_busy,
+        profile: profile_cell,
+        seed,
+        #[cfg(feature = "control")]
+        control_commands,
     } = extras;
     let track_resources = !resources.is_empty();
     let mut deadlock_watch =
@@ -6328,7 +8955,8 @@ where
     let mut controls = build_node_controls(&stages);
     let required_base = required_base_workers(&stages);
     let flow_scaling = flow_scaling && !fixed_mode;
-    let global_worker_cap = resolve_global_worker_cap(
+    #[cfg_attr(not(feature = "control"), allow(unused_mut))]
+    let mut global_worker_cap = resolve_global_worker_cap(
         config.global_worker_cap,
         stages.len(),
         required_base,
@@ -6347,10 +8975,24 @@ where
         .map(|value| value.get())
         .unwrap_or(1) as f64
         * FLOW_CPU_BUDGET_PER_CORE;
+    let mut profile_totals = profile::Totals::new(stages.len(), links.len());
+    // Workers asked to leave by a removal of several at once that have not
+    // parked yet. They still count against the thread cap, but no longer as
+    // workers of their node, so they are not taken for surplus a second time.
+    let mut leaving: Vec<usize> = Vec::new();
+    // By node, for `hand_on_retirements`.
+    let mut finishing_most = vec![0usize; stages.len()];
+    if let Some(seed) = &seed {
+        seed_flow_state(seed, &mut flow_state, &mut controls);
+    }
+    let mut units_seen = 0usize;
     let mut pending_scale = None;
     let mut stored_failure = None;
     let mut returned_states = Vec::new();
     let mut supervisor_holds_links = true;
+    // Links whose supervisor-held sender was dropped (graceful drain).
+    let mut links_closed = vec![false; links.len()];
+    let any_feeder_link = links.iter().any(Link::is_feeder);
     let mut last_sample_at = Instant::now();
 
     let mut scalable_extra: Vec<(usize, usize)> = Vec::new();
@@ -6423,8 +9065,6 @@ where
         parked.push(worker_id);
     }
 
-    let _ = startup_ready_tx.send(());
-
     update_snapshot(
         &snapshot,
         &links,
@@ -6441,6 +9081,10 @@ where
         &resources,
         host.sample(true),
     );
+
+    // After the first snapshot: `start` returns on this, and telemetry read
+    // straight after it has to show the workers that were started.
+    let _ = startup_ready_tx.send(());
 
     loop {
         drain_worker_events(
@@ -6466,14 +9110,40 @@ where
         {
             if supervisor_holds_links {
                 let aborting = abort.load(Ordering::Acquire) || stored_failure.is_some();
-                for link in &mut links {
-                    if aborting {
-                        link.abort();
-                    } else {
-                        link.close();
+                // A feeder link's readers stop at their first idle poll after
+                // shutdown, so its producers must be refused at once (as
+                // before) rather than kept sending into a queue nobody reads.
+                if aborting || fixed_mode || epoch_rt.is_some() || any_feeder_link {
+                    for link in &mut links {
+                        if aborting {
+                            link.abort();
+                        } else {
+                            link.close();
+                        }
                     }
+                    supervisor_holds_links = false;
+                } else {
+                    // Graceful drain with scaling: nodes may still be grown,
+                    // and a new worker needs a sender for its output links.
+                    // So each link closes only once no node that writes to
+                    // it has a worker left (the input link at once).
+                    let mut all_closed = true;
+                    for (index, link) in links.iter_mut().enumerate() {
+                        if links_closed[index] {
+                            continue;
+                        }
+                        let producers_done = index == input_link
+                            || producer_nodes(&stages, index)
+                                .all(|node| active_by_node[node].is_empty());
+                        if producers_done {
+                            link.close();
+                            links_closed[index] = true;
+                        } else {
+                            all_closed = false;
+                        }
+                    }
+                    supervisor_holds_links = !all_closed;
                 }
-                supervisor_holds_links = false;
             }
             // Epoch hooks hold output senders; drop them once their node has
             // no workers left, so downstream links can terminate.
@@ -6494,6 +9164,13 @@ where
         }
 
         if !fixed_mode {
+            #[cfg(feature = "control")]
+            control::apply_commands(
+                &control_commands,
+                &mut controls,
+                &mut global_worker_cap,
+                stages.iter().filter(|stage| !stage.is_external).count(),
+            );
             let now = Instant::now();
             let sample_elapsed = now
                 .duration_since(last_sample_at)
@@ -6526,6 +9203,21 @@ where
                 }
             }
             if flow_scaling {
+                // A caller changed what an item stands for at the leading
+                // nodes: what they are judged against goes into the new
+                // unit before this sample is judged.
+                if units_seen == 0 {
+                    units_seen = unit_scale.start.load(Ordering::Relaxed);
+                }
+                let units = unit_scale.units.load(Ordering::Relaxed);
+                if units_seen > 0 && units > 0 && units != units_seen {
+                    let factor = units as f64 / units_seen as f64;
+                    let nodes = unit_scale.nodes.load(Ordering::Relaxed).min(controls.len());
+                    for node in 0..nodes {
+                        flow_state.unit_changed(node, factor);
+                    }
+                    units_seen = units;
+                }
                 update_flow_targets(
                     &flow_topology,
                     &mut flow_state,
@@ -6536,8 +9228,43 @@ where
                     global_worker_cap,
                     now,
                     memory_gate.as_ref(),
+                    sample_elapsed,
+                    fair_share,
+                    source_held.swap(0, Ordering::Relaxed),
                 );
+                snapshot.write().processor_budget_factor = flow_state.push_level();
             }
+            #[cfg(feature = "control")]
+            control::clamp_targets(&mut controls);
+            // Items of workers that left since the last sample: they are in
+            // no sample, and count for the node and for the links it feeds.
+            let mut left_items = vec![0u64; controls.len()];
+            for (node, control) in controls.iter_mut().enumerate() {
+                profile_totals.node(
+                    node,
+                    control.last_sample_occupied_nanos,
+                    control.last_sample_occupied_items,
+                    control.last_sample_cpu_nanos,
+                    control.last_sample_cpu_items,
+                );
+                let left = std::mem::take(&mut control.left_for_profile);
+                profile_totals.node(node, left.0, left.1, left.2, left.3);
+                left_items[node] = left.1;
+            }
+            for (link, control) in link_controls.iter().enumerate() {
+                let produced_from: u64 = flow_topology
+                    .producers(link)
+                    .iter()
+                    .filter(|producer| !controls[**producer].is_external)
+                    .map(|producer| {
+                        controls[*producer].last_sample_processed + left_items[*producer]
+                    })
+                    .sum();
+                profile_totals.link(link, control.delta_arrivals, produced_from);
+            }
+            profile_totals.publish(&mut profile_cell.lock(), |node| {
+                if flow_scaling { flow_state.off_cpu_secs(node) } else { None }
+            });
         } else {
             // Fixed mode has no sampling: only the time split is collected.
             for (node_index, worker_ids) in active_by_node.iter().enumerate() {
@@ -6559,7 +9286,8 @@ where
             let stuck = if waiters == 0 || abort.load(Ordering::Acquire) {
                 watch.check(0, true, 0)
             } else {
-                let any_computing = active_by_node.iter().flatten().any(|worker_id| {
+                let any_computing = external_busy.load(Ordering::Acquire) > 0
+                    || active_by_node.iter().flatten().any(|worker_id| {
                     let stats = &workers[*worker_id].stats;
                     stats.phase.load(Ordering::Relaxed) == PHASE_WORKING
                         && stats.blocked_now.load(Ordering::Relaxed) == 0
@@ -6580,19 +9308,45 @@ where
             }
         }
 
+        // During a graceful shutdown the queued work still drains, so nodes
+        // may still grow (never shrink) while it does. Not in epoch mode,
+        // whose shutdown releases nodes as their last worker leaves.
+        let draining = shutdown.load(Ordering::Acquire);
+        if !fixed_mode && !draining && !abort.load(Ordering::Acquire) {
+            hand_on_retirements(
+                &active_by_node,
+                &stages,
+                &links,
+                &workers,
+                &mut leaving,
+                &mut pending_scale,
+                &mut finishing_most,
+            );
+        }
         if !fixed_mode
-            && !shutdown.load(Ordering::Acquire)
+            && (!draining || epoch_rt.is_none())
             && !abort.load(Ordering::Acquire)
             && stored_failure.is_none()
             && pending_scale.is_none()
         {
-            let operation = if flow_scaling {
+            #[cfg(feature = "control")]
+            let forced = control::enforce(&active_by_node, &controls, global_worker_cap);
+            #[cfg(not(feature = "control"))]
+            let forced = None;
+            leaving.retain(|worker_id| workers[*worker_id].active_node.is_some());
+            let leaving_by_node: Vec<usize> = active_by_node
+                .iter()
+                .map(|active| active.iter().filter(|id| leaving.contains(id)).count())
+                .collect();
+            let operation = forced.or_else(|| if flow_scaling {
                 choose_flow_operation(
                     &active_by_node,
+                    &leaving_by_node,
                     &controls,
                     &mut flow_state,
                     global_worker_cap,
                     Instant::now(),
+                    draining,
                 )
             } else {
                 choose_scale_operation(
@@ -6603,7 +9357,37 @@ where
                     output_link,
                     global_worker_cap,
                 )
-            };
+            });
+            // While draining: only growth, only for a node that still has a
+            // worker, and not for keyed nodes, whose rebalancing hands key
+            // state between workers. A node whose input has ended (the
+            // pipeline's input, or a link that no node has a worker left to
+            // write) grows only for items still queued there. Its workers leave as they find
+            // the queue empty, each at its own poll, so "still has a worker"
+            // does not say that work is left: a worker added then would only
+            // take the place of one that left, the node would never be
+            // without a worker, and the links after it would never close.
+            let operation = operation.filter(|operation| {
+                !draining
+                    || match operation {
+                        ScaleOperation::Add { node_index }
+                        | ScaleOperation::AddMany { node_index, .. } => {
+                            let input = stages[*node_index].input_link;
+                            !active_by_node[*node_index].is_empty()
+                                && (!links_closed[input]
+                                    || links[input].queue_len().is_some_and(|queued| queued > 0))
+                                && stages[*node_index]
+                                    .output_links
+                                    .iter()
+                                    .all(|&link| !links_closed[link] && links[link].can_send())
+                                && stages[*node_index]
+                                    .stage
+                                    .as_ref()
+                                    .is_some_and(|stage| stage.key_stats().is_none())
+                        }
+                        _ => false,
+                    }
+            });
             // A node is not grown past what the budgets have room for.
             let operation = match (operation, memory_gate.as_ref()) {
                 (Some(ScaleOperation::Add { node_index }), Some(gate))
@@ -6619,8 +9403,39 @@ where
                 }
                 (operation, _) => operation,
             };
+            // Several removals at once: all but one are asked to leave here
+            // and park on their own; the last goes the usual way, which is
+            // also the only way for a keyed node or one that merges state.
+            let operation = match operation {
+                Some(ScaleOperation::RemoveMany { node_index, count }) => {
+                    let plain = links[stages[node_index].input_link].router.is_none()
+                        && !node_has_merge_state(&stages[node_index]);
+                    let staying: Vec<usize> = active_by_node[node_index]
+                        .iter()
+                        .copied()
+                        .filter(|id| !leaving.contains(id))
+                        .collect();
+                    if plain {
+                        let extra = count.saturating_sub(1).min(staying.len().saturating_sub(2));
+                        for worker_id in staying.iter().rev().take(extra) {
+                            if let Some(retire) = workers[*worker_id].retire.as_ref() {
+                                retire.request_cleanup();
+                                leaving.push(*worker_id);
+                            }
+                        }
+                    }
+                    // The last one goes the tracked way; never the node's
+                    // only worker that is staying.
+                    (staying.len() > 1).then(|| ScaleOperation::Remove {
+                        node_index,
+                        worker_id: staying.first().copied(),
+                    })
+                }
+                operation => operation,
+            };
             if let Some(operation) = operation {
                 match operation {
+                    ScaleOperation::RemoveMany { .. } => {}
                     ScaleOperation::AddMany { node_index, count } => {
                         let before = active_by_node[node_index].len();
                         for _ in 0..count {
@@ -6696,14 +9511,21 @@ where
                     // Scaling floor: never retire a node's last worker. A node
                     // with an open epoch must keep a worker to finish it.
                     ScaleOperation::Remove { node_index, .. }
-                        if active_by_node[node_index].len() <= 1 => {}
+                        if active_by_node[node_index]
+                            .iter()
+                            .filter(|id| !leaving.contains(id))
+                            .count()
+                            <= 1 => {}
                     ScaleOperation::Remove {
                         node_index,
                         worker_id,
                     } => {
-                        if let Some(worker_id) =
-                            worker_id.or_else(|| active_by_node[node_index].first().copied())
-                        {
+                        if let Some(worker_id) = worker_id.or_else(|| {
+                            active_by_node[node_index]
+                                .iter()
+                                .copied()
+                                .find(|id| !leaving.contains(id))
+                        }) {
                             if let Some(router) = &links[stages[node_index].input_link].router {
                                 // A keyed node's worker leaves through its
                                 // queue: it hands its keys on, then retires.
@@ -6723,8 +9545,7 @@ where
                                     .iter()
                                     .copied()
                                     .find(|candidate| *candidate != worker_id)
-                                {
-                                    if let Some(retire) = workers[worker_id].retire.as_ref() {
+                                    && let Some(retire) = workers[worker_id].retire.as_ref() {
                                         let (state_sender, state_receiver) =
                                             channel::unbounded::<BoxedAny>();
                                         retire.request_transfer(state_sender);
@@ -6738,7 +9559,6 @@ where
                                         controls[node_index].scaling_state =
                                             NodeScalingState::Merging;
                                     }
-                                }
                             } else if let Some(retire) = workers[worker_id].retire.as_ref() {
                                 retire.request_cleanup();
                                 pending_scale = Some(PendingScale::Remove {
@@ -6770,10 +9590,13 @@ where
         );
 
         let active_count: usize = active_by_node.iter().map(Vec::len).sum();
+        // External loops are waited for too: they may still emit, or report
+        // a failure, after every internal worker has gone.
         if (shutdown.load(Ordering::Acquire)
             || abort.load(Ordering::Acquire)
             || stored_failure.is_some())
             && active_count == 0
+            && external_live.load(Ordering::Acquire) == 0
         {
             drain_internal_failures(&internal_failure_receiver, &abort, &mut stored_failure);
             break;
@@ -6884,6 +9707,15 @@ fn drain_internal_failures<E>(
                     message: format!("external node `{node}` reported an invalid error type"),
                 },
             },
+            InternalFailure::ExternalPanic { node, message } => PiperError::NodePanicked {
+                worker: node.clone(),
+                node,
+                epoch: None,
+                message,
+            },
+            InternalFailure::ExternalStuck { node, message } => {
+                PiperError::NodeStuck { node, message }
+            }
             InternalFailure::Node { node, failure } => match failure.downcast::<NodeFailure<E>>() {
                 Ok(failure) => {
                     node_failure_to_piper_error_for(&node, format!("{node} (epoch release)"), *failure)
@@ -7077,6 +9909,8 @@ where
         core_affinity: node_extras[node_index].core_affinity.clone(),
         key_handoff,
         track_resources: node_extras[node_index].track_resources,
+        #[cfg(feature = "error-policy")]
+        error_sink: stage.error_sink.clone(),
     };
     workers[worker_id].active_node = Some(node_index);
     workers[worker_id].retire = Some(retire);
@@ -7272,14 +10106,13 @@ impl<'a> WorkTiming<'a> {
         } else {
             nanos
         };
-        if let Some(start) = self.sample_start.take() {
-            if let Some(cpu) = cputime::thread_nanos() {
+        if let Some(start) = self.sample_start.take()
+            && let Some(cpu) = cputime::thread_nanos() {
                 let off_cpu = nanos.saturating_sub(cpu.saturating_sub(start)) / self.items;
                 self.stats
                     .off_cpu_sample
                     .store(off_cpu.saturating_add(1), Ordering::Relaxed);
             }
-        }
         self.stats.process_nanos.fetch_add(nanos, Ordering::Relaxed);
         self.stats
             .processed_items
@@ -7417,6 +10250,15 @@ fn run_assignment<E, const SPECIAL: bool>(
     assignment.stats.phase.store(PHASE_WORKING, Ordering::Relaxed);
     let _phase = PhaseGuard(&assignment.stats);
     let mut waiting = false;
+    // A node whose output link charges a budget pays for an item before it
+    // makes it.
+    // Ordered nodes and epoch joins hold their items and emit from the
+    // epoch release, not from `process`: nothing to pay for ahead.
+    let precharge = if special && assignment.track_resources && assignment.stage.epoch_hook().is_none() {
+        assignment.output.charged_policy()
+    } else {
+        None
+    };
 
     loop {
         if assignment.abort.load(Ordering::Acquire) {
@@ -7426,8 +10268,8 @@ fn run_assignment<E, const SPECIAL: bool>(
 
         // Checked for every item, so only a read here: the flag is set after
         // its request was sent, and the drain clears it before reading them.
-        if assignment.merge_pending.load(Ordering::Acquire) {
-            if let Err(failure) = drain_merge_requests(
+        if assignment.merge_pending.load(Ordering::Acquire)
+            && let Err(failure) = drain_merge_requests(
                 worker_id,
                 node_index,
                 assignment.stage.as_ref(),
@@ -7444,7 +10286,6 @@ fn run_assignment<E, const SPECIAL: bool>(
                 });
                 return;
             }
-        }
 
         if let Some(retire) = assignment.retire.take_request() {
             exit = WorkerExit::Retire(retire);
@@ -7534,13 +10375,27 @@ fn run_assignment<E, const SPECIAL: bool>(
         }
 
         assignment.input_stats.drain();
+        // Held while this worker makes an item before any has been weighed.
+        let first_turn = match &precharge {
+            Some(policy) if special => match policy.precharge() {
+                Ok(turn) => turn,
+                Err(()) => {
+                    exit = WorkerExit::Abort;
+                    break;
+                }
+            },
+            _ => None,
+        };
         let result = assignment
             .stage
             .process_box(state.as_mut(), input, ctx.as_mut());
+        drop(first_turn);
         if special && assignment.track_resources {
             // The item has been processed: its charge goes back, unless the
-            // node took it over.
+            // node took it over, and so does a charge set aside for an emit
+            // that did not come.
             budget::clear_input_charge();
+            budget::clear_forward_charge();
         }
         match result {
             Ok(None) => {}
@@ -7550,6 +10405,21 @@ fn run_assignment<E, const SPECIAL: bool>(
                 }
             }
             Err(failure) => {
+                // A node with an error policy may skip the item instead.
+                #[cfg(feature = "error-policy")]
+                let failure = match &assignment.error_sink {
+                    Some(sink) => match sink.absorb(failure, worker_name) {
+                        Ok(epoch) => {
+                            if let (Some(rt), Some(epoch)) = (&epoch_rt, epoch) {
+                                rt.finish(input_link, epoch);
+                            }
+                            timing.item_done();
+                            continue;
+                        }
+                        Err(failure) => failure,
+                    },
+                    None => failure,
+                };
                 let _ = event_sender.send(WorkerEvent::Failed {
                     worker_id,
                     node_index,
@@ -7803,8 +10673,8 @@ fn run_weighted_branch_assignment<E>(
 
                 let mut message = message;
                 let mut finished_epoch = None;
-                if let Some(branch) = &assignment.epoch {
-                    if let Some((tag, src)) = (branch.access.read)(&message) {
+                if let Some(branch) = &assignment.epoch
+                    && let Some((tag, src)) = (branch.access.read)(&message) {
                         let (link, out_src) = if route_left {
                             (branch.left_link, branch.left_src)
                         } else {
@@ -7823,7 +10693,6 @@ fn run_weighted_branch_assignment<E>(
                         branch.rt.add_item(link, tag.epoch);
                         finished_epoch = Some(tag.epoch);
                     }
-                }
 
                 let sent = output.send(message);
                 if let (Some(branch), Some(epoch)) = (&assignment.epoch, finished_epoch) {
@@ -7908,12 +10777,11 @@ fn drain_worker_events<E>(
                         worker_id: pending_worker,
                         ..
                     }) if *pending_worker == worker_id
-                ) {
-                    if let Some(PendingScale::Add { node_index, .. }) = pending_scale.take() {
+                )
+                    && let Some(PendingScale::Add { node_index, .. }) = pending_scale.take() {
                         record_node_operation(controls, node_index, ScaleDirection::Add);
                         mark_node_settling(controls, node_index);
                     }
-                }
             }
             WorkerEvent::Parked {
                 worker_id,
@@ -7929,6 +10797,16 @@ fn drain_worker_events<E>(
                 controls[node_index].processed_count = controls[node_index]
                     .processed_count
                     .saturating_add(left.processed_items);
+                // The profile gets it at the next sample, or when the
+                // supervisor ends: a node that does all its work inside
+                // one sample is otherwise not in the profile at all.
+                let kept = &mut controls[node_index].left_for_profile;
+                // As a sample counts it: the wait for room downstream is not
+                // part of the time an item takes.
+                kept.0 += left.process_nanos as f64;
+                kept.1 += left.processed_items;
+                kept.2 += left.cpu_nanos;
+                kept.3 += left.cpu_items;
                 workers[worker_id].key_slot = None;
                 workers[worker_id].active_node = None;
                 workers[worker_id].retire = None;
@@ -7982,15 +10860,14 @@ fn drain_worker_events<E>(
                                 let stage = &stages[*node_index];
                                 if stage.return_state_on_exit {
                                     returned_states.push(state);
-                                } else if let Some(stage_impl) = stage.stage.as_ref() {
-                                    if let Err(failure) = stage_impl.cleanup_box(state) {
+                                } else if let Some(stage_impl) = stage.stage.as_ref()
+                                    && let Err(failure) = stage_impl.cleanup_box(state) {
                                         abort.store(true, Ordering::Release);
                                         *stored_failure = Some(node_failure_to_piper_error(
                                             "piper-supervisor",
                                             failure,
                                         ));
                                     }
-                                }
                             }
                             *pending_scale = None;
                             continue;
@@ -8078,11 +10955,92 @@ fn drain_worker_events<E>(
                 // A deadlock report is the cause; the waits it cancelled are
                 // only its consequence.
                 if !matches!(stored_failure, Some(PiperError::BudgetDeadlock { .. })) {
+                    // Workers are pooled and named by number; the node's name
+                    // goes in front so the error says which node failed.
+                    let worker = format!("{node}/{worker}");
                     *stored_failure =
                         Some(node_failure_to_piper_error_for(node, worker, failure));
                 }
             }
             WorkerEvent::Stopped => {}
+        }
+    }
+}
+
+/// A worker asked to leave does so between two items. One that is held up in
+/// its item (waiting for a lock, a connection, a slow reply) can take any
+/// length of time over it while others of its node finish one item after
+/// another, and where those others keep taking the very thing it waits for
+/// it may never get there. Which worker leaves does not matter, so a request
+/// that sat through a whole sample in which its worker finished nothing goes
+/// to one that is finishing items.
+///
+/// Those are also the ones that get the node's work done, and the others may
+/// be held up for good reason (long items). So the node keeps at least half
+/// as many finishing workers as it has had in a sample since the requests
+/// were made (`finishing_most`, by node): where the ones that leave are
+/// replaced from among the held up this goes on every sample, and where they
+/// are not it stops. Not for keyed nodes and nodes that merge
+/// state: there a particular worker's state is on its way to another.
+fn hand_on_retirements<E>(
+    active_by_node: &[Vec<usize>],
+    stages: &[RuntimeNode<E>],
+    links: &[Link],
+    workers: &[WorkerSlot<E>],
+    leaving: &mut [usize],
+    pending_scale: &mut Option<PendingScale>,
+    finishing_most: &mut [usize],
+) where
+    E: Debug + Display + Send + 'static,
+{
+    if leaving.is_empty() && !matches!(pending_scale, Some(PendingScale::Remove { .. })) {
+        finishing_most.fill(0);
+        return;
+    }
+    let finished_none =
+        |id: usize| workers[id].stats.last_sample_items.load(Ordering::Relaxed) == 0;
+    for (node_index, active) in active_by_node.iter().enumerate() {
+        if links[stages[node_index].input_link].router.is_some()
+            || node_has_merge_state(&stages[node_index])
+        {
+            continue;
+        }
+        let pending = match pending_scale {
+            Some(PendingScale::Remove { worker_id, .. }) => Some(*worker_id),
+            _ => None,
+        };
+        let asked = |id: &usize| pending == Some(*id) || leaving.contains(id);
+        let held_up: Vec<usize> =
+            active.iter().copied().filter(|id| asked(id) && finished_none(*id)).collect();
+        if held_up.is_empty() {
+            finishing_most[node_index] = 0;
+            continue;
+        }
+        let finishing: Vec<usize> =
+            active.iter().copied().filter(|id| !asked(id) && !finished_none(*id)).collect();
+        let most = &mut finishing_most[node_index];
+        *most = (*most).max(finishing.len());
+        let spare = finishing.len().saturating_sub(most.div_ceil(2));
+        for (from, to) in held_up.into_iter().zip(finishing).take(spare) {
+            let (Some(from_retire), Some(to_retire)) =
+                (workers[from].retire.as_ref(), workers[to].retire.as_ref())
+            else {
+                continue;
+            };
+            if !from_retire.withdraw() {
+                continue;
+            }
+            to_retire.request_cleanup();
+            match pending_scale {
+                Some(PendingScale::Remove { worker_id, .. }) if *worker_id == from => {
+                    *worker_id = to;
+                }
+                _ => {
+                    if let Some(entry) = leaving.iter_mut().find(|id| **id == from) {
+                        *entry = to;
+                    }
+                }
+            }
         }
     }
 }
@@ -8257,6 +11215,7 @@ fn collect_node_samples<E>(
             sample.cpu_nanos += taken.cpu_nanos;
             sample.cpu_items += taken.cpu_items;
             sample.processed_items += taken.processed_items;
+            stats.last_sample_items.store(taken.processed_items, Ordering::Relaxed);
             stats.collections.fetch_add(1, Ordering::Relaxed);
         }
 
@@ -8264,9 +11223,14 @@ fn collect_node_samples<E>(
         control.last_sample_processed = sample.processed_items;
         control.last_sample_cpu_nanos = sample.cpu_nanos;
         control.last_sample_cpu_items = sample.cpu_items;
+        control.last_sample_process_nanos = sample.process_nanos;
+        control.last_sample_occupied_nanos = 0.0;
+        control.last_sample_occupied_items = 0;
         if !control.settling {
             let window = worker_ids.len() as f64 * duration_nanos_u64(sample_elapsed) as f64;
             let idle = sample.wait_nanos.saturating_add(sample.blocked_nanos) as f64;
+            control.last_sample_occupied_nanos = (window - idle).max(0.0);
+            control.last_sample_occupied_items = sample.processed_items;
             control.occupied_nanos = control.occupied_nanos * OCCUPIED_KEEP + (window - idle);
             control.occupied_items =
                 control.occupied_items * OCCUPIED_KEEP + sample.processed_items as f64;
@@ -8399,6 +11363,12 @@ enum ScaleOperation {
         node_index: usize,
         count: usize,
     },
+    /// Flow scaling: several workers at once from a node far above its
+    /// target, to make room under the thread cap for a node below its own.
+    RemoveMany {
+        node_index: usize,
+        count: usize,
+    },
     Remove {
         node_index: usize,
         worker_id: Option<usize>,
@@ -8474,6 +11444,15 @@ const FLOW_SCALE_DOWN_AFTER: Duration = Duration::from_millis(500);
 /// shorter than the scale-down hold so that a node finishing a backlog is not
 /// slowed down for the last of it.
 const FLOW_DRAIN_SECS: f64 = 0.25;
+/// With at least this many outputs waiting to be read, and they at least
+/// half of all that is queued, the consumer is what limits the pipeline.
+/// A pipeline allowed to hold fewer items than this never reaches it, and a
+/// slow consumer there reads as a sender held back. A smaller count has not
+/// been measured: beside other work a reader that is briefly off the
+/// processors leaves a few outputs waiting, and must not read as the limit.
+const FLOW_CONSUMER_BOUND_LEAST: usize = 8;
+/// A send that takes less than this was not held back.
+const SOURCE_HELD_LEAST: Duration = Duration::from_micros(20);
 
 /// Flow scaling: measures, plans the whole graph and stores each node's
 /// target in `desired_workers`.
@@ -8488,6 +11467,9 @@ fn update_flow_targets(
     thread_cap: usize,
     now: Instant,
     memory_gate: Option<&resources::MemoryGate>,
+    sample_elapsed: Duration,
+    fair_share: bool,
+    source_held_nanos: u64,
 ) {
     for (node, control) in controls.iter().enumerate() {
         state.observe_node(
@@ -8513,6 +11495,35 @@ fn update_flow_targets(
             .sum();
         state.observe_link(link, control.delta_arrivals, produced_from);
     }
+    // Beside other work the pipeline's threads get only their share of the
+    // cores. Unless told to keep to that share, the budget grows while more
+    // threads are found to bring more.
+    let cpu_budget = if fair_share {
+        cpu_budget
+    } else {
+        let mut sample = flow::MachineSample {
+            cores: cpu_budget / FLOW_CPU_BUDGET_PER_CORE,
+            elapsed_secs: sample_elapsed.as_secs_f64(),
+            ..Default::default()
+        };
+        for (node, control) in controls.iter().enumerate() {
+            if control.is_external {
+                continue;
+            }
+            let items = control.last_sample_processed as f64;
+            let cpu = items * state.measured_cpu_secs(node);
+            if cpu <= 0.0 {
+                continue;
+            }
+            if state.is_waiting(node) {
+                sample.waiting_cpu_secs += cpu;
+            } else {
+                sample.cpu_secs += cpu;
+                sample.work_secs += control.last_sample_process_nanos as f64 / 1e9;
+            }
+        }
+        cpu_budget * state.observe_machine(sample, now)
+    };
 
     let limits: Vec<flow::NodeLimits> = controls
         .iter()
@@ -8526,6 +11537,12 @@ fn update_flow_targets(
                     ResolvedThreadPolicy::Scalable(policy) => (1, policy.max_threads),
                     ResolvedThreadPolicy::ImplicitSupport => (1, thread_cap),
                 }
+            };
+            // Limits set through `PiperControl` replace the node's own.
+            #[cfg(feature = "control")]
+            let (min, max) = match control.limit_override {
+                Some((low, high)) if !control.is_weighted_branch => (low, high.min(thread_cap)),
+                _ => (min, max),
             };
             let max = match state.ceiling(node) {
                 Some(ceiling) => max.min(ceiling.max(min)),
@@ -8564,12 +11581,30 @@ fn update_flow_targets(
             },
         })
         .collect();
+    // A sender that was held back would have sent more: what arrived in the
+    // time it was not waiting is the rate it offers. Without this a pipeline
+    // with a small limit on what it holds plans from its own throughput, and
+    // where its workers get less than a processor each (beside other work)
+    // each plan is smaller than the last. Not when the outputs are what
+    // waits: then the consumer is the limit, and more workers bring nothing.
+    let queued: usize = links.iter().map(|link| link.len).sum();
+    let output_queued = links[topology.output_link()].len;
+    let consumer_bound = output_queued >= FLOW_CONSUMER_BOUND_LEAST && output_queued * 2 >= queued;
+    let held_back = if consumer_bound {
+        1.0
+    } else {
+        flow::offered_factor(source_held_nanos as f64 / 1e9, sample_elapsed.as_secs_f64())
+    };
     let link_rates: Vec<flow::LinkRates> = links
         .iter()
         .enumerate()
         .map(|(link, control)| flow::LinkRates {
             backlog: effective_backlog_len(control),
-            arrival_rate: control.arrival_rate.max(0.0),
+            arrival_rate: if topology.producers(link).is_empty() {
+                control.arrival_rate.max(0.0) * held_back
+            } else {
+                control.arrival_rate.max(0.0)
+            },
             ratio: state.ratio(link),
         })
         .collect();
@@ -8592,6 +11627,33 @@ fn update_flow_targets(
     }
 }
 
+/// Items an earlier run's time per item counts as when a seeded node's own
+/// first samples are averaged in. Small, so that a busy node's measurements
+/// replace a wrong profile within a sample or two.
+const SEED_WEIGHT_ITEMS: f64 = 16.0;
+
+/// Starts flow scaling from a profile: puts the profile's measurements where
+/// each node's own will go. No worker is started for them: a seeded node
+/// still begins at its own starting count, and takes the count planned from
+/// the profile in one step as soon as there is work to plan for.
+fn seed_flow_state(seed: &profile::Profile, state: &mut flow::State, controls: &mut [NodeControl]) {
+    for (node, entry) in seed.nodes.iter().enumerate() {
+        if entry.items == 0 || entry.service_secs <= 0.0 || controls[node].is_external {
+            continue;
+        }
+        state.seed_node(node, entry.service_secs, entry.cpu_secs, entry.off_cpu_secs);
+        let control = &mut controls[node];
+        control.occupied_service_secs = entry.service_secs;
+        control.occupied_items = SEED_WEIGHT_ITEMS;
+        control.occupied_nanos = SEED_WEIGHT_ITEMS * entry.service_secs * 1e9;
+    }
+    for (link, entry) in seed.links.iter().enumerate() {
+        if entry.items > 0 {
+            state.seed_ratio(link, entry.outputs_per_input);
+        }
+    }
+}
+
 /// Seconds a worker of the node is taken up per item, zero while unknown.
 fn occupied_service_secs(control: &NodeControl) -> f64 {
     control.occupied_service_secs
@@ -8600,16 +11662,19 @@ fn occupied_service_secs(control: &NodeControl) -> f64 {
 /// Flow scaling: one step from the current worker counts toward the targets.
 fn choose_flow_operation(
     active_by_node: &[Vec<usize>],
+    leaving_by_node: &[usize],
     controls: &[NodeControl],
     state: &mut flow::State,
     thread_cap: usize,
     now: Instant,
+    draining: bool,
 ) -> Option<ScaleOperation> {
     // The node furthest above its target, and whether it has been above it
     // long enough to shrink without being asked to make room.
     let mut most_over: Option<(usize, usize, bool)> = None;
     for (node, control) in controls.iter().enumerate() {
-        let active = active_by_node[node].len();
+        // Workers already asked to leave are not surplus again.
+        let active = active_by_node[node].len().saturating_sub(leaving_by_node[node]);
         let over = active > control.desired_workers.max(1);
         let hold = match control.thread_policy {
             ResolvedThreadPolicy::Scalable(policy) => policy.scale_down_after,
@@ -8628,9 +11693,15 @@ fn choose_flow_operation(
     let mut most_under: Option<(usize, f64)> = None;
     for (node, control) in controls.iter().enumerate() {
         let active = active_by_node[node].len();
-        if active >= control.desired_workers
-            || !node_can_scale(control)
-            || state.growth_on_hold(node)
+        // While a graceful shutdown drains, a node with no workers has
+        // finished (its input ended) and cannot be grown.
+        if active >= control.desired_workers {
+            state.at_target(node);
+            continue;
+        }
+        if !node_can_scale(control)
+            || (state.growth_on_hold(node) && !state.trusted(node))
+            || (draining && active == 0)
         {
             continue;
         }
@@ -8642,14 +11713,23 @@ fn choose_flow_operation(
 
     if let Some((node, _)) = most_under {
         let room = thread_cap.saturating_sub(active_worker_count(active_by_node));
+        let gap = controls[node].desired_workers - active_by_node[node].len();
         if room == 0 {
-            // Make room first, without waiting out the hold.
-            return most_over.map(|(node_index, _, _)| ScaleOperation::Remove {
+            // Make room first, without waiting out the hold: as many as the
+            // node below its target is short of, from the node furthest over.
+            return most_over.map(|(node_index, excess, _)| ScaleOperation::RemoveMany {
                 node_index,
-                worker_id: None,
+                count: excess.min(gap).max(1),
             });
         }
-        let gap = controls[node].desired_workers - active_by_node[node].len();
+        // A node still on a profile's figures takes its whole gap: the
+        // profile has seen it at that size.
+        if state.trusted(node) {
+            return Some(ScaleOperation::AddMany {
+                node_index: node,
+                count: gap.min(room),
+            });
+        }
         return Some(ScaleOperation::AddMany {
             node_index: node,
             // At most a quadrupling per step, so one bad estimate cannot
@@ -8662,6 +11742,19 @@ fn choose_flow_operation(
     }
 
     match most_over {
+        // A suspected ceiling is checked by stepping down, and the check is
+        // only as good as it is prompt: the whole step at once.
+        Some((node_index, excess, true))
+            if state.shrink_now(
+                node_index,
+                active_by_node[node_index].len().saturating_sub(leaving_by_node[node_index]),
+            ) =>
+        {
+            Some(ScaleOperation::RemoveMany {
+                node_index,
+                count: excess,
+            })
+        }
         Some((node_index, _, true)) => Some(ScaleOperation::Remove {
             node_index,
             worker_id: None,
@@ -8989,9 +12082,7 @@ where
     E: Debug + Display + Send + 'static,
 {
     nodes.iter().enumerate().filter_map(move |(index, node)| {
-        node.output_links
-            .iter()
-            .any(|&output| output == link_index)
+        node.output_links.contains(&link_index)
             .then_some(index)
     })
 }
@@ -9121,14 +12212,12 @@ fn update_snapshot<E>(
     snapshot.anchors = controls
         .iter()
         .enumerate()
-        .filter_map(|(index, control)| {
-            control.is_anchor.then(|| AnchorSnapshot {
+        .filter(|&(_index, control)| control.is_anchor).map(|(index, control)| AnchorSnapshot {
                 node_index: index,
                 node_name: stages[index].name.clone(),
                 active_threads: active_by_node[index].len(),
                 last_pressure_reason: control.last_anchor_pressure_reason,
             })
-        })
         .collect();
     snapshot.parked_threads = parked_threads;
     snapshot.total_active_workers = active_worker_count(active_by_node);
@@ -9202,6 +12291,12 @@ impl HostMemory {
     }
 }
 
+/// Turns the payload of a caught panic (from `std::panic::catch_unwind` or a
+/// thread's `join`) into its message: the `String` or `&'static str` the panic
+/// was raised with, or `<non-string panic payload>` for anything else. Piper
+/// fills the `message` of its panic errors with it. It is public for the loop
+/// of an external node that catches a panic and reports it with
+/// [`ExternalNode::fail_panicked`].
 pub fn panic_payload_to_string(payload: Box<dyn Any + Send + 'static>) -> String {
     if let Some(s) = payload.downcast_ref::<String>() {
         s.clone()
@@ -9269,10 +12364,14 @@ mod tests {
             last_sample_processed: 0,
             last_sample_cpu_nanos: 0,
             last_sample_cpu_items: 0,
+            last_sample_process_nanos: 0,
             off_cpu_samples: Vec::new(),
             occupied_nanos: 0.0,
             occupied_items: 0.0,
             occupied_service_secs: 0.0,
+            last_sample_occupied_nanos: 0.0,
+            last_sample_occupied_items: 0,
+            left_for_profile: (0.0, 0, 0, 0),
             scaling_state: NodeScalingState::Eligible,
             settling: false,
             settle_samples: 0,
@@ -9281,6 +12380,8 @@ mod tests {
             last_anchor_pressure_reason: None,
             last_operation: None,
             times: NodeTimes::default(),
+            #[cfg(feature = "control")]
+            limit_override: None,
         }
     }
 
@@ -9333,6 +12434,8 @@ mod tests {
                 is_external: false,
                 external_index: None,
                 return_state_on_exit: false,
+                #[cfg(feature = "error-policy")]
+                error_sink: None,
             })
             .collect()
     }
@@ -9680,5 +12783,70 @@ mod tests {
         piper.shutdown();
         let error = piper.join().expect_err("cleanup failure should fail join");
         assert!(matches!(error, PiperError::UserCleanup { .. }));
+    }
+
+    fn flow_controls(desired: &[usize]) -> Vec<NodeControl> {
+        desired
+            .iter()
+            .map(|desired| NodeControl {
+                desired_workers: *desired,
+                ..support_control()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn flow_scaling_sheds_what_the_short_node_needs_when_the_cap_is_full() {
+        // Node 0 has ten workers and wants two; node 1 has two and wants
+        // twelve; the cap of twelve is full.
+        let controls = flow_controls(&[2, 12]);
+        let active = vec![(0..10).collect::<Vec<usize>>(), (10..12).collect()];
+        let mut state = flow::State::new(2, 3);
+        let operation = choose_flow_operation(
+            &active,
+            &[0, 0],
+            &controls,
+            &mut state,
+            12,
+            Instant::now(),
+            false,
+        );
+        assert!(matches!(
+            operation,
+            Some(ScaleOperation::RemoveMany { node_index: 0, count: 8 })
+        ));
+    }
+
+    #[test]
+    fn flow_scaling_does_not_shed_workers_that_are_already_leaving() {
+        let controls = flow_controls(&[2, 12]);
+        let active = vec![(0..10).collect::<Vec<usize>>(), (10..12).collect()];
+        let mut state = flow::State::new(2, 3);
+        // Eight of node 0's ten have been asked to leave and are finishing
+        // their items: the two that stay are what the node wants.
+        let operation = choose_flow_operation(
+            &active,
+            &[8, 0],
+            &controls,
+            &mut state,
+            12,
+            Instant::now(),
+            false,
+        );
+        assert!(operation.is_none());
+        // Five leaving: three more are surplus, not eight.
+        let operation = choose_flow_operation(
+            &active,
+            &[5, 0],
+            &controls,
+            &mut state,
+            12,
+            Instant::now(),
+            false,
+        );
+        assert!(matches!(
+            operation,
+            Some(ScaleOperation::RemoveMany { node_index: 0, count: 3 })
+        ));
     }
 }

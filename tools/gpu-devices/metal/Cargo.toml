@@ -1,0 +1,37 @@
+[package]
+name = "gpu-metal"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "A Piper device node on Metal compute, run through the gpu-harness job"
+
+# Not part of Piper's build: Piper has no GPU dependency (see the workspace
+# `exclude` in the repository's Cargo.toml). Builds on macOS only.
+
+[dependencies]
+gpu-harness = { path = "../harness" }
+piper = { path = "../../..", features = ["device"] }
+# The objc2 family is the maintained Metal binding (the `metal` crate is
+# deprecated). Pinned exactly: main.rs was written against these versions'
+# signatures (which methods are `unsafe`, what they return).
+objc2 = "=0.6.5"
+block2 = "=0.6.2"
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSError"] }
+objc2-metal = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "MTLAllocation",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLComputeCommandEncoder",
+    "MTLComputePipeline",
+    "MTLDevice",
+    "MTLLibrary",
+    "MTLResource",
+    "MTLTypes",
+] }
+
+[profile.release]
+debug = 1

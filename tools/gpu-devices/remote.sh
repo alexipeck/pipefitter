@@ -1,0 +1,23 @@
+#!/bin/sh
+# Copies this checkout to another machine over ssh, builds one backend crate
+# there and runs it. Nothing is ever deleted on the other machine.
+#
+#   remote.sh <ssh-host> <remote-dir> <crate> [arguments for the backend...]
+#   remote.sh gpu-box work/piper-gpu-trials vulkan raw secs=5
+#
+# The checkout goes to <remote-dir>/piper and the build to <remote-dir>/target
+# (set REMOTE_TARGET to put the build elsewhere). SYNC=0 skips the copy.
+set -eu
+host=$1
+dir=$2
+crate=$3
+shift 3
+root=$(cd "$(dirname "$0")/../.." && pwd)
+if [ "${SYNC:-1}" = 1 ]; then
+    rsync -a --exclude target --exclude .git --exclude docs/journal "$root/" "$host:$dir/piper/"
+fi
+target=${REMOTE_TARGET:-$dir/target}
+# `exec env` so that a relative <remote-dir> is taken from the home directory.
+ssh "$host" "cd $dir/piper/tools/gpu-devices/$crate && target=\$(cd ~ && mkdir -p $target && cd $target && pwd) && \
+    PATH=\$HOME/.cargo/bin:\$PATH CARGO_TARGET_DIR=\$target cargo build --release --quiet ${CARGO_ARGS:-} && \
+    PATH=\$HOME/.cargo/bin:\$PATH CARGO_TARGET_DIR=\$target cargo run --release --quiet ${CARGO_ARGS:-} -- $*"

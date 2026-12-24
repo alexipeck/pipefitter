@@ -84,6 +84,10 @@ impl Topology {
     pub(crate) fn producers(&self, link: usize) -> &[usize] {
         &self.producers[link]
     }
+
+    pub(crate) fn output_link(&self) -> usize {
+        self.output_link
+    }
 }
 
 /// What the planner may do with a node.
@@ -154,6 +158,29 @@ fn workers_for(load: f64) -> usize {
         return usize::MAX;
     }
     (load - 0.05).ceil().max(0.0) as usize
+}
+
+/// The largest share of a sample for which senders count as held back.
+/// At this share they are taken to offer `1 / (1 - share)` times what
+/// arrived, and no more however long they waited: a sender that waited the
+/// whole sample says the pipeline is full, not how much it would take.
+const HELD_MOST: f64 = 0.9;
+
+/// What to multiply the arrival rate of a source link by, given that its
+/// senders spent `held_secs` of the last `elapsed_secs` waiting for room (at
+/// a bounded input link, an in-flight limit or a backlog limit).
+///
+/// A sender that was held back would have sent more: what arrived in the
+/// time it was not waiting is the rate it offers. Without this a pipeline
+/// with a small limit on what it holds plans from its own throughput, and
+/// where its workers get less than a processor each, each plan is smaller
+/// than the last. With several senders the time is their sum and may pass
+/// the sample's length; it is capped the same.
+pub(crate) fn offered_factor(held_secs: f64, elapsed_secs: f64) -> f64 {
+    if elapsed_secs <= 0.0 || held_secs <= 0.0 || !held_secs.is_finite() {
+        return 1.0;
+    }
+    1.0 / (1.0 - (held_secs / elapsed_secs).clamp(0.0, HELD_MOST))
 }
 
 pub(crate) fn plan(
@@ -284,6 +311,10 @@ pub(crate) fn plan(
 
 const RATIO_ALPHA: f64 = 0.30;
 const CPU_ALPHA: f64 = 0.30;
+
+/// Items a profile's processor time per item counts as when a seeded node's
+/// own first samples are averaged in.
+const SEED_CPU_ITEMS: f64 = 16.0;
 /// Samples of steady work before an added worker's effect is judged.
 const PROBE_SAMPLES: u32 = 5;
 /// A node counts as waiting when its workers are off the processors for more
@@ -318,6 +349,182 @@ const CHECK_STEP: f64 = 0.5;
 /// than for a probe, because the measured time per item trails a change.
 const CHECK_SAMPLES: u32 = 8;
 const CHECK_MAX_AGE: Duration = Duration::from_secs(3);
+
+/// Other work on the machine is taken to be holding the pipeline's workers
+/// off the processors when they are on them for less than this share of the
+/// time they could be: their time on items by the clock, or the cores left
+/// to them if that is less, against the processor time they got.
+const PUSH_START: f64 = 1.25;
+/// Below this the machine is taken to be quiet again.
+const PUSH_END: f64 = 1.10;
+/// How long the workers have to be held off before it is acted on. Several
+/// times `PUSH_MEMORY`, so that the figure the trial is judged against has
+/// forgotten the quiet machine.
+const PUSH_AFTER: Duration = Duration::from_millis(500);
+/// How long the machine has to be quiet before the budget goes back.
+const PUSH_EASE_AFTER: Duration = Duration::from_millis(250);
+/// The most the processor budget is multiplied by.
+const PUSH_MOST: f64 = 4.0;
+/// How long the larger budget is tried before its effect is judged, and the
+/// least it must have added to the processor time the computing nodes get
+/// (counted as items processed times each node's processor time per item, so
+/// it is work done, not threads spinning) to be kept.
+/// Without this, a node whose workers queue for a lock inside `process`
+/// (which looks the same from outside: time on the clock, none on a
+/// processor) would be given more of them.
+const PUSH_TRIAL: Duration = Duration::from_millis(600);
+const PUSH_MIN_GAIN: f64 = 0.05;
+/// After a trial that brought nothing, how long before the next.
+const PUSH_FIRST_HOLD: Duration = Duration::from_secs(5);
+const PUSH_MAX_HOLD: Duration = Duration::from_secs(60);
+/// The measurements are averaged over about this long.
+const PUSH_MEMORY: Duration = Duration::from_millis(150);
+/// Nodes that compute must be using at least this many cores for any of it
+/// to apply.
+const PUSH_MIN_CORES: f64 = 0.5;
+
+/// One sample of how the machine treated the pipeline's workers.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MachineSample {
+    /// Cores on the machine.
+    pub(crate) cores: f64,
+    pub(crate) elapsed_secs: f64,
+    /// Worker-seconds the computing nodes spent on items, by the clock.
+    pub(crate) work_secs: f64,
+    /// Processor seconds those nodes used for them.
+    pub(crate) cpu_secs: f64,
+    /// Processor seconds the waiting nodes used.
+    pub(crate) waiting_cpu_secs: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PushStage {
+    Off { pressed_since: Option<Instant> },
+    Trial { since: Instant, base_rate: f64 },
+    On { eased_since: Option<Instant> },
+    Refused { until: Instant },
+}
+
+/// Taking more than the pipeline's share of a busy machine.
+///
+/// Flow scaling budgets processor time at one core's worth per core, which
+/// on a quiet machine is all there is. Beside other work the pipeline's
+/// threads get only their share of the cores, and the same count of threads
+/// does less. More threads get a larger share. So when the workers that
+/// compute are measurably held off the processors, the budget is multiplied
+/// by how far short they fall, tried for a while and kept only if the
+/// pipeline then processes more.
+#[derive(Clone, Copy, Debug)]
+struct Push {
+    /// Faded sums of the samples.
+    sums: MachineSample,
+    level: f64,
+    stage: PushStage,
+    hold: Duration,
+}
+
+impl Push {
+    fn new() -> Self {
+        Self {
+            sums: MachineSample::default(),
+            level: 1.0,
+            stage: PushStage::Off { pressed_since: None },
+            hold: PUSH_FIRST_HOLD,
+        }
+    }
+
+    /// How far short of the processor time they could use the computing
+    /// workers fall: 1 when they get all of it.
+    fn pressure(&self) -> f64 {
+        let sums = &self.sums;
+        if sums.elapsed_secs <= 0.0 || sums.cpu_secs < PUSH_MIN_CORES * sums.elapsed_secs {
+            return 1.0;
+        }
+        // What they could use: a processor each while on an item, but no
+        // more than the cores the waiting nodes leave. Above that the
+        // pipeline's own threads are queueing for each other.
+        let room = (sums.cores * sums.elapsed_secs - sums.waiting_cpu_secs).max(sums.cpu_secs);
+        (sums.work_secs.min(room) / sums.cpu_secs).max(1.0)
+    }
+
+    /// Cores' worth of work the computing nodes are getting done.
+    fn rate(&self) -> f64 {
+        if self.sums.elapsed_secs > 0.0 {
+            self.sums.cpu_secs / self.sums.elapsed_secs
+        } else {
+            0.0
+        }
+    }
+
+    fn observe(&mut self, sample: MachineSample, now: Instant) -> f64 {
+        if sample.elapsed_secs <= 0.0 {
+            return self.level;
+        }
+        let keep = (-sample.elapsed_secs / PUSH_MEMORY.as_secs_f64()).exp();
+        let sums = &mut self.sums;
+        sums.cores = sample.cores;
+        sums.elapsed_secs = sums.elapsed_secs * keep + sample.elapsed_secs;
+        sums.work_secs = sums.work_secs * keep + sample.work_secs;
+        sums.cpu_secs = sums.cpu_secs * keep + sample.cpu_secs;
+        sums.waiting_cpu_secs = sums.waiting_cpu_secs * keep + sample.waiting_cpu_secs;
+
+        let pressure = self.pressure();
+        let wanted = pressure.clamp(1.0, PUSH_MOST);
+        // The level follows the pressure a part of the way each sample: the
+        // pressure itself moves when the level does.
+        let follow = 1.0 - keep;
+        match self.stage {
+            PushStage::Off { pressed_since } => {
+                self.level = 1.0;
+                if pressure < PUSH_START {
+                    self.stage = PushStage::Off { pressed_since: None };
+                } else {
+                    let since = pressed_since.unwrap_or(now);
+                    self.stage = if now.duration_since(since) >= PUSH_AFTER {
+                        self.level = wanted;
+                        PushStage::Trial { since: now, base_rate: self.rate() }
+                    } else {
+                        PushStage::Off { pressed_since: Some(since) }
+                    };
+                }
+            }
+            PushStage::Trial { since, base_rate } => {
+                self.level += (wanted.max(PUSH_START) - self.level) * follow;
+                if now.duration_since(since) >= PUSH_TRIAL {
+                    if self.rate() >= base_rate * (1.0 + PUSH_MIN_GAIN) {
+                        self.hold = PUSH_FIRST_HOLD;
+                        self.stage = PushStage::On { eased_since: None };
+                    } else {
+                        self.level = 1.0;
+                        self.stage = PushStage::Refused { until: now + self.hold };
+                        self.hold = (self.hold * 2).min(PUSH_MAX_HOLD);
+                    }
+                }
+            }
+            PushStage::On { eased_since } => {
+                self.level += (wanted - self.level) * follow;
+                if pressure >= PUSH_END {
+                    self.stage = PushStage::On { eased_since: None };
+                } else {
+                    let since = eased_since.unwrap_or(now);
+                    self.stage = if now.duration_since(since) >= PUSH_EASE_AFTER {
+                        self.level = 1.0;
+                        PushStage::Off { pressed_since: None }
+                    } else {
+                        PushStage::On { eased_since: Some(since) }
+                    };
+                }
+            }
+            PushStage::Refused { until } => {
+                self.level = 1.0;
+                if now >= until {
+                    self.stage = PushStage::Off { pressed_since: None };
+                }
+            }
+        }
+        self.level
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Probe {
@@ -365,7 +572,35 @@ struct NodeState {
     ceiling: Option<Ceiling>,
     ceiling_hold: Duration,
     over_target_since: Option<Instant>,
+    /// The sums behind `cpu_secs`: processor seconds and items, each sample
+    /// added and both faded by `CPU_ALPHA` per sample.
+    cpu_sum_secs: f64,
+    cpu_sum_items: f64,
+    /// Set by a profile's figures: while it holds, the node's target is
+    /// taken at once, without the steps a node with no history grows by. It
+    /// is cleared once the node has held its target ([`State::at_target`]),
+    /// or when it turns out slower per item than the profile said.
+    trusted: bool,
+    /// The profile's seconds per item, if the profile described a node that
+    /// waits; zero otherwise. What a trusted step is judged against. It is
+    /// in items of `trusted_unit`.
+    trusted_service_secs: f64,
+    /// What an item of the node stands for now, as a multiple of what it
+    /// stood for when the pipeline started ([`State::unit_changed`]). 1 for
+    /// a node whose items never change.
+    unit: f64,
+    /// The unit `trusted_service_secs` is in: the largest `unit` has been
+    /// since the node was seeded.
+    trusted_unit: f64,
 }
+
+/// A trusted node that, once steady, takes more than this many times its
+/// profile's seconds per item is not doing what the profile saw: the workers
+/// it was given in one step are waiting on each other (a lock, a limit on
+/// calls in flight), not on the work. It is then treated like a node whose
+/// added workers brought nothing. Wide enough for a sleep that overruns on a
+/// crowded machine; a wrong suspicion costs one check, which clears it.
+const TRUST_MAX_SLOWDOWN: f64 = 1.5;
 
 /// One tick's measurements of a node.
 #[derive(Clone, Copy, Debug)]
@@ -387,6 +622,7 @@ pub(crate) struct NodeSampleInput {
 pub(crate) struct State {
     nodes: Vec<NodeState>,
     ratios: Vec<f64>,
+    push: Push,
 }
 
 impl State {
@@ -403,15 +639,164 @@ impl State {
                     ceiling: None,
                     ceiling_hold: CEILING_FIRST_HOLD,
                     over_target_since: None,
+                    trusted: false,
+                    trusted_service_secs: 0.0,
+                    unit: 1.0,
+                    trusted_unit: 1.0,
+                    cpu_sum_secs: 0.0,
+                    cpu_sum_items: 0.0,
                 };
                 node_count
             ],
             ratios: vec![1.0; link_count],
+            push: Push::new(),
         }
+    }
+
+    /// Whether `node` is planned as one whose workers wait (on I/O, a lock,
+    /// another service) for part of each item.
+    pub(crate) fn is_waiting(&self, node: usize) -> bool {
+        Self::waiting(&self.nodes[node])
+    }
+
+    /// The measured processor seconds per item of `node`, zero while
+    /// unknown.
+    pub(crate) fn measured_cpu_secs(&self, node: usize) -> f64 {
+        self.nodes[node].cpu_secs
+    }
+
+    /// What the processor budget is multiplied by now.
+    pub(crate) fn push_level(&self) -> f64 {
+        self.push.level
+    }
+
+    /// Takes one sample of how the machine treated the workers and returns
+    /// what to multiply the processor budget by ([`Push`]): 1 on a quiet
+    /// machine, more while other work is holding the workers off the
+    /// processors and more threads have been found to help.
+    pub(crate) fn observe_machine(&mut self, sample: MachineSample, now: Instant) -> f64 {
+        self.push.observe(sample, now)
     }
 
     pub(crate) fn ratio(&self, link: usize) -> f64 {
         self.ratios[link]
+    }
+
+    /// Starts a node from an earlier run's measurements instead of from
+    /// nothing. The node's own measurements replace them as they come in.
+    pub(crate) fn seed_node(
+        &mut self,
+        node: usize,
+        service_secs: f64,
+        cpu_secs: f64,
+        off_cpu_secs: Option<f64>,
+    ) {
+        let state = &mut self.nodes[node];
+        state.trusted = true;
+        state.trusted_unit = state.unit;
+        state.trusted_service_secs = match off_cpu_secs {
+            Some(off_cpu) if off_cpu > 0.0 && off_cpu / (off_cpu + cpu_secs) > WAITING_SHARE => {
+                service_secs
+            }
+            _ => 0.0,
+        };
+        if cpu_secs > 0.0 {
+            state.cpu_secs = cpu_secs;
+            state.cpu_sum_secs = cpu_secs * SEED_CPU_ITEMS;
+            state.cpu_sum_items = SEED_CPU_ITEMS;
+        }
+        if let Some(off_cpu) = off_cpu_secs.filter(|value| *value >= 0.0) {
+            state.off_cpu_secs = Some(off_cpu);
+        }
+    }
+
+    /// Tells the scaler that an item of `node` now stands for `factor` times
+    /// what it stood for: a described pipeline that batches has changed how
+    /// many inputs it puts in a message. The figures a node is *judged*
+    /// against were taken per item of the old size, and are put into the
+    /// new unit or dropped. For some samples after the change the node
+    /// still works on messages of the old size (those queued and those its
+    /// workers hold), so every rule here errs to the side that cannot make
+    /// up a ceiling:
+    ///
+    /// - The profile's time per item that a seeded node is judged against
+    ///   (`TRUST_MAX_SLOWDOWN`) follows the unit up and is not brought
+    ///   down: it stays in the largest unit the node has had since it was
+    ///   seeded. A message is then never held against the time of a smaller
+    ///   one, whichever size the node is still working off. After the unit
+    ///   has shrunk the judgement is the looser for it, by the ratio of the
+    ///   two sizes, until the node's trust ends in the usual way.
+    /// - A judgement of added workers that is under way ([`Probe`]) compares
+    ///   items a second before and after. With a larger unit the time per
+    ///   item from before is multiplied by `factor`; with a smaller one the
+    ///   judgement is given up and the workers stay unjudged, because the
+    ///   node's leftover larger messages would count against them.
+    /// - A ceiling that is still being checked is given up: its check
+    ///   compares items a second across the change. A ceiling that was
+    ///   checked stands; it is a count of workers.
+    /// - The count of steady samples starts again, so nothing is judged on
+    ///   the samples that hold both sizes.
+    ///
+    /// The figures a node is *planned* from (its processor time and its time
+    /// off the processors per item) are left to the node's own samples. They
+    /// are measured on the messages the node is working on, as the arrivals
+    /// they are multiplied by are counted in the messages that arrive, and
+    /// the two change together when the first message of the new size
+    /// reaches the node. Rescaling them when the size is set would put new
+    /// costs against old arrivals for as long as the queue takes to drain.
+    pub(crate) fn unit_changed(&mut self, node: usize, factor: f64) {
+        if factor == 1.0 || factor <= 0.0 || !factor.is_finite() {
+            return;
+        }
+        let state = &mut self.nodes[node];
+        state.unit *= factor;
+        if state.unit > state.trusted_unit {
+            state.trusted_service_secs *= state.unit / state.trusted_unit;
+            state.trusted_unit = state.unit;
+        }
+        state.probe = match state.probe {
+            Some(probe) if factor > 1.0 => Some(Probe {
+                base_service: probe.base_service * factor,
+                ..probe
+            }),
+            _ => None,
+        };
+        if state.ceiling.is_some_and(|ceiling| ceiling.check.is_some()) {
+            state.ceiling = None;
+        }
+        state.steady_samples = 0;
+    }
+
+    /// Whether the node still runs on a profile's figures: it has not yet
+    /// held the worker count planned from them.
+    pub(crate) fn trusted(&self, node: usize) -> bool {
+        self.nodes[node].trusted
+    }
+
+    /// Call when `node` has the workers its plan asks for. A trusted node
+    /// that has held that count while processing items, for as many samples
+    /// as a growth step is judged over, has been seen at that size itself:
+    /// its trust ends, and it grows from there like any other node. A count
+    /// that is met for a sample while the target is still climbing (the
+    /// stages before it are still starting) does not end it.
+    pub(crate) fn at_target(&mut self, node: usize) {
+        let state = &mut self.nodes[node];
+        if state.trusted && state.steady_samples >= PROBE_SAMPLES {
+            state.trusted = false;
+        }
+    }
+
+    /// Starts a link's outputs per input from an earlier run's measurement.
+    pub(crate) fn seed_ratio(&mut self, link: usize, ratio: f64) {
+        if ratio.is_finite() && ratio >= 0.0 {
+            self.ratios[link] = ratio;
+        }
+    }
+
+    /// Seconds per item the node's workers spend off the processors because
+    /// of the work itself, once measured.
+    pub(crate) fn off_cpu_secs(&self, node: usize) -> Option<f64> {
+        self.nodes[node].off_cpu_secs
     }
 
     /// Items that arrived on `link` against items its producers processed.
@@ -450,13 +835,15 @@ impl State {
     ) {
         let state = &mut self.nodes[node];
         if sample.cpu_items > 0 {
-            let items = sample.cpu_items as f64;
-            let cpu = sample.cpu_nanos as f64 / 1e9 / items;
-            state.cpu_secs = if state.cpu_secs == 0.0 {
-                cpu
-            } else {
-                state.cpu_secs * (1.0 - CPU_ALPHA) + cpu * CPU_ALPHA
-            };
+            // Each sample counts by its items. A sample's weight in the
+            // average is its items against the items remembered, so a node's
+            // first few items (which carry the cost of a thread's start) do
+            // not stand for the hundreds that follow.
+            state.cpu_sum_secs =
+                state.cpu_sum_secs * (1.0 - CPU_ALPHA) + sample.cpu_nanos as f64 / 1e9;
+            state.cpu_sum_items =
+                state.cpu_sum_items * (1.0 - CPU_ALPHA) + sample.cpu_items as f64;
+            state.cpu_secs = state.cpu_sum_secs / state.cpu_sum_items;
         }
         if state.ceiling.is_some_and(|ceiling| now >= ceiling.until) {
             state.ceiling = None;
@@ -487,10 +874,42 @@ impl State {
                 } else if let Some(ceiling) = state.ceiling.as_mut() {
                     ceiling.check = None;
                 }
-            } else if now.duration_since(check.started) > CHECK_MAX_AGE {
-                if let Some(ceiling) = state.ceiling.as_mut() {
+            } else if now.duration_since(check.started) > CHECK_MAX_AGE
+                && let Some(ceiling) = state.ceiling.as_mut() {
                     ceiling.check = None;
                 }
+        }
+
+        // Judge a step taken on a profile's figures once the node has run
+        // steadily. No probe was started for it, and a comparison with the
+        // node at one worker would pass almost anything; the profile's own
+        // time per item is the measure. Only a node that waits is judged, as
+        // for a probe.
+        if state.trusted && steady && sample.workers > 1 && Self::waiting(state) {
+            let promised = state.trusted_service_secs;
+            if promised <= 0.0 {
+                // The profile took this for a node that computes: it says
+                // nothing about how the node's waiting scales.
+                state.trusted = false;
+            } else if sample.service_secs > promised * TRUST_MAX_SLOWDOWN {
+                state.trusted = false;
+                let capacity = sample.workers as f64 / sample.service_secs;
+                // The workers that would do the same at the profile's pace.
+                let worth = sample.workers as f64 * promised / sample.service_secs;
+                let workers = (worth.round() as usize).clamp(1, sample.workers - 1);
+                let step = ((sample.workers as f64 * CHECK_STEP).ceil() as usize).max(1);
+                state.ceiling = Some(Ceiling {
+                    workers,
+                    until: now + state.ceiling_hold,
+                    check: Some(Check {
+                        from_workers: sample.workers,
+                        from_capacity: capacity,
+                        step_to: sample.workers.saturating_sub(step).max(workers),
+                        started: now,
+                    }),
+                });
+                state.ceiling_hold = (state.ceiling_hold * 2).min(CEILING_MAX_HOLD);
+                return;
             }
         }
 
@@ -542,6 +961,11 @@ impl State {
     /// service time from before.
     pub(crate) fn workers_added(&mut self, node: usize, before: usize, service_secs: f64, now: Instant) {
         let state = &mut self.nodes[node];
+        // A step taken on a profile's figures is judged against the profile
+        // (`observe_node`), not against the node before the step.
+        if state.trusted {
+            return;
+        }
         if state.probe.is_none() && before > 0 && service_secs > 0.0 {
             state.probe = Some(Probe {
                 base_workers: before,
@@ -575,12 +999,15 @@ impl State {
     }
 
     /// Whether `node` should give workers up without waiting out the usual
-    /// hold: a suspected ceiling is being checked.
+    /// hold: a suspected ceiling is being checked, or a checked one stands
+    /// and the node is still above it. Either way the workers above the
+    /// count were found to bring nothing.
     pub(crate) fn shrink_now(&self, node: usize, workers: usize) -> bool {
-        matches!(
-            self.nodes[node].ceiling,
-            Some(Ceiling { check: Some(check), .. }) if workers > check.step_to
-        )
+        match self.nodes[node].ceiling {
+            Some(Ceiling { check: Some(check), .. }) => workers > check.step_to,
+            Some(Ceiling { check: None, workers: ceiling, .. }) => workers > ceiling,
+            None => false,
+        }
     }
 
     /// Processor seconds per item; until measured, the node is taken to
@@ -688,6 +1115,40 @@ mod tests {
         // 20k items/s at 100 µs each is two processors' worth.
         assert_eq!(plan.targets, vec![1, 2, 1]);
         assert_eq!(plan.scale, 1.0);
+    }
+
+    #[test]
+    fn a_sender_that_waited_offers_more_than_arrived() {
+        assert_eq!(offered_factor(0.0, 0.01), 1.0);
+        // Half the sample waiting: it would have sent twice as much.
+        assert!((offered_factor(0.005, 0.01) - 2.0).abs() < 1e-9);
+        assert!((offered_factor(0.0075, 0.01) - 4.0).abs() < 1e-9);
+        // The whole sample, or several senders' waits added up: capped.
+        let most = 1.0 / (1.0 - HELD_MOST);
+        assert!((offered_factor(0.01, 0.01) - most).abs() < 1e-9);
+        assert!((offered_factor(0.05, 0.01) - most).abs() < 1e-9);
+        // Nothing to go by.
+        assert_eq!(offered_factor(0.005, 0.0), 1.0);
+        assert_eq!(offered_factor(f64::NAN, 0.01), 1.0);
+        assert_eq!(offered_factor(-1.0, 0.01), 1.0);
+    }
+
+    #[test]
+    fn a_held_back_source_is_planned_for_what_it_offers() {
+        // The pipeline got 5,000 items a second through, with its sender
+        // waiting three quarters of the time for room. Planned from what
+        // arrived, the heavy node gets one worker and the pipeline never
+        // gets faster; planned from what was offered, it gets two.
+        let topology = chain(3);
+        let service = rates(&[1.0, 100.0, 1.0]);
+        let mut arrived = links(4);
+        arrived[0].arrival_rate = 5_000.0;
+        let low = plan(&topology, &free(3), &service, &arrived, &PARAMS);
+        assert_eq!(low.targets, vec![1, 1, 1]);
+        let mut offered = arrived.clone();
+        offered[0].arrival_rate *= offered_factor(0.0075, 0.01);
+        let high = plan(&topology, &free(3), &service, &offered, &PARAMS);
+        assert_eq!(high.targets, vec![1, 2, 1]);
     }
 
     #[test]
@@ -813,6 +1274,268 @@ mod tests {
         }
     }
 
+    #[test]
+    fn processor_time_per_item_is_weighted_by_items() {
+        let at = Instant::now();
+        let sample = |items: u64, micros_each: u64| NodeSampleInput {
+            workers: 1,
+            items,
+            cpu_nanos: items * micros_each * 1_000,
+            cpu_items: items,
+            service_secs: 1e-3,
+            settling: false,
+        };
+        // A new node's first item carries its thread's start: a millisecond.
+        let mut state = State::new(1, 2);
+        state.observe_node(0, sample(1, 1_000), at);
+        assert!((state.cpu_secs(0, 0.0) - 1e-3).abs() < 1e-9);
+        // One sample of real work, 300 items at 10 µs, outweighs it.
+        state.observe_node(0, sample(300, 10), at);
+        let cpu = state.cpu_secs(0, 0.0);
+        assert!(cpu < 13e-6, "{cpu}");
+        // Equal samples leave the figure where it is.
+        for _ in 0..20 {
+            state.observe_node(0, sample(300, 10), at);
+        }
+        assert!((state.cpu_secs(0, 0.0) - 10e-6).abs() < 1e-7);
+
+        // A profile's figure counts as a few items: one noisy item moves it,
+        // one sample of real work replaces it.
+        let mut state = State::new(1, 2);
+        state.seed_node(0, 60e-6, 50e-6, Some(0.0));
+        state.observe_node(0, sample(1, 1_000), at);
+        let cpu = state.cpu_secs(0, 0.0);
+        assert!(cpu > 50e-6 && cpu < 150e-6, "{cpu}");
+        state.observe_node(0, sample(300, 10), at);
+        let cpu = state.cpu_secs(0, 0.0);
+        assert!(cpu < 15e-6, "{cpu}");
+    }
+
+    #[test]
+    fn trust_ends_when_the_target_has_been_held() {
+        let start = Instant::now();
+        let mut state = State::new(1, 2);
+        state.seed_node(0, 1e-3, 10e-6, Some(900e-6));
+        assert!(state.trusted(0));
+        // A node that is trusted is not held back for a judged step.
+        state.workers_added(0, 1, 1e-3, start);
+        assert!(!state.growth_on_hold(0));
+
+        // At its target for a sample, while the target is still rising: the
+        // worker count changes again before it has been steady.
+        let mut at = start;
+        for workers in [4, 4, 9, 9, 9, 20, 20] {
+            at += Duration::from_millis(10);
+            state.observe_node(0, steady(workers, 1_000.0), at);
+            state.at_target(0);
+            assert!(state.trusted(0), "at {workers} workers");
+        }
+        // Held for as long as a step is judged over: seen at that size.
+        for _ in 0..PROBE_SAMPLES {
+            at += Duration::from_millis(10);
+            state.observe_node(0, steady(20, 1_000.0), at);
+            state.at_target(0);
+        }
+        assert!(!state.trusted(0));
+        // A node that was never seeded is not trusted.
+        assert!(!State::new(1, 2).trusted(0));
+    }
+
+    /// A node seeded as waiting at 1 ms per item, grown in one step to 40
+    /// workers, then steady at `service_micros` per item.
+    fn trusted_step(service_micros: f64) -> State {
+        let mut state = State::new(1, 2);
+        state.seed_node(0, 1e-3, 10e-6, Some(990e-6));
+        let mut at = Instant::now();
+        state.workers_added(0, 1, 1e-3, at);
+        for _ in 0..PROBE_SAMPLES + 1 {
+            at += Duration::from_millis(10);
+            state.observe_off_cpu(0, &[(service_micros * 0.99e3) as u64]);
+            state.observe_node(0, steady(40, service_micros), at);
+        }
+        state
+    }
+
+    /// Runs node 0 steadily for `samples` samples at `workers` workers and
+    /// `service_micros` per item, a hundredth of it on a processor.
+    fn run_steady(state: &mut State, at: &mut Instant, workers: usize, service_micros: f64, samples: u32) {
+        for _ in 0..samples {
+            *at += Duration::from_millis(10);
+            state.observe_off_cpu(0, &[(service_micros * 0.99e3) as u64]);
+            let mut sample = steady(workers, service_micros);
+            sample.cpu_nanos = (service_micros * 10.0 * sample.cpu_items as f64) as u64;
+            state.observe_node(0, sample, *at);
+        }
+    }
+
+    /// A node seeded as waiting at 1 ms per item (a message of 16 inputs at
+    /// 62.5 µs each, say) that has taken 40 workers in one step.
+    fn seeded_waiting() -> (State, Instant) {
+        let mut state = State::new(1, 2);
+        state.seed_node(0, 1e-3, 10e-6, Some(990e-6));
+        let at = Instant::now();
+        state.workers_added(0, 1, 1e-3, at);
+        (state, at)
+    }
+
+    #[test]
+    fn a_larger_batch_is_not_taken_for_a_slower_node() {
+        // Without being told, a message four times the size looks like a
+        // node four times slower than its profile: a ceiling is made up.
+        let (mut untold, mut at) = seeded_waiting();
+        run_steady(&mut untold, &mut at, 40, 4_000.0, PROBE_SAMPLES + 1);
+        assert!(untold.ceiling(0).is_some(), "the false ceiling this guards against");
+        assert!(!untold.trusted(0));
+
+        // Told that an item is now four times what it was, the node is
+        // judged against four times the profile's figure.
+        let (mut state, mut at) = seeded_waiting();
+        run_steady(&mut state, &mut at, 40, 1_000.0, 2);
+        state.unit_changed(0, 4.0);
+        // The figures it is planned from are its own samples' to change.
+        assert!((state.measured_cpu_secs(0) - 10e-6).abs() < 1e-9, "{}", state.measured_cpu_secs(0));
+        assert!((state.off_cpu_secs(0).unwrap() - 990e-6).abs() < 1e-9);
+        run_steady(&mut state, &mut at, 40, 4_000.0, PROBE_SAMPLES + 4);
+        assert_eq!(state.ceiling(0), None);
+        assert!(state.trusted(0));
+        // A fifth over four times the figure is still within what a
+        // crowded machine explains.
+        run_steady(&mut state, &mut at, 40, 4_800.0, PROBE_SAMPLES + 4);
+        assert_eq!(state.ceiling(0), None);
+        assert!(state.trusted(0));
+
+        // It is still judged: twice four times the figure is a node that
+        // does not do what its profile saw.
+        run_steady(&mut state, &mut at, 40, 8_000.0, PROBE_SAMPLES + 1);
+        assert!(!state.trusted(0));
+        assert_eq!(state.ceiling(0), Some(20));
+    }
+
+    #[test]
+    fn a_change_of_unit_starts_the_steady_count_again() {
+        // The samples just after a change hold messages of both sizes. A
+        // node that was steady is not judged on them, whatever they show.
+        let (mut state, mut at) = seeded_waiting();
+        run_steady(&mut state, &mut at, 40, 1_000.0, PROBE_SAMPLES + 1);
+        state.unit_changed(0, 2.0);
+        run_steady(&mut state, &mut at, 40, 9_000.0, PROBE_SAMPLES - 1);
+        assert_eq!(state.ceiling(0), None);
+        assert!(state.trusted(0));
+        // Nor does it count as having held its target through the change.
+        state.at_target(0);
+        assert!(state.trusted(0));
+    }
+
+    #[test]
+    fn a_smaller_batch_does_not_bring_the_judged_figure_down() {
+        // A quarter of the unit: the queue and the workers still hold
+        // messages of the old size, at the old time per message. They are
+        // not held against a quarter of the figure.
+        let (mut state, mut at) = seeded_waiting();
+        run_steady(&mut state, &mut at, 40, 1_000.0, 2);
+        state.unit_changed(0, 0.25);
+        run_steady(&mut state, &mut at, 40, 1_000.0, PROBE_SAMPLES + 4);
+        assert_eq!(state.ceiling(0), None);
+        assert!(state.trusted(0));
+        // Nor are the messages of the new size, at a quarter of the time.
+        run_steady(&mut state, &mut at, 40, 250.0, PROBE_SAMPLES + 4);
+        assert_eq!(state.ceiling(0), None);
+        // Back up to the size it started at: the figure is the profile's
+        // again, not four times it.
+        state.unit_changed(0, 4.0);
+        run_steady(&mut state, &mut at, 40, 1_200.0, PROBE_SAMPLES + 4);
+        assert_eq!(state.ceiling(0), None);
+        assert!(state.trusted(0));
+        run_steady(&mut state, &mut at, 40, 1_600.0, PROBE_SAMPLES + 1);
+        assert!(!state.trusted(0), "1.6 times the profile's figure is judged as before");
+        assert!(state.ceiling(0).is_some());
+    }
+
+    #[test]
+    fn a_change_of_unit_spares_workers_that_are_being_judged() {
+        // A waiting node, never seeded, at 10 workers and 1 ms an item is
+        // given 10 more. `factor` is what its unit changes by just after.
+        let grown = |factor: f64, micros_after: f64| {
+            let mut state = State::new(1, 2);
+            let mut at = Instant::now();
+            run_steady(&mut state, &mut at, 10, 1_000.0, 1);
+            assert!(state.is_waiting(0));
+            state.workers_added(0, 10, 1e-3, at);
+            assert!(state.growth_on_hold(0));
+            state.unit_changed(0, factor);
+            run_steady(&mut state, &mut at, 20, micros_after, PROBE_SAMPLES + 1);
+            state
+        };
+        // The same time per item with twice the workers: they helped.
+        assert_eq!(grown(1.0, 1_000.0).ceiling(0), None);
+        // Four times the time per item, untold: they look worse than
+        // useless, and a ceiling is made.
+        assert!(grown(1.0, 4_000.0).ceiling(0).is_some());
+        // Told that the item is four times what it was: they helped.
+        assert_eq!(grown(4.0, 4_000.0).ceiling(0), None);
+        // A smaller unit, while messages of the old size are still being
+        // worked off at the old time: the judgement is given up, not made
+        // on them, and the node may grow again.
+        let state = grown(0.25, 1_000.0);
+        assert_eq!(state.ceiling(0), None);
+        assert!(!state.growth_on_hold(0));
+    }
+
+    #[test]
+    fn a_ceiling_under_check_does_not_outlive_a_change_of_unit() {
+        // Four times slower than its profile: a ceiling is suspected and
+        // its check is under way.
+        let (mut state, mut at) = seeded_waiting();
+        run_steady(&mut state, &mut at, 40, 4_000.0, PROBE_SAMPLES + 1);
+        assert_eq!(state.ceiling(0), Some(20));
+        // The check compares items a second before and after the step
+        // down. Across a change of unit that says nothing: it is given up.
+        state.unit_changed(0, 2.0);
+        assert_eq!(state.ceiling(0), None);
+        assert!(!state.shrink_now(0, 40));
+    }
+
+    #[test]
+    fn a_trusted_step_is_judged_against_the_profile() {
+        // As fast per item as the profile said: nothing is suspected, and
+        // the node is still trusted until it is told it is at its target.
+        let state = trusted_step(1_000.0);
+        assert_eq!(state.ceiling(0), None);
+        assert!(state.trusted(0));
+
+        // A fifth slower (a sleep that overruns on a crowded machine): the
+        // same.
+        let state = trusted_step(1_200.0);
+        assert_eq!(state.ceiling(0), None);
+        assert!(state.trusted(0));
+
+        // Four times slower: the forty workers do what ten would at the
+        // profile's pace. Ten is the suspected ceiling, and the check steps
+        // down by half first.
+        let state = trusted_step(4_000.0);
+        assert!(!state.trusted(0));
+        assert_eq!(state.ceiling(0), Some(20));
+        assert!(state.shrink_now(0, 40));
+        assert!(!state.shrink_now(0, 20));
+    }
+
+    #[test]
+    fn a_profile_of_a_computing_node_says_nothing_about_waiting() {
+        // Seeded as a node that computes (no time off the processors), and
+        // found to wait: its trust ends, and no ceiling is made up from a
+        // time per item that described something else.
+        let mut state = State::new(1, 2);
+        state.seed_node(0, 10e-6, 10e-6, Some(0.0));
+        let mut at = Instant::now();
+        for _ in 0..PROBE_SAMPLES + 1 {
+            at += Duration::from_millis(10);
+            state.observe_off_cpu(0, &[990_000]);
+            state.observe_node(0, steady(40, 1_000.0), at);
+        }
+        assert!(!state.trusted(0));
+        assert_eq!(state.ceiling(0), None);
+    }
+
     /// Four workers at 100 µs per item, eight after an add at
     /// `service_after`; then, if a ceiling is suspected, the step down to
     /// four at `service_checked`. Returns the ceiling at the end.
@@ -897,6 +1620,85 @@ mod tests {
             service_secs: service_micros / 1e6,
             settling: false,
         }
+    }
+
+    /// Feeds `push` samples of 10 ms for `millis`: `threads` computing
+    /// workers on items the whole time, getting `cpu` cores between them on
+    /// a machine of 10.
+    fn press(push: &mut Push, now: &mut Instant, millis: u64, threads: f64, cpu: f64) -> f64 {
+        let mut level = push.level;
+        for _ in 0..millis / 10 {
+            *now += Duration::from_millis(10);
+            level = push.observe(
+                MachineSample {
+                    cores: 10.0,
+                    elapsed_secs: 0.01,
+                    work_secs: threads * 0.01,
+                    cpu_secs: cpu * 0.01,
+                    waiting_cpu_secs: 0.0,
+                },
+                *now,
+            );
+        }
+        level
+    }
+
+    #[test]
+    fn a_quiet_machine_leaves_the_budget_alone() {
+        let mut push = Push::new();
+        let mut now = Instant::now();
+        // Nine workers, each with a processor.
+        assert_eq!(press(&mut push, &mut now, 3_000, 9.0, 8.9), 1.0);
+        // More threads than cores, all the cores used: the pipeline's own
+        // threads queue for each other, which is not other work.
+        assert_eq!(press(&mut push, &mut now, 3_000, 18.0, 9.9), 1.0);
+    }
+
+    #[test]
+    fn workers_held_off_the_processors_raise_the_budget_when_that_brings_more() {
+        let mut push = Push::new();
+        let mut now = Instant::now();
+        press(&mut push, &mut now, 1_000, 9.0, 8.9);
+        // Other work arrives: nine workers get 4.7 cores.
+        let level = press(&mut push, &mut now, 300, 9.0, 4.7);
+        assert_eq!(level, 1.0, "not acted on before it has lasted");
+        let level = press(&mut push, &mut now, 300, 9.0, 4.7);
+        assert!(level > 1.5 && level <= PUSH_MOST, "{level}");
+        // With the larger budget: 16 workers get 6.2 cores.
+        let level = press(&mut push, &mut now, 1_000, 16.0, 6.2);
+        assert!(matches!(push.stage, PushStage::On { .. }), "{:?}", push.stage);
+        assert!((level - 10.0 / 6.2).abs() < 0.1, "the level follows the pressure: {level}");
+        // The other work ends: 16 workers get all ten cores.
+        let level = press(&mut push, &mut now, 1_000, 16.0, 9.9);
+        assert_eq!(level, 1.0);
+        assert!(matches!(push.stage, PushStage::Off { .. }));
+    }
+
+    #[test]
+    fn a_larger_budget_that_brings_nothing_is_given_up() {
+        let mut push = Push::new();
+        let mut now = Instant::now();
+        press(&mut push, &mut now, 1_000, 9.0, 8.9);
+        // Workers on the clock but not on a processor, and more of them
+        // change nothing: they queue for something of the node's own.
+        press(&mut push, &mut now, 600, 9.0, 4.7);
+        assert!(matches!(push.stage, PushStage::Trial { .. }), "{:?}", push.stage);
+        let level = press(&mut push, &mut now, 700, 16.0, 4.7);
+        assert_eq!(level, 1.0);
+        assert!(matches!(push.stage, PushStage::Refused { .. }), "{:?}", push.stage);
+        // Not tried again for a while, and for longer after each failure.
+        assert_eq!(press(&mut push, &mut now, 4_000, 9.0, 4.7), 1.0);
+        assert_eq!(push.hold, PUSH_FIRST_HOLD * 2);
+        press(&mut push, &mut now, 1_500, 9.0, 4.7);
+        assert!(matches!(push.stage, PushStage::Trial { .. }), "{:?}", push.stage);
+    }
+
+    #[test]
+    fn a_pipeline_that_hardly_computes_is_left_alone() {
+        let mut push = Push::new();
+        let mut now = Instant::now();
+        // A third of a core of work, however it is treated.
+        assert_eq!(press(&mut push, &mut now, 3_000, 1.0, 0.3), 1.0);
     }
 
     #[test]

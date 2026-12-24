@@ -52,12 +52,27 @@ pub enum KeyStep {
 ///
 /// Items of one key are processed in the order one producer sent them.
 pub trait KeyedNode: Send + Sync + 'static {
+    /// What the node's input link carries.
     type Input: Send + 'static;
+    /// What the node emits through the context given to `process` and
+    /// `end_key`.
     type Output: Send + 'static;
+    /// The error `start_key`, `process` and `end_key` return. The pipeline
+    /// treats an error from any of the three as an error from the node's
+    /// `process`.
     type Error: Debug + Display + Send + 'static;
+    /// What tells keys apart: items whose keys are equal share one
+    /// `KeyState`. A key is cloned for every item (to look its state up)
+    /// and hashed, so keep it small.
     type Key: Hash + Eq + Clone + Send + 'static;
+    /// The state kept for one key, from `start_key` until `end_key`. It is
+    /// `Send` because it moves to another worker with its key when the
+    /// node's worker count changes.
     type KeyState: Send + 'static;
 
+    /// The key of `input`. It must depend on the input alone and give the
+    /// same key each time: it is called on the sending side to route the
+    /// item, and again on the worker that processes it.
     fn key(&self, input: &Self::Input) -> Self::Key;
 
     /// Maps a key to a partition; keys with the same value modulo 1024 always
@@ -68,8 +83,18 @@ pub trait KeyedNode: Send + Sync + 'static {
         hasher.finish()
     }
 
+    /// Makes the state for `key`. Called on the worker the key is routed
+    /// to, when an item arrives for a key that has no state there: before a
+    /// key's first item, and again before the first item that follows a
+    /// [`KeyStep::End`] for that key. On an error no state is stored and
+    /// `process` is not called for the item.
     fn start_key(&self, key: &Self::Key) -> std::result::Result<Self::KeyState, Self::Error>;
 
+    /// Processes one item with its key's state, emitting any outputs
+    /// through `ctx`. Returns [`KeyStep::Continue`] to keep the state for
+    /// the key's next item, or [`KeyStep::End`] to have `end_key` called at
+    /// once and the state dropped. `self` is shared by every worker of the
+    /// node; what changes from item to item belongs in `state`.
     fn process(
         &self,
         key: &Self::Key,
@@ -78,6 +103,10 @@ pub trait KeyedNode: Send + Sync + 'static {
         ctx: &mut NodeContext<Self::Output, Self::Error>,
     ) -> std::result::Result<KeyStep, Self::Error>;
 
+    /// Finishes a key and takes its state. Called right after `process`
+    /// returned [`KeyStep::End`] for the key, and for every key still open
+    /// when the pipeline shuts down (in no set order). It may emit the
+    /// key's final outputs through `ctx`.
     fn end_key(
         &self,
         key: Self::Key,
@@ -121,8 +150,7 @@ struct KeyedState<N: KeyedNode> {
 pub(crate) fn key_hash_fn<N: KeyedNode>(node: &Arc<N>) -> KeyHashFn {
     let node = Arc::clone(node);
     Arc::new(move |message: &Message| {
-        message
-            .downcast_ref::<N::Input>()
+        crate::epoch::peek::<N::Input>(message)
             .map(|input| node.partition(&node.key(input)))
             .unwrap_or(0)
     })
@@ -146,14 +174,15 @@ impl<N: KeyedNode> KeyedAdapter<N> {
     }
 
     fn guarded<T>(
+        epoch: Option<u64>,
         run: impl FnOnce() -> std::result::Result<T, N::Error>,
     ) -> std::result::Result<T, NodeFailure<N::Error>> {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
             Ok(Ok(value)) => Ok(value),
-            Ok(Err(error)) => Err(NodeFailure::Process(error)),
+            Ok(Err(error)) => Err(NodeFailure::Process(error, epoch)),
             Err(payload) => Err(NodeFailure::Panic {
                 message: crate::panic_payload_to_string(payload),
-                epoch: None,
+                epoch,
             }),
         }
     }
@@ -180,13 +209,13 @@ impl<N: KeyedNode> DynNode<N::Error> for KeyedAdapter<N> {
         ctx: &mut dyn std::any::Any,
     ) -> std::result::Result<Option<u64>, NodeFailure<N::Error>> {
         let (state, ctx) = Self::typed(state, ctx)?;
-        let input = input
-            .downcast::<N::Input>()
+        let (input, meta) = crate::epoch::unpack::<N::Input>(input)
             .map_err(|_| NodeFailure::Internal("keyed node input type mismatch".to_string()))?;
-        ctx.begin_item(None);
+        ctx.begin_item(meta);
+        let epoch = meta.map(|(tag, _)| tag.epoch);
         let node = &self.node;
         let stats = &self.stats;
-        Self::guarded(|| {
+        Self::guarded(epoch, || {
             let key = node.key(&input);
             let key_state = match state.open.entry(key.clone()) {
                 Entry::Occupied(entry) => entry.into_mut(),
@@ -196,21 +225,18 @@ impl<N: KeyedNode> DynNode<N::Error> for KeyedAdapter<N> {
                     entry.insert(started)
                 }
             };
-            if node.process(&key, key_state, input, ctx)? == KeyStep::End {
-                if let Some(ended) = state.open.remove(&key) {
+            if node.process(&key, key_state, input, ctx)? == KeyStep::End
+                && let Some(ended) = state.open.remove(&key) {
                     stats.record_end(node.state_bytes(&ended));
                     node.end_key(key, ended, ctx)?;
                 }
-            }
             Ok(())
-        })?;
+        })
+        .inspect_err(|_| ctx.failure = None)?;
         if let Some(message) = ctx.failure.take() {
-            return Err(NodeFailure::Epoch {
-                epoch: None,
-                message,
-            });
+            return Err(NodeFailure::Epoch { epoch, message });
         }
-        Ok(None)
+        Ok(epoch)
     }
 
     fn cleanup_box(&self, _state: BoxedAny) -> std::result::Result<(), NodeFailure<N::Error>> {
@@ -227,7 +253,7 @@ impl<N: KeyedNode> DynNode<N::Error> for KeyedAdapter<N> {
         let open: Vec<(N::Key, N::KeyState)> = state.open.drain().collect();
         for (key, key_state) in open {
             self.stats.record_end(self.node.state_bytes(&key_state));
-            Self::guarded(|| self.node.end_key(key, key_state, ctx))?;
+            Self::guarded(None, || self.node.end_key(key, key_state, ctx))?;
         }
         Ok(())
     }

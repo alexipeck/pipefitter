@@ -1,6 +1,6 @@
 use piper::{
-    BufferLease, Node, NodeContext, NodeExt, PiperConfig, TelemetryLogConfig, anchor, node,
-    pipeline,
+    BufferLease, Node, NodeContext, NodeExt, PipelineGraphBuilder, Piper, PiperConfig,
+    TelemetryLogConfig, anchor, node,
 };
 use std::sync::{
     Arc,
@@ -129,30 +129,36 @@ impl Node for Normalize {
     }
 }
 
-pipeline! {
-    pub struct ForkJoinPipeline {
-        type Input = Batch;
-        type Output = BatchLease;
-        type Error = ExampleError;
-
-        config = config();
-        nodes = {
-            prepare = Prepare.with_reusable_output(|| Vec::<u64>::with_capacity(BATCH_SIZE)),
-            heavy_hash = anchor(HeavyHash)
-                .max_threads(max_parallelism())
-                .with_reusable_output(|| Vec::<u64>::with_capacity(BATCH_SIZE)),
-            fixed_hash = anchor(FixedHash)
-                .fixed_threads(2)
-                .with_reusable_output(|| Vec::<u64>::with_capacity(BATCH_SIZE)),
-            normalize = node("normalize", Normalize),
-        };
-        graph = {
-            input -> prepare;
-            prepare -> [heavy_hash, fixed_hash];
-            [heavy_hash, fixed_hash] -> normalize;
-            normalize -> output;
-        };
-    }
+/// `prepare` feeds two hashing nodes (a fork) and both feed `normalize` (a
+/// join). A link is made first with `link()` when more than one node reads
+/// or writes it.
+fn start() -> piper::Result<Piper<Batch, BatchLease, ExampleError>, ExampleError> {
+    let mut builder = PipelineGraphBuilder::<Batch, ExampleError>::new();
+    let input = builder.input();
+    let prepared = builder.link();
+    let hashed = builder.link();
+    let normalized = builder.link();
+    builder.add_node_to(
+        input,
+        Prepare.with_reusable_output(|| Vec::<u64>::with_capacity(BATCH_SIZE)),
+        prepared,
+    );
+    builder.add_node_to(
+        prepared,
+        anchor(HeavyHash)
+            .max_threads(max_parallelism())
+            .with_reusable_output(|| Vec::<u64>::with_capacity(BATCH_SIZE)),
+        hashed,
+    );
+    builder.add_node_to(
+        prepared,
+        anchor(FixedHash)
+            .fixed_threads(2)
+            .with_reusable_output(|| Vec::<u64>::with_capacity(BATCH_SIZE)),
+        hashed,
+    );
+    builder.add_node_to(hashed, node("normalize", Normalize), normalized);
+    Piper::start(config(), builder.finish::<BatchLease>(normalized))
 }
 
 fn config() -> PiperConfig {
@@ -227,7 +233,7 @@ fn hash_batch(input: &[u64], output: &mut Vec<u64>, rounds: usize) {
 }
 
 fn main() -> piper::Result<(), ExampleError> {
-    let piper = ForkJoinPipeline::start()?;
+    let piper = start()?;
     let sender = piper.sender();
     let receiver = piper.receiver();
     let received_batches = Arc::new(AtomicUsize::new(0));

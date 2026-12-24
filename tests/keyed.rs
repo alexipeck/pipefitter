@@ -380,24 +380,14 @@ fn results_under_scaling_match_a_fixed_worker_count() {
     }
 }
 
-/// A keyed node must be the only reader of its input link, and keyed links
-/// do not mix with epoch mode.
+/// A keyed node must be the only reader of its input link.
 #[test]
 fn keyed_node_graph_rules() {
     let reducer = Reducer::new(Duration::ZERO, None);
     let mut builder = PipelineGraphBuilder::<Item, String>::new();
     let input = builder.input();
     let output = builder.add_node(input, keyed_node("a", reducer.clone()));
-    builder.add_node_to(input, keyed_node("b", reducer.clone()), output);
-    assert!(matches!(
-        Piper::start(config(), builder.finish(output)),
-        Err(PiperError::InvalidGraph { .. })
-    ));
-
-    let mut builder = PipelineGraphBuilder::<Item, String>::new();
-    builder.enable_epochs();
-    let input = builder.input();
-    let output = builder.add_node(input, keyed_node("a", reducer));
+    builder.add_node_to(input, keyed_node("b", reducer), output);
     assert!(matches!(
         Piper::start(config(), builder.finish(output)),
         Err(PiperError::InvalidGraph { .. })

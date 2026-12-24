@@ -1,19 +1,48 @@
+//! The channels Piper's links are built on: a thin wrapper over the channel
+//! backend chosen by cargo feature.
+//!
+//! The backend is `crossbeam-channel` with the feature `channel-crossbeam`
+//! (on by default) and `kanal` with the feature `channel-kanal`. With both
+//! features on, `kanal` is used; one of the two is needed. The wrapper gives
+//! both backends the same types, the same errors and the same meaning of
+//! "closed", and adds a send that can be cancelled
+//! ([`Sender::send_cancellable`]).
+//!
+//! A channel is made with [`bounded`] or [`unbounded`]. It is multi-producer
+//! and multi-consumer: [`Sender`] and [`Receiver`] can both be cloned, and
+//! each value is received by one receiver.
+//!
+//! A channel closes by its ends being dropped, never by a call. Once every
+//! sender is dropped, receivers still get the values already queued and then
+//! see the channel as closed. Once every receiver is dropped, sends fail.
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+/// Why [`Receiver::try_recv`] returned no value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TryRecvError {
+    /// Nothing is queued now, but a sender still exists: a value may come.
     Empty,
+    /// Nothing is queued and every sender has been dropped: no value will
+    /// come.
     Closed,
 }
 
+/// Why [`Receiver::recv_timeout`] returned no value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecvTimeoutError {
+    /// No value arrived within the time given.
     Timeout,
+    /// Nothing is queued and every sender has been dropped: no value will
+    /// come.
     Closed,
 }
 
+/// A send failed: every receiver has been dropped, or, for
+/// [`Sender::send_cancellable`], the send was cancelled while the channel
+/// was full. The value that was being sent is dropped; the error does not
+/// say which of the two happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SendError;
 
@@ -25,8 +54,18 @@ impl std::fmt::Display for SendError {
 
 impl std::error::Error for SendError {}
 
+/// [`Receiver::recv`] failed: nothing is queued and every sender has been
+/// dropped, so no value will come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecvError;
+
+/// Why a send with a deadline gave the value back.
+pub(crate) enum SendDeadlineError<T> {
+    /// The channel was still full at the deadline.
+    Full(T),
+    /// The channel is closed.
+    Closed(T),
+}
 
 impl std::fmt::Display for RecvError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -130,10 +169,54 @@ impl EndpointCounts {
 mod backend {
     use super::*;
     use kanal::{ReceiveError, ReceiveErrorTimeout};
+    use parking_lot::{Condvar, Mutex};
+    use std::time::Instant;
 
+    /// Where receivers sleep in [`Receiver::recv_timeout`].
+    ///
+    /// kanal's own `recv_timeout` does not sleep: it calls `sched_yield` in
+    /// a loop until the time is up. A pipeline's idle workers wait that way
+    /// all the time, so a few hundred of them kept every core busy, and the
+    /// processor time they burned was counted as the cost of the items they
+    /// did get. Here a receiver looks a few times and then sleeps until a
+    /// sender wakes it.
+    ///
+    /// No wake is lost. A receiver adds itself to `sleepers` and then looks
+    /// at the queue, a sender queues its value and then reads `sleepers`,
+    /// and both go through the channel's own lock: either the receiver sees
+    /// the value or the sender sees the receiver. The receiver holds `lock`
+    /// from that look until it sleeps, and a sender takes `lock` before it
+    /// wakes one, so the wake cannot fall in between.
+    #[derive(Default)]
+    struct Sleepers {
+        sleepers: AtomicUsize,
+        lock: Mutex<()>,
+        arrived: Condvar,
+    }
+
+    impl Sleepers {
+        /// Call after a value has been sent.
+        fn value_sent(&self) {
+            if self.sleepers.load(Ordering::Relaxed) > 0 {
+                drop(self.lock.lock());
+                self.arrived.notify_one();
+            }
+        }
+
+        /// Call after the last sender has gone.
+        fn closed(&self) {
+            drop(self.lock.lock());
+            self.arrived.notify_all();
+        }
+    }
+
+    /// The sending end of a channel. Cloning gives another sender on the
+    /// same channel. When the last sender is dropped, receivers get the
+    /// values still queued and then see the channel as closed.
     pub struct Sender<T> {
         inner: kanal::Sender<T>,
         endpoints: EndpointCounts,
+        sleepers: Arc<Sleepers>,
     }
 
     impl<T> Clone for Sender<T> {
@@ -141,6 +224,7 @@ mod backend {
             Self {
                 inner: self.inner.clone(),
                 endpoints: self.endpoints.sender_clone(),
+                sleepers: Arc::clone(&self.sleepers),
             }
         }
     }
@@ -148,14 +232,26 @@ mod backend {
     impl<T> Drop for Sender<T> {
         fn drop(&mut self) {
             self.endpoints.drop_sender();
+            if self.endpoints.is_terminated() {
+                self.sleepers.closed();
+            }
         }
     }
 
     impl<T> Sender<T> {
+        /// Sends `value`. On a bounded channel that is full, blocks until
+        /// there is room or every receiver has been dropped. Fails when
+        /// every receiver has been dropped; the value is then dropped.
+        /// Nothing else ends the block: where a send must be interruptible,
+        /// use [`Self::send_cancellable`].
         pub fn send(&self, value: T) -> Result<(), SendError> {
-            self.inner.send(value).map_err(|_| SendError)
+            self.inner.send(value).map_err(|_| SendError)?;
+            self.sleepers.value_sent();
+            Ok(())
         }
 
+        /// Whether every receiver has been dropped, so that a send would
+        /// fail.
         pub fn is_closed(&self) -> bool {
             self.endpoints.receivers() == 0
                 || self.endpoints.is_terminated()
@@ -175,7 +271,10 @@ mod backend {
             let mut blocked = None;
             loop {
                 match self.inner.try_send_option(&mut slot) {
-                    Ok(true) => return Ok(()),
+                    Ok(true) => {
+                        self.sleepers.value_sent();
+                        return Ok(());
+                    }
                     Ok(false) => {}
                     Err(_) => return Err(SendError),
                 }
@@ -193,11 +292,59 @@ mod backend {
                 }
             }
         }
+        /// Sends `value` if room appears before `deadline` (a deadline in
+        /// the past makes this a single try).
+        pub(crate) fn send_deadline(
+            &self,
+            value: T,
+            deadline: std::time::Instant,
+        ) -> Result<(), super::SendDeadlineError<T>> {
+            let mut slot = Some(value);
+            let mut spins = 0u32;
+            loop {
+                match self.inner.try_send_option(&mut slot) {
+                    Ok(true) => {
+                        self.sleepers.value_sent();
+                        return Ok(());
+                    }
+                    Ok(false) => {}
+                    Err(_) => {
+                        return Err(super::SendDeadlineError::Closed(
+                            slot.take().expect("kanal keeps the value on failure"),
+                        ));
+                    }
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(super::SendDeadlineError::Full(
+                        slot.take().expect("kanal keeps the value when full"),
+                    ));
+                }
+                spins = spins.saturating_add(1);
+                if spins < 64 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::sleep((deadline - now).min(Duration::from_micros(50)));
+                }
+            }
+        }
     }
 
+    /// How often a receiver looks before it sleeps, and for how many of those
+    /// it only spins in between (1, 2, 4, .. times) and does not yield.
+    const LOOKS: u32 = 10;
+    const LOOKS_SPINNING: u32 = 7;
+
+    /// The receiving end of a channel. Cloning gives another receiver on
+    /// the same channel: each value goes to one receiver, not to all. When
+    /// the last receiver is dropped, sends fail.
     pub struct Receiver<T> {
         inner: kanal::Receiver<T>,
         endpoints: EndpointCounts,
+        sleepers: Arc<Sleepers>,
+        /// A channel of capacity 0: a sender hands its value to a receiver
+        /// that is waiting inside kanal, so receivers have to wait there.
+        rendezvous: bool,
     }
 
     impl<T> Clone for Receiver<T> {
@@ -205,6 +352,8 @@ mod backend {
             Self {
                 inner: self.inner.clone(),
                 endpoints: self.endpoints.receiver_clone(),
+                sleepers: Arc::clone(&self.sleepers),
+                rendezvous: self.rendezvous,
             }
         }
     }
@@ -216,10 +365,16 @@ mod backend {
     }
 
     impl<T> Receiver<T> {
+        /// Blocks until a value arrives and returns it. Fails once nothing
+        /// is queued and every sender has been dropped; values queued
+        /// before the last sender was dropped are still returned first.
         pub fn recv(&self) -> Result<T, RecvError> {
             self.inner.recv().map_err(|_| RecvError)
         }
 
+        /// Takes a value if one is queued, without blocking. Otherwise
+        /// says whether one may still come ([`TryRecvError::Empty`]) or not
+        /// ([`TryRecvError::Closed`]).
         pub fn try_recv(&self) -> Result<T, TryRecvError> {
             match self.inner.try_recv() {
                 Ok(Some(value)) => Ok(value),
@@ -236,7 +391,52 @@ mod backend {
             }
         }
 
+        /// Waits up to `duration` for a value. Fails with
+        /// [`RecvTimeoutError::Timeout`] if none arrived in time, and with
+        /// [`RecvTimeoutError::Closed`] once nothing is queued and every
+        /// sender has been dropped.
         pub fn recv_timeout(&self, duration: Duration) -> Result<T, RecvTimeoutError> {
+            if self.rendezvous {
+                return self.recv_timeout_rendezvous(duration);
+            }
+            // A value that is about to come is cheaper to look for than to
+            // sleep for.
+            for step in 0..LOOKS {
+                match self.try_recv() {
+                    Ok(value) => return Ok(value),
+                    Err(TryRecvError::Closed) => return Err(RecvTimeoutError::Closed),
+                    Err(TryRecvError::Empty) if step < LOOKS_SPINNING => {
+                        for _ in 0..1u32 << step {
+                            std::hint::spin_loop();
+                        }
+                    }
+                    Err(TryRecvError::Empty) => std::thread::yield_now(),
+                }
+            }
+            let deadline = Instant::now().checked_add(duration);
+            let mut asleep = self.sleepers.lock.lock();
+            self.sleepers.sleepers.fetch_add(1, Ordering::Relaxed);
+            let result = loop {
+                match self.try_recv() {
+                    Ok(value) => break Ok(value),
+                    Err(TryRecvError::Closed) => break Err(RecvTimeoutError::Closed),
+                    Err(TryRecvError::Empty) => {}
+                }
+                match deadline {
+                    Some(deadline) if Instant::now() >= deadline => {
+                        break Err(RecvTimeoutError::Timeout);
+                    }
+                    Some(deadline) => {
+                        self.sleepers.arrived.wait_until(&mut asleep, deadline);
+                    }
+                    None => self.sleepers.arrived.wait(&mut asleep),
+                }
+            };
+            self.sleepers.sleepers.fetch_sub(1, Ordering::Relaxed);
+            result
+        }
+
+        fn recv_timeout_rendezvous(&self, duration: Duration) -> Result<T, RecvTimeoutError> {
             if self.is_terminated() && self.is_empty() {
                 return Err(RecvTimeoutError::Closed);
             }
@@ -255,49 +455,72 @@ mod backend {
             }
         }
 
+        /// Values queued now. Other threads can change it at any moment, so
+        /// it is a reading, not a promise about the next call.
         pub fn len(&self) -> usize {
             self.inner.len()
         }
 
+        /// Whether nothing is queued now. Like [`Self::len`], a reading
+        /// that another thread can change at once.
         pub fn is_empty(&self) -> bool {
             self.inner.is_empty()
         }
 
+        /// Whether every sender has been dropped. Values may still be
+        /// queued: see [`Self::is_closed`] for "nothing more will come".
         pub fn is_terminated(&self) -> bool {
             self.endpoints.is_terminated() || self.inner.is_terminated()
         }
 
+        /// Whether no value will ever come: every sender has been dropped
+        /// and nothing is queued.
         pub fn is_closed(&self) -> bool {
             self.endpoints.is_closed() || (self.endpoints.is_terminated() && self.inner.is_empty())
         }
     }
 
+    /// A channel that queues at most `capacity` values: a send blocks while
+    /// it is full, which holds a fast producer back to the pace of its
+    /// consumers. With a capacity of 0 nothing is queued, and a send waits
+    /// for a receiver to take the value.
     pub fn bounded<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
         let (inner_tx, inner_rx) = kanal::bounded::<T>(capacity);
         let endpoints = EndpointCounts::new();
+        let sleepers = Arc::new(Sleepers::default());
         (
             Sender {
                 inner: inner_tx,
                 endpoints: endpoints.shared(),
+                sleepers: Arc::clone(&sleepers),
             },
             Receiver {
                 inner: inner_rx,
                 endpoints,
+                sleepers,
+                rendezvous: capacity == 0,
             },
         )
     }
 
+    /// A channel with no limit on what it queues: a send never blocks, and
+    /// the queue grows for as long as producers are ahead of consumers,
+    /// limited only by memory.
     pub fn unbounded<T>() -> (Sender<T>, Receiver<T>) {
         let (inner_tx, inner_rx) = kanal::unbounded::<T>();
         let endpoints = EndpointCounts::new();
+        let sleepers = Arc::new(Sleepers::default());
         (
             Sender {
                 inner: inner_tx,
                 endpoints: endpoints.shared(),
+                sleepers: Arc::clone(&sleepers),
             },
             Receiver {
                 inner: inner_rx,
                 endpoints,
+                sleepers,
+                rendezvous: false,
             },
         )
     }
@@ -308,6 +531,9 @@ mod backend {
     use super::*;
     use crossbeam_channel::{self, RecvTimeoutError as CrossbeamRecvTimeoutError};
 
+    /// The sending end of a channel. Cloning gives another sender on the
+    /// same channel. When the last sender is dropped, receivers get the
+    /// values still queued and then see the channel as closed.
     pub struct Sender<T> {
         inner: crossbeam_channel::Sender<T>,
         endpoints: EndpointCounts,
@@ -329,10 +555,17 @@ mod backend {
     }
 
     impl<T> Sender<T> {
+        /// Sends `value`. On a bounded channel that is full, blocks until
+        /// there is room or every receiver has been dropped. Fails when
+        /// every receiver has been dropped; the value is then dropped.
+        /// Nothing else ends the block: where a send must be interruptible,
+        /// use [`Self::send_cancellable`].
         pub fn send(&self, value: T) -> Result<(), SendError> {
             self.inner.send(value).map_err(|_| SendError)
         }
 
+        /// Whether every receiver has been dropped, so that a send would
+        /// fail.
         pub fn is_closed(&self) -> bool {
             self.endpoints.receivers() == 0 || self.endpoints.is_terminated()
         }
@@ -364,8 +597,37 @@ mod backend {
                 }
             }
         }
+        /// Sends `value` if room appears before `deadline` (a deadline in
+        /// the past makes this a single try).
+        pub(crate) fn send_deadline(
+            &self,
+            value: T,
+            deadline: std::time::Instant,
+        ) -> Result<(), super::SendDeadlineError<T>> {
+            let result = if deadline <= std::time::Instant::now() {
+                self.inner.try_send(value).map_err(|error| match error {
+                    crossbeam_channel::TrySendError::Full(v) => super::SendDeadlineError::Full(v),
+                    crossbeam_channel::TrySendError::Disconnected(v) => {
+                        super::SendDeadlineError::Closed(v)
+                    }
+                })
+            } else {
+                self.inner.send_deadline(value, deadline).map_err(|error| match error {
+                    crossbeam_channel::SendTimeoutError::Timeout(v) => {
+                        super::SendDeadlineError::Full(v)
+                    }
+                    crossbeam_channel::SendTimeoutError::Disconnected(v) => {
+                        super::SendDeadlineError::Closed(v)
+                    }
+                })
+            };
+            result
+        }
     }
 
+    /// The receiving end of a channel. Cloning gives another receiver on
+    /// the same channel: each value goes to one receiver, not to all. When
+    /// the last receiver is dropped, sends fail.
     pub struct Receiver<T> {
         inner: crossbeam_channel::Receiver<T>,
         endpoints: EndpointCounts,
@@ -387,10 +649,16 @@ mod backend {
     }
 
     impl<T> Receiver<T> {
+        /// Blocks until a value arrives and returns it. Fails once nothing
+        /// is queued and every sender has been dropped; values queued
+        /// before the last sender was dropped are still returned first.
         pub fn recv(&self) -> Result<T, RecvError> {
             self.inner.recv().map_err(|_| RecvError)
         }
 
+        /// Takes a value if one is queued, without blocking. Otherwise
+        /// says whether one may still come ([`TryRecvError::Empty`]) or not
+        /// ([`TryRecvError::Closed`]).
         pub fn try_recv(&self) -> Result<T, TryRecvError> {
             match self.inner.try_recv() {
                 Ok(value) => Ok(value),
@@ -399,6 +667,10 @@ mod backend {
             }
         }
 
+        /// Waits up to `duration` for a value. Fails with
+        /// [`RecvTimeoutError::Timeout`] if none arrived in time, and with
+        /// [`RecvTimeoutError::Closed`] once nothing is queued and every
+        /// sender has been dropped.
         pub fn recv_timeout(&self, duration: Duration) -> Result<T, RecvTimeoutError> {
             match self.inner.recv_timeout(duration) {
                 Ok(value) => Ok(value),
@@ -407,23 +679,35 @@ mod backend {
             }
         }
 
+        /// Values queued now. Other threads can change it at any moment, so
+        /// it is a reading, not a promise about the next call.
         pub fn len(&self) -> usize {
             self.inner.len()
         }
 
+        /// Whether nothing is queued now. Like [`Self::len`], a reading
+        /// that another thread can change at once.
         pub fn is_empty(&self) -> bool {
             self.inner.is_empty()
         }
 
+        /// Whether every sender has been dropped. Values may still be
+        /// queued: see [`Self::is_closed`] for "nothing more will come".
         pub fn is_terminated(&self) -> bool {
             self.endpoints.is_terminated()
         }
 
+        /// Whether no value will ever come: every sender has been dropped
+        /// and nothing is queued.
         pub fn is_closed(&self) -> bool {
             self.endpoints.is_closed() || (self.endpoints.is_terminated() && self.is_empty())
         }
     }
 
+    /// A channel that queues at most `capacity` values: a send blocks while
+    /// it is full, which holds a fast producer back to the pace of its
+    /// consumers. With a capacity of 0 nothing is queued, and a send waits
+    /// for a receiver to take the value.
     pub fn bounded<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
         let (inner_tx, inner_rx) = crossbeam_channel::bounded::<T>(capacity);
         let endpoints = EndpointCounts::new();
@@ -439,6 +723,9 @@ mod backend {
         )
     }
 
+    /// A channel with no limit on what it queues: a send never blocks, and
+    /// the queue grows for as long as producers are ahead of consumers,
+    /// limited only by memory.
     pub fn unbounded<T>() -> (Sender<T>, Receiver<T>) {
         let (inner_tx, inner_rx) = crossbeam_channel::unbounded::<T>();
         let endpoints = EndpointCounts::new();
@@ -696,6 +983,62 @@ mod tests {
         assert!(!receiver.is_finished());
         drop(tx2);
         assert_eq!(receiver.join().unwrap(), Err(RecvError));
+    }
+
+    /// A worker with nothing to do waits in `recv_timeout` over and over. It
+    /// must sleep there: hundreds of them that spin keep every core busy.
+    #[cfg(unix)]
+    #[test]
+    fn waiting_with_a_timeout_uses_almost_no_processor_time() {
+        for (sender, receiver) in [unbounded::<u32>(), bounded::<u32>(4)] {
+            let before = crate::cputime::thread_nanos().expect("thread clock");
+            for _ in 0..20 {
+                assert_eq!(
+                    receiver.recv_timeout(Duration::from_millis(10)),
+                    Err(RecvTimeoutError::Timeout)
+                );
+            }
+            let used = crate::cputime::thread_nanos().expect("thread clock") - before;
+            assert!(used < 40_000_000, "200 ms of waiting used {used} ns of processor time");
+            drop(sender);
+        }
+    }
+
+    /// A wake that got lost would leave a receiver asleep for its whole
+    /// timeout, here far longer than the test may take.
+    #[test]
+    fn no_wake_is_lost_for_receivers_that_wait_with_a_timeout() {
+        const RECEIVERS: usize = 8;
+        const LONG: Duration = Duration::from_secs(60);
+        let started = std::time::Instant::now();
+        for (sender, receiver) in [unbounded::<u64>(), bounded::<u64>(2), bounded::<u64>(0)] {
+            let received = Arc::new(AtomicUsize::new(0));
+            let threads: Vec<_> = (0..RECEIVERS)
+                .map(|_| {
+                    let (receiver, received) = (receiver.clone(), Arc::clone(&received));
+                    thread::spawn(move || {
+                        while receiver.recv_timeout(LONG).is_ok() {
+                            received.fetch_add(1, Ordering::Relaxed);
+                        }
+                    })
+                })
+                .collect();
+            // One at a time, each only once the last has been taken, so that
+            // the receivers keep going to sleep.
+            for sent in 1..=3_000usize {
+                sender.send(sent as u64).unwrap();
+                while received.load(Ordering::Relaxed) < sent {
+                    assert!(started.elapsed() < LONG / 2, "a receiver slept through {sent}");
+                    thread::yield_now();
+                }
+            }
+            drop(sender);
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            assert_eq!(received.load(Ordering::Relaxed), 3_000);
+        }
+        assert!(started.elapsed() < LONG / 2, "a receiver was not told of the close");
     }
 
     #[test]

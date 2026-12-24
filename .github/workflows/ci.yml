@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [master, epoch-ticks, standalone]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, ${{ matrix.backend }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        backend: [crossbeam, kanal, feeder]
+        include:
+          - backend: crossbeam
+            features: ""
+          - backend: kanal
+            features: "--no-default-features --features channel-kanal"
+          - backend: feeder
+            features: "--features feeder"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.backend }}
+      - name: Tests
+        run: cargo test --release ${{ matrix.features }}
+      - name: Tests, optional features on
+        run: cargo test --release ${{ matrix.features }} --features error-policy,control,epoch-data
+      - name: Examples build
+        run: cargo build --release --examples ${{ matrix.features }}
+
+  memory:
+    name: memory budget (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Heap stays within budgets (counting allocator)
+        run: cargo test --release --test memory_bound -- --nocapture
+      - name: Resident memory stays within budgets (large_items --check)
+        run: |
+          cargo run --release --example large_items -- run --blobs-mib 128 --work-mib 128 --groups 60 --check
+          cargo run --release --example large_items -- run --blobs-mib 64 --work-mib 64 --groups 30 --check
+      - name: Budget deadlock is reported, abort is prompt
+        run: |
+          cargo run --release --example large_items -- deadlock | tee deadlock.txt
+          grep -q "deadlock diagnosed" deadlock.txt
+          cargo run --release --example large_items -- abort | tee abort.txt
+          grep -q ": ok" abort.txt
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Docs build without warnings
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+      # Reported, not enforced yet: the existing code has about 50 style
+      # warnings, mostly in the hot path, to be cleared on their own.
+      - name: Clippy
+        run: cargo clippy --all-targets

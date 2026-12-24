@@ -179,6 +179,12 @@ impl OwnerTable {
 /// The size of a value in a budget. `resident_bytes` must not change while
 /// the value is queued on a link.
 pub trait Weighted {
+    /// The bytes this value keeps in memory: its weight on a link set up
+    /// with `PipelineGraphBuilder::weighted_link`, where it is read as the item
+    /// is sent, and again by a node that holds items back in epoch mode. The implementations for `Vec<T>`,
+    /// `Box<[T]>` and `String` count the buffer itself (the capacity, not
+    /// the length, for `Vec` and `String`) and nothing the elements own on
+    /// the heap.
     fn resident_bytes(&self) -> u64;
 }
 
@@ -200,6 +206,11 @@ impl Weighted for String {
     }
 }
 
+/// Why a wait for room in a [`Budget`] ended without a charge. Returned by
+/// the calls that wait: [`Budget::charge`], [`Budget::reserve`], their
+/// `_timeout` forms, [`Budget::hold`], [`Charge::resize`] and
+/// `Cache::insert` (the cache's `get_or_*` calls convert it into their own
+/// error).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BudgetError {
     /// The budget was cancelled or its pipeline aborted while waiting.
@@ -406,14 +417,28 @@ fn is_cancelled(root: &Root, accountant: &Accountant) -> bool {
             .any(|flag| flag.upgrade().is_some_and(|flag| flag.load(Ordering::Acquire)))
 }
 
-/// Whether the waiter at `position` may take room now: no earlier waiter is
-/// held up on a budget this request would draw from.
+/// Whether the waiter at `position` may take room now.
+///
+/// An earlier waiter holds this request back only when every budget the
+/// earlier one is short of is one this request would also draw from: the
+/// room it waits for is then room this request would take, and it goes
+/// first. An earlier waiter that is also short of a budget this request does
+/// not touch cannot go yet, whatever this request does. Holding this request
+/// back would not help it, and could stop the very work that frees that
+/// budget (a large reservation waiting on one child must not freeze every
+/// sibling's charges at the parent).
 fn may_proceed(accountant: &Accountant, position: usize) -> bool {
     let me = &accountant.waiters[position];
     accountant.waiters[..position].iter().all(|earlier| {
-        !earlier.node.chain().any(|theirs| {
-            !theirs.fits(earlier.amount) && me.node.chain().any(|mine| Arc::ptr_eq(mine, theirs))
-        })
+        let mut short = earlier
+            .node
+            .chain()
+            .filter(|level| !level.fits(earlier.amount))
+            .peekable();
+        if short.peek().is_none() {
+            return true;
+        }
+        !short.all(|level| me.node.chain().any(|mine| Arc::ptr_eq(mine, level)))
     })
 }
 
@@ -554,10 +579,17 @@ impl Budget {
         }
     }
 
+    /// The name given to [`Budget::new`] or [`Budget::child`]. It labels the
+    /// budget in snapshots and deadlock reports.
     pub fn name(&self) -> &str {
         &self.node.name
     }
 
+    /// The capacity now, in the budget's unit (bytes, for memory). It is not
+    /// a hard ceiling: a request larger than the whole capacity is admitted
+    /// when the budget is empty, and charges held when
+    /// [`set_capacity`](Self::set_capacity) lowers it stay. So
+    /// [`charged`](Self::charged) and [`peak`](Self::peak) can exceed it.
     pub fn capacity(&self) -> u64 {
         self.node.capacity.load(Ordering::Relaxed)
     }
@@ -569,10 +601,64 @@ impl Budget {
         wake(&self.node.root);
     }
 
+    /// The amount charged now: every charge and reservation held on this
+    /// budget and on the budgets inside it.
     pub fn charged(&self) -> u64 {
         self.node.charged.load(Ordering::Relaxed)
     }
 
+    /// A budget sized from the memory available now: `fraction` of what the
+    /// operating system reports as available, and at least `floor`. Where
+    /// available memory cannot be read, the budget is `floor`.
+    pub fn from_available_memory(name: impl Into<String>, fraction: f64, floor: u64) -> Self {
+        let available = crate::resources::available_memory_bytes().unwrap_or(0);
+        Self::new(name, ((available as f64 * fraction) as u64).max(floor))
+    }
+
+    /// Keeps this budget's capacity in step with the machine: every
+    /// `interval`, it becomes `fraction` of the memory this budget could
+    /// have (what is available now, plus what this budget already holds),
+    /// clamped to `floor..=ceiling`. When another process takes memory, the
+    /// budget shrinks (charges already held stay; new ones wait); when it
+    /// frees memory, the budget grows back. What this budget holds is added
+    /// back before the fraction is taken, so its own use neither shrinks it
+    /// nor, once allocated, lets it creep up.
+    ///
+    /// The budget is only as good as the machine's count of available
+    /// memory. On Apple systems that count is free plus inactive pages, and
+    /// on a machine busy with other work it has stayed level while this
+    /// process took 768 MiB: the budget then has nothing to follow down, and
+    /// rises by `fraction` of what it holds.
+    ///
+    /// Runs on a background thread that ends once every handle to the
+    /// budget (and every charge on it) is gone. Does nothing where available
+    /// memory cannot be read.
+    pub fn follow_available_memory(&self, fraction: f64, floor: u64, ceiling: u64, interval: Duration) {
+        if crate::resources::available_memory_bytes().is_none() {
+            return;
+        }
+        let node = Arc::downgrade(&self.node);
+        let name = format!("piper-budget-{}", self.node.name);
+        let _ = std::thread::Builder::new().name(name).spawn(move || {
+            loop {
+                let Some(node) = node.upgrade() else { return };
+                if let Some(available) = crate::resources::available_memory_bytes() {
+                    let charged = node.charged.load(Ordering::Relaxed);
+                    let capacity = (available.saturating_add(charged) as f64 * fraction) as u64;
+                    let capacity = capacity.clamp(floor, ceiling.max(floor));
+                    Budget { node }.set_capacity(capacity);
+                } else {
+                    drop(node);
+                }
+                std::thread::sleep(interval);
+            }
+        });
+    }
+
+    /// The most that was ever charged at once: the highest value
+    /// [`charged`](Self::charged) has reached. It is never reset. It can
+    /// exceed the capacity, because a request larger than the whole budget
+    /// is admitted when the budget is empty.
     pub fn peak(&self) -> u64 {
         self.node.peak.load(Ordering::Relaxed)
     }
@@ -633,6 +719,13 @@ impl Budget {
         Ok(self.granted(amount, false))
     }
 
+    /// Like [`charge`](Self::charge), but waits at most `timeout`. Fails with
+    /// [`BudgetError::Timeout`] if there is still no room then, and with
+    /// [`BudgetError::Cancelled`] if the budget is cancelled or its pipeline
+    /// aborts first. A zero timeout makes one attempt, which succeeds only
+    /// if there is room and nobody is waiting, as with
+    /// [`try_charge`](Self::try_charge). An `amount` larger than the whole
+    /// budget is granted once the budget is empty, as with `charge`.
     pub fn charge_timeout(&self, amount: u64, timeout: Duration) -> Result<Charge, BudgetError> {
         charge_blocking(&self.node, amount, false, Some(Instant::now() + timeout))?;
         Ok(self.granted(amount, false))
@@ -644,11 +737,10 @@ impl Budget {
         if node.root.waiting.load(Ordering::Acquire) != 0 {
             return None;
         }
-        if try_chain(node, amount).is_err() {
-            if !reclaim(node, amount) || try_chain(node, amount).is_err() {
+        if try_chain(node, amount).is_err()
+            && (!reclaim(node, amount) || try_chain(node, amount).is_err()) {
                 return None;
             }
-        }
         record_charge(node, amount, current_owner(), false);
         Some(self.granted(amount, false))
     }
@@ -660,6 +752,10 @@ impl Budget {
         Ok(self.granted(amount, true))
     }
 
+    /// Like [`reserve`](Self::reserve), but waits at most `timeout`. The wait
+    /// ends as it does for [`charge_timeout`](Self::charge_timeout): with
+    /// [`BudgetError::Timeout`], or with [`BudgetError::Cancelled`] if the
+    /// budget is cancelled or its pipeline aborts first.
     pub fn reserve_timeout(&self, amount: u64, timeout: Duration) -> Result<Charge, BudgetError> {
         charge_blocking(&self.node, amount, true, Some(Instant::now() + timeout))?;
         Ok(self.granted(amount, true))
@@ -746,6 +842,8 @@ impl Budget {
             .max()
     }
 
+    /// The budget's counters at this moment, for telemetry. Takes the lock
+    /// shared by the budget's tree for a moment, to count the waiters.
     pub fn snapshot(&self) -> BudgetSnapshot {
         let node = &self.node;
         let waiters = {
@@ -828,17 +926,33 @@ impl Budget {
     }
 }
 
+/// A [`Budget`]'s counters at one moment, from [`Budget::snapshot`] or
+/// [`PiperSnapshot::budgets`](crate::PiperSnapshot::budgets). Amounts are in
+/// the budget's unit (bytes, for memory).
 #[derive(Clone, Debug)]
 pub struct BudgetSnapshot {
+    /// The budget's name.
     pub name: String,
+    /// The name of the budget this one sits inside. `None` for a budget with
+    /// nothing above it.
     pub parent: Option<String>,
+    /// The capacity when the snapshot was taken. Not a hard ceiling: see
+    /// [`Budget::capacity`].
     pub capacity: u64,
+    /// The amount charged then, counting charges to the budgets inside this
+    /// one.
     pub charged: u64,
     /// The part of `charged` that is reservations.
     pub reserved: u64,
+    /// The most ever charged at once. It can exceed `capacity`: a request
+    /// larger than the whole budget is admitted when the budget is empty.
     pub peak: u64,
     /// Total time requests waited for this budget.
     pub wait: Duration,
+    /// Requests that had to wait and have stopped waiting, whether they
+    /// were granted, cancelled or timed out. Like `wait` and `waiters`, a
+    /// request is counted on the budget it named, also when the budget that
+    /// lacked room was one above it.
     pub waits: u64,
     /// Requests waiting now.
     pub waiters: usize,
@@ -862,16 +976,25 @@ impl fmt::Debug for Charge {
 }
 
 impl Charge {
+    /// The amount this charge holds now. [`split`](Self::split),
+    /// [`merge`](Self::merge), [`resize`](Self::resize) and
+    /// [`try_resize`](Self::try_resize) change it.
     pub fn amount(&self) -> u64 {
         self.amount
     }
 
+    /// The name of the budget the charge was made on. The charge also
+    /// counts in every budget above that one.
     pub fn budget_name(&self) -> &str {
         &self.node.name
     }
 
     pub(crate) fn is_in(&self, budget: &Budget) -> bool {
         Arc::ptr_eq(&self.node, &budget.node)
+    }
+
+    fn in_tree_of(&self, budget: &Budget) -> bool {
+        Arc::ptr_eq(&self.node.root, &budget.node.root)
     }
 
     /// Takes `amount` out of this charge as a charge of its own (for an item
@@ -965,14 +1088,21 @@ pub struct Charged<T> {
 }
 
 impl<T> Charged<T> {
+    /// The charge held for the value.
     pub fn charge(&self) -> &Charge {
         &self.charge
     }
 
+    /// The charge held for the value, to change it: [`Charge::resize`] when
+    /// the value grows or shrinks, [`Charge::split`] when part of it is
+    /// handed on.
     pub fn charge_mut(&mut self) -> &mut Charge {
         &mut self.charge
     }
 
+    /// Separates the value from its charge. The two are no longer tied: the
+    /// amount is given back when the returned [`Charge`] is dropped, whether
+    /// or not the value is still alive.
     pub fn into_parts(self) -> (T, Charge) {
         (self.value, self.charge)
     }
@@ -1017,6 +1147,23 @@ pub fn take_input_charge() -> Option<Charge> {
 pub fn forward_input_charge() {
     let charge = take_input_charge();
     FORWARD_CHARGE.with(|cell| *cell.borrow_mut() = charge);
+}
+
+/// Whether the item being processed holds a charge in `budget`'s tree.
+pub(crate) fn input_charge_in_tree_of(budget: &Budget) -> bool {
+    INPUT_CHARGE.with(|cell| cell.borrow().as_ref().is_some_and(|charge| charge.in_tree_of(budget)))
+}
+
+pub(crate) fn set_forward_charge(charge: Option<Charge>) {
+    let old = FORWARD_CHARGE.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), charge));
+    drop(old);
+}
+
+/// Releases a charge set aside for an `emit` that did not come.
+pub(crate) fn clear_forward_charge() {
+    // Taken out before it is dropped: the drop may wake waiters.
+    let charge = FORWARD_CHARGE.with(|cell| cell.borrow_mut().take());
+    drop(charge);
 }
 
 pub(crate) fn take_forward_charge() -> Option<Charge> {

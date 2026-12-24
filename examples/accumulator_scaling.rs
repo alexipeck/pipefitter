@@ -1,6 +1,6 @@
 use piper::{
-    Node, NodeContext, NodeScalePolicy, PiperConfig, PiperError, PiperWithState, anchor,
-    node_with_state_merge, pipeline,
+    Node, NodeContext, NodeScalePolicy, PipelineGraphBuilder, PiperConfig, PiperError,
+    PiperWithState, anchor, node_with_state_merge,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -108,19 +108,16 @@ impl Node for Accumulate {
     }
 }
 
-pipeline! {
-    struct AccumulatorScalingPipeline {
-        type Input = Batch;
-        type Output = usize;
-        type Error = ExampleError;
-
-        config = config();
-        nodes = [
-            anchor(node_with_state_merge("accumulate", Accumulate, merge_accumulator))
-                .with_scale_policy(scale_policy()),
-        ];
-        return_state = AccumulatorState;
-    }
+fn start() -> piper::Result<AccumulatorRun, ExampleError> {
+    let mut builder = PipelineGraphBuilder::<Batch, ExampleError>::new();
+    let input = builder.input();
+    let counted = builder.add_node(
+        input,
+        anchor(node_with_state_merge("accumulate", Accumulate, merge_accumulator))
+            .with_scale_policy(scale_policy()),
+    );
+    let graph = builder.finish_with_merged_state::<usize, AccumulatorState>(counted);
+    PiperWithState::start(config(), graph)
 }
 
 #[derive(Clone, Copy)]
@@ -208,7 +205,7 @@ fn run_workload(workload: Workload) -> piper::Result<RunSummary, ExampleError> {
     MERGE_CALLS.store(0, Ordering::Relaxed);
     let started = Instant::now();
 
-    let piper = AccumulatorScalingPipeline::start()?;
+    let piper = start()?;
     let sender = piper.sender();
     let receiver = piper.receiver();
     let expected_batches = workload.batches;

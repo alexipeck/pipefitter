@@ -1,6 +1,6 @@
 use piper::{
-    BufferLease, Node, NodeContext, PiperConfig, RecvOutputError, SendInputError,
-    TelemetryLogConfig, anchor, node, pipeline,
+    BufferLease, ExternalNode, Node, NodeContext, PipelineGraphBuilder, Piper, PiperConfig,
+    RecvOutputError, SendInputError, TelemetryLogConfig, anchor, node,
 };
 use std::sync::{
     Arc,
@@ -106,29 +106,37 @@ impl Node for Normalize {
     }
 }
 
-pipeline! {
-    pub struct ExternalNodePipeline {
-        type Input = Batch;
-        type Output = Batch;
-        type Error = ExampleError;
+type Started = (
+    Piper<Batch, Batch, ExampleError>,
+    ExternalNode<Batch, BatchLease, ExampleError>,
+);
 
-        config = config();
-        nodes = {
-            prepare = node("prepare", Prepare),
-            managed_hash = anchor(ManagedHash)
-                .max_threads(max_parallelism())
-                .with_reusable_output(|| Vec::<u64>::with_capacity(BATCH_SIZE)),
-            external_hash = external_node(Batch, BatchLease)
-                .with_reusable_output(|| Vec::<u64>::with_capacity(BATCH_SIZE)),
-            normalize = node("normalize", Normalize),
-        };
-        graph = {
-            input -> prepare;
-            prepare -> [managed_hash, external_hash];
-            [managed_hash, external_hash] -> normalize;
-            normalize -> output;
-        };
-    }
+/// `prepare` feeds a node Piper runs and an external node, whose threads
+/// belong to this program; both feed `normalize`.
+fn start() -> piper::Result<Started, ExampleError> {
+    let mut builder = PipelineGraphBuilder::<Batch, ExampleError>::new();
+    let input = builder.input();
+    let prepared = builder.link();
+    let hashed = builder.link();
+    let normalized = builder.link();
+    builder.add_node_to(input, node("prepare", Prepare), prepared);
+    builder.add_node_to(
+        prepared,
+        anchor(ManagedHash)
+            .max_threads(max_parallelism())
+            .with_reusable_output(|| Vec::<u64>::with_capacity(BATCH_SIZE)),
+        hashed,
+    );
+    let external_hash = builder.add_external_node_to_with_reusable_output::<Batch, BatchLease, _, _>(
+        prepared,
+        "external_hash",
+        hashed,
+        || Vec::<u64>::with_capacity(BATCH_SIZE),
+    );
+    builder.add_node_to(hashed, node("normalize", Normalize), normalized);
+    let mut piper = Piper::start(config(), builder.finish::<Batch>(normalized))?;
+    let external_hash = piper.take_external_node(external_hash);
+    Ok((piper, external_hash))
 }
 
 fn config() -> PiperConfig {
@@ -211,10 +219,10 @@ fn hash_batch(input: &[u64], rounds: usize) -> Batch {
 
 fn main() -> piper::Result<(), ExampleError> {
     let started = Instant::now();
-    let run = ExternalNodePipeline::start()?;
+    let (run, external_hash) = start()?;
     let sender = run.sender();
     let receiver = run.receiver();
-    let workers = spawn_external_hash_workers(run.external_hash.clone());
+    let workers = spawn_external_hash_workers(external_hash.clone());
     let received_batches = Arc::new(AtomicUsize::new(0));
     let received_counter = Arc::clone(&received_batches);
 
@@ -265,6 +273,8 @@ fn main() -> piper::Result<(), ExampleError> {
         .map(|node| (node.external_input_rate, node.external_output_rate))
         .unwrap_or_default();
 
+    // `join` waits until every handle of an external node has been dropped.
+    drop(external_hash);
     run.join()?;
 
     let managed = MANAGED_BATCHES.load(Ordering::Relaxed);

@@ -29,7 +29,18 @@ use std::sync::atomic::AtomicI64;
 /// The identity of an item in epoch mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Tag {
+    /// The epoch the item belongs to. An [`EpochSender`] starts at epoch 0
+    /// and moves to the next each time it closes one; a node's outputs keep
+    /// the epoch of the input they were made from.
     pub epoch: u64,
+    /// The item's place within its epoch. An [`EpochSender`] numbers what it
+    /// sends 0, 1, 2, ... in each epoch (or uses the number given to
+    /// `send_with_seq`). A node's outputs get numbers worked out from their
+    /// input's, which keep the inputs' order but need not be consecutive, so
+    /// a `seq` at the output is not in general the one the source gave.
+    /// With several epoch senders, items with equal `seq` are ordered by
+    /// sender, in the order the senders were taken with
+    /// `Piper::epoch_sender()`.
     pub seq: u64,
 }
 
@@ -45,6 +56,9 @@ pub(crate) struct Tagged<T> {
 /// End-of-epoch marker, sent only on the pipeline output link.
 pub(crate) struct EpochMarker {
     pub(crate) epoch: u64,
+    /// The epoch's data, handed to the receiver with its end.
+    #[cfg(feature = "epoch-data")]
+    pub(crate) data: Option<crate::epoch_data::EpochValue>,
 }
 
 pub(crate) type ItemMeta = Option<(Tag, u32)>;
@@ -58,6 +72,14 @@ pub(crate) fn unpack<T: 'static>(message: Message) -> std::result::Result<(T, It
             .downcast::<Tagged<T>>()
             .map(|tagged| (tagged.value, Some((tagged.tag, tagged.src)))),
     }
+}
+
+/// The value of a link message, tagged or not.
+#[inline]
+pub(crate) fn peek<T: 'static>(message: &Message) -> Option<&T> {
+    message
+        .downcast_ref::<T>()
+        .or_else(|| message.downcast_ref::<Tagged<T>>().map(|tagged| &tagged.value))
 }
 
 #[inline]
@@ -168,6 +190,150 @@ pub(crate) trait EpochHook: Send + Sync {
     fn release(&self, epoch: u64, rt: &EpochRuntime);
     /// Drops the hook's output senders (shutdown).
     fn unbind(&self);
+    /// Gives a node that holds items back a meter for their bytes.
+    fn set_hold_meter(&self, _meter: Arc<HoldMeter>) {}
+}
+
+/// How many released epochs the size estimate looks back over.
+const HOLD_HISTORY: usize = 8;
+
+/// Bytes a buffering node or the epoch receiver holds back to put in order,
+/// weighed with the weight function of the link they came in on. These items
+/// have left their link, so its budget no longer counts them; the meter lets
+/// the source count them before it opens another epoch.
+/// Bytes held back across the whole pipeline.
+#[derive(Default)]
+pub(crate) struct HoldTotal {
+    held: AtomicU64,
+    peak: AtomicU64,
+}
+
+pub(crate) struct HoldMeter {
+    weigh: crate::weight::WeighFn,
+    total: Arc<HoldTotal>,
+    budget: Option<Budget>,
+    held: AtomicU64,
+    /// The largest epoch released in the last `HOLD_HISTORY`, in bytes.
+    estimate: AtomicU64,
+    /// Whether an epoch was released yet (until then the estimate is unknown).
+    measured: AtomicBool,
+    /// Whether anything holds items back through this meter yet. The output
+    /// meter becomes active when an epoch receiver is made; until then the
+    /// output is read some other way and nothing is held there.
+    active: AtomicBool,
+    state: Mutex<HoldState>,
+}
+
+struct HoldState {
+    per_epoch: BTreeMap<u64, u64>,
+    recent: [u64; HOLD_HISTORY],
+    next: usize,
+}
+
+impl HoldMeter {
+    pub(crate) fn new(weigh: crate::weight::WeighFn, budget: Option<Budget>, total: Arc<HoldTotal>) -> Self {
+        Self {
+            weigh,
+            total,
+            budget,
+            held: AtomicU64::new(0),
+            estimate: AtomicU64::new(0),
+            measured: AtomicBool::new(false),
+            active: AtomicBool::new(true),
+            state: Mutex::new(HoldState {
+                per_epoch: BTreeMap::new(),
+                recent: [0; HOLD_HISTORY],
+                next: 0,
+            }),
+        }
+    }
+
+    pub(crate) fn set_active(&self, active: bool) {
+        self.active.store(active, Ordering::Release);
+    }
+
+    pub(crate) fn weigh(&self, message: &Message) -> u64 {
+        (self.weigh)(message)
+    }
+
+    /// An item of `epoch` weighing `bytes` is held back.
+    pub(crate) fn hold(&self, epoch: u64, bytes: u64) {
+        *self.state.lock().per_epoch.entry(epoch).or_default() += bytes;
+        self.held.fetch_add(bytes, Ordering::AcqRel);
+        let total = self.total.held.fetch_add(bytes, Ordering::AcqRel) + bytes;
+        self.total.peak.fetch_max(total, Ordering::AcqRel);
+    }
+
+    /// `epoch` is released in order: records its size for the estimate and
+    /// returns it. With `unhold`, its bytes stop counting now; otherwise the
+    /// caller calls `unhold` when it hands them on.
+    pub(crate) fn release_epoch(&self, epoch: u64, unhold: bool) -> u64 {
+        let bytes = {
+            let mut state = self.state.lock();
+            let bytes = state.per_epoch.remove(&epoch).unwrap_or(0);
+            let next = state.next;
+            state.recent[next] = bytes;
+            state.next = (next + 1) % HOLD_HISTORY;
+            let estimate = state.recent.iter().copied().max().unwrap_or(0);
+            self.estimate.store(estimate, Ordering::Release);
+            bytes
+        };
+        self.measured.store(true, Ordering::Release);
+        if unhold {
+            self.unhold(bytes);
+        }
+        bytes
+    }
+
+    /// Forgets everything held: the holder is gone.
+    pub(crate) fn release_all(&self) {
+        let bytes: u64 = std::mem::take(&mut self.state.lock().per_epoch).values().sum();
+        self.unhold(bytes);
+    }
+
+    pub(crate) fn unhold(&self, bytes: u64) {
+        self.held.fetch_sub(bytes, Ordering::AcqRel);
+        self.total.held.fetch_sub(bytes, Ordering::AcqRel);
+    }
+
+    pub(crate) fn held(&self) -> u64 {
+        self.held.load(Ordering::Acquire)
+    }
+
+}
+
+/// The meters whose items came in on links charged to one budget.
+struct HoldGroup {
+    budget: Budget,
+    meters: Vec<Arc<HoldMeter>>,
+}
+
+impl HoldGroup {
+    /// Whether one more epoch fits: what the budget holds now, plus what is
+    /// held back, plus one more epoch of the size seen lately, and the epochs
+    /// already open plus this one at that size. Unknown until a first epoch
+    /// has been released.
+    fn has_room_for_epoch(&self, open: usize) -> bool {
+        let mut held = 0u64;
+        let mut estimate = 0u64;
+        for meter in &self.meters {
+            if !meter.active.load(Ordering::Acquire) {
+                continue;
+            }
+            if !meter.measured.load(Ordering::Acquire) {
+                return false;
+            }
+            held = held.saturating_add(meter.held());
+            estimate = estimate.saturating_add(meter.estimate.load(Ordering::Acquire));
+        }
+        let capacity = self.budget.capacity();
+        self.budget
+            .charged()
+            .saturating_add(held)
+            .saturating_add(estimate)
+            <= capacity
+            && estimate.saturating_mul(open as u64 + 1) <= capacity
+    }
 }
 
 pub(crate) struct LinkEpoch {
@@ -189,10 +355,20 @@ pub(crate) struct EpochRuntime {
     marker: Mutex<Option<LinkSender>>,
     window: Box<[AtomicU64]>,
     window_mask: usize,
+    /// At most this many epochs open at once (`epoch_window`).
+    window_limit: usize,
     open: AtomicUsize,
+    /// Held-back bytes per budget, checked before a new epoch opens.
+    hold_groups: Vec<HoldGroup>,
+    hold_total: Arc<HoldTotal>,
+    pub(crate) output_meter: Option<Arc<HoldMeter>>,
     abort: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
-    sender_taken: AtomicBool,
+    /// Epoch senders handed out, and how many there may be.
+    senders_taken: AtomicUsize,
+    sources: usize,
+    #[cfg(feature = "epoch-data")]
+    pub(crate) data: crate::epoch_data::DataRing,
 }
 
 pub(crate) struct EpochLinkSpec {
@@ -212,8 +388,27 @@ impl EpochRuntime {
         marker: LinkSender,
         abort: Arc<AtomicBool>,
         shutdown: Arc<AtomicBool>,
+        meters: Vec<Arc<HoldMeter>>,
+        output_meter: Option<Arc<HoldMeter>>,
+        hold_total: Arc<HoldTotal>,
     ) -> Self {
-        let window = window.max(2).next_power_of_two();
+        let window_limit = window.max(1);
+        // The ring of epoch slots is a power of two at least the window.
+        let window = window_limit.max(2).next_power_of_two();
+        let mut hold_groups: Vec<HoldGroup> = Vec::new();
+        for meter in &meters {
+            let Some(budget) = &meter.budget else { continue };
+            match hold_groups.iter_mut().find(|group| group.budget.same_as(budget)) {
+                Some(group) => group.meters.push(Arc::clone(meter)),
+                None => hold_groups.push(HoldGroup {
+                    budget: budget.clone(),
+                    meters: vec![Arc::clone(meter)],
+                }),
+            }
+        }
+        // Nothing in the graph writes to the input link: its producers are
+        // the epoch senders.
+        let sources = links.get(input_link).map_or(1, |spec| spec.producers.max(1));
         Self {
             links: links
                 .into_iter()
@@ -233,10 +428,17 @@ impl EpochRuntime {
             marker: Mutex::new(Some(marker)),
             window: (0..window).map(|_| AtomicU64::new(0)).collect(),
             window_mask: window - 1,
+            window_limit,
             open: AtomicUsize::new(0),
+            hold_groups,
+            hold_total,
+            output_meter,
             abort,
             shutdown,
-            sender_taken: AtomicBool::new(false),
+            senders_taken: AtomicUsize::new(0),
+            sources,
+            #[cfg(feature = "epoch-data")]
+            data: crate::epoch_data::DataRing::new(window),
         }
     }
 
@@ -262,7 +464,11 @@ impl EpochRuntime {
     fn link_done(&self, link: usize, epoch: u64) {
         if link == self.output_link {
             if let Some(sender) = self.marker.lock().as_ref() {
-                let _ = sender.send(Message::new(EpochMarker { epoch }));
+                let _ = sender.send(Message::new(EpochMarker {
+                    epoch,
+                    #[cfg(feature = "epoch-data")]
+                    data: self.data.take(epoch),
+                }));
             }
             self.window[(epoch as usize) & self.window_mask].store(0, Ordering::Release);
             self.open.fetch_sub(1, Ordering::AcqRel);
@@ -286,20 +492,28 @@ impl EpochRuntime {
         }
     }
 
-    /// Reserves the ring slot of `epoch` for the source. Waits while an epoch
-    /// `window` older is still open. Fails on abort or shutdown.
+    /// Reserves the ring slot of `epoch` for the source. Waits while
+    /// `epoch_window` epochs are open, or while the items held back to be put
+    /// in order would not leave room in their budget for one more epoch (the
+    /// oldest epoch always opens). Fails on abort or shutdown.
     fn acquire(&self, epoch: u64) -> std::result::Result<(), ()> {
         let slot = &self.window[(epoch as usize) & self.window_mask];
         let owner = epoch.wrapping_add(1);
         let mut spins = 0u32;
         loop {
-            match slot.compare_exchange(0, owner, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => {
-                    self.open.fetch_add(1, Ordering::AcqRel);
-                    return Ok(());
+            match slot.load(Ordering::Acquire) {
+                current if current == owner => return Ok(()),
+                0 if self.may_open() => {
+                    match slot.compare_exchange(0, owner, Ordering::AcqRel, Ordering::Acquire) {
+                        Ok(_) => {
+                            self.open.fetch_add(1, Ordering::AcqRel);
+                            return Ok(());
+                        }
+                        Err(current) if current == owner => return Ok(()),
+                        Err(_) => {}
+                    }
                 }
-                Err(current) if current == owner => return Ok(()),
-                Err(_) => {}
+                _ => {}
             }
             if self.abort.load(Ordering::Acquire) || self.shutdown.load(Ordering::Acquire) {
                 return Err(());
@@ -315,12 +529,30 @@ impl EpochRuntime {
         }
     }
 
+    fn may_open(&self) -> bool {
+        let open = self.open.load(Ordering::Acquire);
+        if open == 0 {
+            return true;
+        }
+        open < self.window_limit && self.hold_groups.iter().all(|group| group.has_room_for_epoch(open))
+    }
+
+    /// Bytes held back to be put in order now, and the most held at once.
+    pub(crate) fn held_bytes(&self) -> (u64, u64) {
+        (
+            self.hold_total.held.load(Ordering::Acquire),
+            self.hold_total.peak.load(Ordering::Acquire),
+        )
+    }
+
     pub(crate) fn open_epochs(&self) -> usize {
         self.open.load(Ordering::Acquire)
     }
 
-    pub(crate) fn take_sender_slot(&self) -> bool {
-        !self.sender_taken.swap(true, Ordering::AcqRel)
+    /// The rank of the next epoch sender, if one is left.
+    pub(crate) fn take_sender_slot(&self) -> Option<u32> {
+        let rank = self.senders_taken.fetch_add(1, Ordering::AcqRel);
+        (rank < self.sources).then_some(rank as u32)
     }
 
     pub(crate) fn has_hook(&self, node: usize) -> bool {
@@ -423,7 +655,7 @@ fn run_process<S: Node>(
 ) -> std::result::Result<(), NodeFailure<S::Error>> {
     match catch_unwind(AssertUnwindSafe(|| stage.process(state, input, ctx))) {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => return Err(NodeFailure::Process(error)),
+        Ok(Err(error)) => return Err(NodeFailure::Process(error, epoch)),
         Err(payload) => {
             return Err(NodeFailure::Panic {
                 message: panic_payload_to_string(payload),
@@ -460,6 +692,7 @@ pub(crate) struct OrderedNode<S: Node> {
     pending: Mutex<BTreeMap<u64, Vec<OrderedItem<S::Input>>>>,
     inner: Mutex<OrderedInner<S>>,
     reporter: Mutex<Option<HookReporter>>,
+    meter: std::sync::OnceLock<Arc<HoldMeter>>,
 }
 
 impl<S: Node> OrderedNode<S> {
@@ -476,6 +709,7 @@ impl<S: Node> OrderedNode<S> {
                 gate: EpochGate::new(),
             }),
             reporter: Mutex::new(None),
+            meter: std::sync::OnceLock::new(),
         }
     }
 
@@ -497,6 +731,7 @@ impl<S: Node> EpochHook for OrderedNode<S> {
         inner.gate.mark(epoch);
         while let Some(epoch) = inner.gate.pop() {
             let mut items = self.pending.lock().remove(&epoch).unwrap_or_default();
+            let held = self.meter.get().map(|meter| (meter, meter.release_epoch(epoch, false)));
             items.sort_unstable_by_key(|item| (item.0, item.1));
             let OrderedInner { state, ctx, .. } = &mut *inner;
             if let (Some(state), Some(ctx)) = (state.as_mut(), ctx.as_mut()) {
@@ -516,7 +751,7 @@ impl<S: Node> EpochHook for OrderedNode<S> {
                         .failure
                         .take()
                         .map_or(Ok(()), |message| Err(NodeFailure::Epoch { epoch: Some(epoch), message })),
-                    Ok(Err(error)) => Err(NodeFailure::Process(error)),
+                    Ok(Err(error)) => Err(NodeFailure::Process(error, Some(epoch))),
                     Err(payload) => Err(NodeFailure::Panic {
                         message: panic_payload_to_string(payload),
                         epoch: Some(epoch),
@@ -529,12 +764,19 @@ impl<S: Node> EpochHook for OrderedNode<S> {
                     return;
                 }
             }
+            if let Some((meter, bytes)) = held {
+                meter.unhold(bytes);
+            }
             rt.close_outputs(node_index, epoch);
         }
     }
 
     fn unbind(&self) {
         self.inner.lock().ctx = None;
+    }
+
+    fn set_hold_meter(&self, meter: Arc<HoldMeter>) {
+        let _ = self.meter.set(meter);
     }
 }
 
@@ -562,9 +804,10 @@ impl<S: Node> DynNode<S::Error> for OrderedAdapter<S> {
         let ctx = ctx
             .downcast_mut::<NodeContext<S::Output, S::Error>>()
             .ok_or_else(|| NodeFailure::Internal("node context type mismatch".to_string()))?;
+        let core = &self.core;
+        let weight = core.meter.get().map(|meter| meter.weigh(&input));
         let (input, meta) = unpack::<S::Input>(input)
             .map_err(|_| NodeFailure::Internal("node input type mismatch".to_string()))?;
-        let core = &self.core;
         match meta {
             None => {
                 let mut inner = core.inner.lock();
@@ -587,6 +830,9 @@ impl<S: Node> DynNode<S::Error> for OrderedAdapter<S> {
                         run_process(&core.stage, state, input, ctx, Some(epoch))?;
                         return Ok(Some(epoch));
                     }
+                }
+                if let (Some(meter), Some(weight)) = (core.meter.get(), weight) {
+                    meter.hold(epoch, weight);
                 }
                 core.pending
                     .lock()
@@ -675,6 +921,7 @@ pub(crate) struct EpochJoinNode<T: Send + 'static, E: Debug + Display + Send + '
     node_index: AtomicUsize,
     pending: Mutex<BTreeMap<u64, Vec<(u64, u32, T)>>>,
     inner: Mutex<JoinInner<T, E>>,
+    meter: std::sync::OnceLock<Arc<HoldMeter>>,
 }
 
 pub(crate) struct EpochJoinAdapter<T: Send + 'static, E: Debug + Display + Send + 'static> {
@@ -692,6 +939,7 @@ impl<T: Send + 'static, E: Debug + Display + Send + 'static> EpochJoinNode<T, E>
                 ctx: None,
                 gate: EpochGate::new(),
             }),
+            meter: std::sync::OnceLock::new(),
         }
     }
 }
@@ -703,6 +951,11 @@ impl<T: Send + 'static, E: Debug + Display + Send + 'static> EpochHook for Epoch
         inner.gate.mark(epoch);
         while let Some(epoch) = inner.gate.pop() {
             let mut items = self.pending.lock().remove(&epoch).unwrap_or_default();
+            if let Some(meter) = self.meter.get() {
+                // Emitting moves the items onto the next link, whose own
+                // budget and bound count them from there.
+                meter.release_epoch(epoch, true);
+            }
             if self.by_input {
                 items.sort_unstable_by_key(|item| (item.1, item.0));
             } else {
@@ -726,6 +979,10 @@ impl<T: Send + 'static, E: Debug + Display + Send + 'static> EpochHook for Epoch
     fn unbind(&self) {
         self.inner.lock().ctx = None;
     }
+
+    fn set_hold_meter(&self, meter: Arc<HoldMeter>) {
+        let _ = self.meter.set(meter);
+    }
 }
 
 impl<T: Send + 'static, E: Debug + Display + Send + 'static> DynNode<E> for EpochJoinAdapter<T, E> {
@@ -746,6 +1003,7 @@ impl<T: Send + 'static, E: Debug + Display + Send + 'static> DynNode<E> for Epoc
         input: Message,
         ctx: &mut dyn Any,
     ) -> std::result::Result<Option<u64>, NodeFailure<E>> {
+        let weight = self.core.meter.get().map(|meter| meter.weigh(&input));
         let (value, meta) = unpack::<T>(input)
             .map_err(|_| NodeFailure::Internal("node input type mismatch".to_string()))?;
         match meta {
@@ -758,6 +1016,9 @@ impl<T: Send + 'static, E: Debug + Display + Send + 'static> DynNode<E> for Epoc
                 Ok(None)
             }
             Some((tag, src)) => {
+                if let (Some(meter), Some(weight)) = (self.core.meter.get(), weight) {
+                    meter.hold(tag.epoch, weight);
+                }
                 self.core
                     .pending
                     .lock()
@@ -996,12 +1257,25 @@ pub(crate) fn assemble3<A: Send + 'static, B: Send + 'static, C: Send + 'static>
 // Source and ordered output
 // ---------------------------------------------------------------------------
 
+/// Why an [`EpochSender`] could not send an item or close an epoch.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum EpochSendError {
+    /// The pipeline no longer takes input: it is shutting down, it aborted
+    /// while the sender waited for room to open its epoch, or its input link
+    /// is closed. The item given to `send` is dropped.
     #[error("Piper input channel is closed")]
     Closed,
+    /// `close_epoch` was called for an epoch other than the open one.
+    /// `expected` is the sender's open epoch (what `current_epoch` returns)
+    /// and `got` is the epoch that was passed. Nothing was closed; the
+    /// sender can go on.
     #[error("epoch {got} closed out of order; the open epoch is {expected}")]
-    OutOfOrder { expected: u64, got: u64 },
+    OutOfOrder {
+        /// The epoch this sender must close next.
+        expected: u64,
+        /// The epoch `close_epoch` was called with.
+        got: u64,
+    },
 }
 
 /// Sends tagged items into a pipeline and closes epochs.
@@ -1015,6 +1289,8 @@ pub struct EpochSender<In> {
     pub(crate) inner: LinkSender,
     pub(crate) stats: LinkCounters,
     pub(crate) shutdown: Arc<AtomicBool>,
+    /// This sender's rank among the pipeline's epoch senders.
+    pub(crate) src: u32,
     pub(crate) epoch: u64,
     pub(crate) seq: u64,
     pub(crate) acquired: bool,
@@ -1030,7 +1306,7 @@ where
         self.epoch
     }
 
-    fn ensure_open(&mut self) -> std::result::Result<(), EpochSendError> {
+    pub(crate) fn ensure_open(&mut self) -> std::result::Result<(), EpochSendError> {
         if self.shutdown.load(Ordering::Acquire) {
             return Err(EpochSendError::Closed);
         }
@@ -1064,7 +1340,7 @@ where
         self.inner
             .send(Message::new(Tagged {
                 tag,
-                src: 0,
+                src: self.src,
                 value: input,
             }))
             .map_err(|_| EpochSendError::Closed)?;
@@ -1095,9 +1371,19 @@ where
 #[derive(Debug, PartialEq)]
 pub enum EpochEvent<T> {
     /// An item of the epoch being released, in `(seq, input)` order.
-    Item { tag: Tag, value: T },
+    /// `value` is the output and `tag` its epoch and `seq` as it reached the
+    /// output (see [`Tag::seq`]: not in general the `seq` the source gave).
+    Item {
+        /// The item's epoch and its place in that epoch.
+        tag: Tag,
+        /// The output itself.
+        value: T,
+    },
     /// Every item of `epoch` has been yielded.
-    EndOfEpoch { epoch: u64 },
+    EndOfEpoch {
+        /// The epoch that ended.
+        epoch: u64,
+    },
     /// An untagged item (sent with the plain `PiperSender`).
     Untagged(T),
 }
@@ -1110,6 +1396,30 @@ pub struct EpochReceiver<Out> {
     pub(crate) pending: BTreeMap<u64, Vec<(u64, u32, Out)>>,
     pub(crate) gate: EpochGateHandle,
     pub(crate) ready: VecDeque<EpochEvent<Out>>,
+    /// Weighs held-back outputs when the output link is weighted.
+    pub(crate) meter: Option<Arc<HoldMeter>>,
+    /// Held bytes of the epochs whose `EndOfEpoch` waits in `ready`.
+    pub(crate) ready_bytes: VecDeque<u64>,
+    /// Data of the epochs whose `EndOfEpoch` waits in `ready`, in order.
+    #[cfg(feature = "epoch-data")]
+    pub(crate) ended_data: VecDeque<Option<crate::epoch_data::EpochValue>>,
+    #[cfg(feature = "epoch-data")]
+    pub(crate) last_data: Option<crate::epoch_data::EpochValue>,
+    /// Data from markers whose epoch is not released yet.
+    #[cfg(feature = "epoch-data")]
+    pub(crate) marker_data: BTreeMap<u64, crate::epoch_data::EpochValue>,
+}
+
+impl<Out> Drop for EpochReceiver<Out> {
+    fn drop(&mut self) {
+        // What this receiver held no longer counts, and nothing is held at
+        // the output until another epoch receiver is made.
+        if let Some(meter) = &self.meter {
+            meter.unhold(self.ready_bytes.drain(..).sum());
+            meter.release_all();
+            meter.set_active(false);
+        }
+    }
 }
 
 pub(crate) struct EpochGateHandle(EpochGate);
@@ -1125,8 +1435,15 @@ where
     Out: Send + 'static,
 {
     fn absorb(&mut self, message: Message) -> std::result::Result<(), RecvOutputError> {
-        if let Some(marker) = message.downcast_ref::<EpochMarker>() {
+        if message.is::<EpochMarker>() {
+            let Ok(marker) = message.downcast::<EpochMarker>() else {
+                unreachable!("checked to be a marker");
+            };
             self.gate.0.mark(marker.epoch);
+            #[cfg(feature = "epoch-data")]
+            if let Some(data) = marker.data {
+                self.marker_data.insert(marker.epoch, data);
+            }
             while let Some(epoch) = self.gate.0.pop() {
                 let mut items = self.pending.remove(&epoch).unwrap_or_default();
                 items.sort_unstable_by_key(|item| (item.0, item.1));
@@ -1137,26 +1454,50 @@ where
                     });
                 }
                 self.ready.push_back(EpochEvent::EndOfEpoch { epoch });
+                if let Some(meter) = &self.meter {
+                    self.ready_bytes.push_back(meter.release_epoch(epoch, false));
+                }
+                #[cfg(feature = "epoch-data")]
+                self.ended_data.push_back(self.marker_data.remove(&epoch));
             }
             return Ok(());
         }
         self.stats.drain();
+        let weight = self.meter.as_ref().map(|meter| meter.weigh(&message));
         match unpack::<Out>(message) {
             Ok((value, None)) => self.ready.push_back(EpochEvent::Untagged(value)),
-            Ok((value, Some((tag, src)))) => self
-                .pending
-                .entry(tag.epoch)
-                .or_default()
-                .push((tag.seq, src, value)),
+            Ok((value, Some((tag, src)))) => {
+                if let (Some(meter), Some(weight)) = (&self.meter, weight) {
+                    meter.hold(tag.epoch, weight);
+                }
+                self.pending
+                    .entry(tag.epoch)
+                    .or_default()
+                    .push((tag.seq, src, value))
+            }
             Err(_) => return Err(RecvOutputError::TypeMismatch),
         }
         Ok(())
+    }
+
+    /// The `EndOfEpoch` of the oldest released epoch is being returned.
+    fn epoch_handed_on(&mut self) {
+        #[cfg(feature = "epoch-data")]
+        {
+            self.last_data = self.ended_data.pop_front().flatten();
+        }
+        if let (Some(meter), Some(bytes)) = (&self.meter, self.ready_bytes.pop_front()) {
+            meter.unhold(bytes);
+        }
     }
 
     /// Blocks until the next event.
     pub fn recv(&mut self) -> std::result::Result<EpochEvent<Out>, RecvOutputError> {
         loop {
             if let Some(event) = self.ready.pop_front() {
+                if matches!(event, EpochEvent::EndOfEpoch { .. }) {
+                    self.epoch_handed_on();
+                }
                 return Ok(event);
             }
             let message = self.inner.recv().map_err(|_| RecvOutputError::Closed)?;
@@ -1172,6 +1513,9 @@ where
         let deadline = Instant::now() + duration;
         loop {
             if let Some(event) = self.ready.pop_front() {
+                if matches!(event, EpochEvent::EndOfEpoch { .. }) {
+                    self.epoch_handed_on();
+                }
                 return Ok(event);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());

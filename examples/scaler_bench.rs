@@ -444,7 +444,7 @@ fn main() {
                 for link in snap.links.iter().skip(1) {
                     peak_queue = peak_queue.max(link.len);
                 }
-                if samples % 20 == 0 {
+                if samples.is_multiple_of(20) {
                     trace.push((
                         now,
                         snap.nodes.iter().map(|n| n.active_threads).collect::<Vec<_>>(),
@@ -503,7 +503,7 @@ fn main() {
                     buckets.resize(bucket + 1, 0);
                 }
                 buckets[bucket] += 1;
-                if item.sent != 0 && received % 8 == 0 {
+                if item.sent != 0 && received.is_multiple_of(8) {
                     latencies.push((elapsed.as_nanos() as u64).saturating_sub(item.sent));
                 }
                 if received == expected {

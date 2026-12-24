@@ -325,3 +325,49 @@ pub(crate) fn process_peak_rss_bytes() -> Option<u64> {
     #[allow(unreachable_code)]
     None
 }
+
+/// Memory the operating system reports as available for new allocations,
+/// in bytes: `MemAvailable` on Linux; free plus inactive pages on Apple
+/// systems (an estimate: inactive pages can be reclaimed, not all at once).
+/// `None` elsewhere, or if it cannot be read.
+pub fn available_memory_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let line = meminfo.lines().find(|line| line.starts_with("MemAvailable:"))?;
+        let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+        return Some(kib * 1024);
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        let mut info = std::mem::MaybeUninit::<libc::vm_statistics64>::zeroed();
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        // SAFETY: `info` is a vm_statistics64 and `count` is its size in the
+        // units host_statistics64 expects for HOST_VM_INFO64.
+        #[allow(deprecated)]
+        // One send right to the host port, taken once: every call to
+        // mach_host_self adds a reference that is never given back.
+        static HOST: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
+        // SAFETY: mach_host_self has no preconditions.
+        #[allow(deprecated)]
+        let host = *HOST.get_or_init(|| unsafe { libc::mach_host_self() });
+        let result = unsafe {
+            libc::host_statistics64(
+                host,
+                libc::HOST_VM_INFO64,
+                info.as_mut_ptr().cast(),
+                &mut count,
+            )
+        };
+        if result != libc::KERN_SUCCESS {
+            return None;
+        }
+        // SAFETY: the call succeeded, so the struct was filled in.
+        let info = unsafe { info.assume_init() };
+        // SAFETY: sysconf has no preconditions.
+        let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+        return Some((info.free_count as u64 + info.inactive_count as u64) * page);
+    }
+    #[allow(unreachable_code)]
+    None
+}

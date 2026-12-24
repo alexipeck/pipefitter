@@ -606,7 +606,8 @@ fn scaling_floor_keeps_one_worker_while_an_epoch_is_open() {
         max_threads: 4,
         target_queue_seconds: 1.0,
         low_queue_seconds: 10.0,
-        scale_down_after: Duration::from_millis(10),
+        // Long enough that the count read after the start is the starting one.
+        scale_down_after: Duration::from_millis(100),
         underutilized_busy_ratio: 0.99,
     };
     let mut builder = PipelineGraphBuilder::<u64, TestError>::new();
@@ -614,13 +615,12 @@ fn scaling_floor_keeps_one_worker_while_an_epoch_is_open() {
     let input = builder.input();
     let output = builder.add_node(input, node("idle", SlowTag).with_scale_policy(policy));
     let piper = Piper::start(config(), builder.finish(output)).unwrap();
+    assert_eq!(piper.get_telemetry().nodes[0].active_threads, 4);
     let mut sender = piper.epoch_sender().unwrap();
     let mut receiver = piper.epoch_receiver();
     // Drain the output as it arrives so output growth does not block scaling.
     let drained = std::thread::spawn(move || receiver.recv_epoch());
 
-    let started_threads = piper.get_telemetry().nodes[0].active_threads;
-    assert_eq!(started_threads, 4);
     let mut min_threads = usize::MAX;
     let deadline = Instant::now() + Duration::from_millis(1_500);
     // Epoch 0 stays open; a trickle of items lets the scaler settle and go on.

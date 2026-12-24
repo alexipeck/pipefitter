@@ -1,0 +1,21 @@
+[package]
+name = "gpu-cuda"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "A Piper device node for CUDA, run and measured with the gpu-harness crate"
+
+# Not part of Piper's build: Piper has no GPU dependency (see the workspace
+# `exclude` in the repository's Cargo.toml).
+
+[dependencies]
+gpu-harness = { path = "../harness" }
+piper = { path = "../../..", features = ["device"] }
+# Exact: the bindings are generated per CUDA version and the wrappers change
+# between releases. `cuda-13020` picks the CUDA 13.2 bindings: use the feature
+# of the toolkit installed. `dynamic-loading` opens the driver library and the
+# NVRTC compiler at run time, so the crate builds on a machine with no CUDA.
+cudarc = { version = "=0.19.4", default-features = false, features = ["std", "driver", "nvrtc", "cuda-13020", "dynamic-loading"] }
+
+[profile.release]
+debug = 1

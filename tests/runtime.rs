@@ -2,7 +2,6 @@ use piper::{
     BufferLease, IntoNodeSpec, NodeThreadPolicyKind, PipelineGraph, PipelineGraphBuilder, Piper,
     PiperConfig, NodeScalePolicy, PiperError, SingleThreadWeightedBranchConfig, Node, NodeContext,
     TelemetryLogConfig, anchor, inline_node, node, node_with_state_merge, panic_payload_to_string,
-    pipeline,
 };
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::fs;
@@ -92,25 +91,6 @@ impl Node for Pass {
     ) -> std::result::Result<(), Self::Error> {
         ctx.emit(input);
         Ok(())
-    }
-}
-
-pipeline! {
-    struct ExternalJoinPipeline {
-        type Input = u32;
-        type Output = u32;
-        type Error = TestError;
-
-        config = config();
-        nodes = {
-            external = external_node(u32, u32),
-            pass = node("pass", Pass),
-        };
-        graph = {
-            input -> external;
-            external -> pass;
-            pass -> output;
-        };
     }
 }
 
@@ -387,6 +367,24 @@ fn get_telemetry_reports_operational_state() {
 
     piper.abort();
     piper.join().unwrap();
+}
+
+#[test]
+fn telemetry_read_straight_after_start_shows_the_started_workers() {
+    // Many starts: the figures used to be published just after `start`
+    // returned, and one start seldom read them before that.
+    for _ in 0..300 {
+        let piper = Piper::<u32, u32, TestError>::start(
+            config(),
+            one_stage_graph(node("pass", Pass).fixed_threads(4)),
+        )
+        .unwrap();
+        let telemetry = piper.get_telemetry();
+        assert_eq!(telemetry.nodes[0].active_threads, 4);
+        assert_eq!(telemetry.total_active_workers, 4);
+        piper.abort();
+        piper.join().unwrap();
+    }
 }
 
 #[test]
@@ -667,10 +665,21 @@ fn join_drops_canonical_external_handles_before_supervisor_join() {
 }
 
 #[test]
-fn generated_run_join_drops_external_handles_before_supervisor_join() {
-    let run = ExternalJoinPipeline::start().unwrap();
-
-    run.join().unwrap();
+fn join_returns_once_a_taken_external_handle_is_dropped() {
+    let mut builder = PipelineGraphBuilder::<u32, TestError>::new();
+    let input = builder.input();
+    let output = builder.link::<u32>();
+    let token = builder.add_external_node_to::<u32, u32>(input, "external", output);
+    let mut piper = Piper::<u32, u32, TestError>::start(config(), builder.finish(output)).unwrap();
+    let external = piper.take_external_node(token);
+    let clone = external.clone();
+    piper.shutdown();
+    let joined = std::thread::spawn(move || piper.join());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!joined.is_finished(), "join waits while a handle is held");
+    drop(external);
+    drop(clone);
+    joined.join().unwrap().unwrap();
 }
 
 #[test]

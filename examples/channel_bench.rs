@@ -64,7 +64,7 @@ fn run(items: u64, producers: Vec<Producer>, consumers: Vec<Consumer>) -> f64 {
     let per_producer = items / producers.len() as u64;
     let expected = per_producer * producers.len() as u64;
     let started = Instant::now();
-    let consumer_handles: Vec<_> = consumers.into_iter().map(|c| thread::spawn(c)).collect();
+    let consumer_handles: Vec<_> = consumers.into_iter().map(thread::spawn).collect();
     let producer_handles: Vec<_> = producers
         .into_iter()
         .map(|p| thread::spawn(move || p(per_producer)))

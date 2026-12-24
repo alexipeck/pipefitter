@@ -36,13 +36,29 @@ pub(crate) struct CacheShared {
     pub(crate) evictions: AtomicU64,
 }
 
+/// A [`Cache`]'s counters at one moment, from [`Cache::snapshot`] or
+/// [`PiperSnapshot::caches`](crate::PiperSnapshot::caches). The three
+/// counts of events run from when the cache was made and are never reset.
 #[derive(Clone, Debug)]
 pub struct CacheSnapshot {
+    /// The cache's name.
     pub name: String,
+    /// Bytes charged to the budget for the entries stored now: the sum of
+    /// the sizes given when they were stored.
     pub bytes: u64,
+    /// Entries stored now.
     pub entries: u64,
+    /// Lookups that found their entry, by `get`, `get_or_insert_with` or
+    /// `get_or_make`. A caller that waited for a value another caller was
+    /// making counts as a hit.
     pub hits: u64,
+    /// Lookups that did not find their entry: a `get` that returned `None`,
+    /// or a `get_or_insert_with` or `get_or_make` that went on to make the
+    /// value. `insert` and `remove` count as neither a hit nor a miss.
     pub misses: u64,
+    /// Entries dropped to make room: for a request on the budget that would
+    /// otherwise wait, or to keep the cache under its `max_bytes`. Entries
+    /// taken out with `remove` are not counted.
     pub evictions: u64,
 }
 
@@ -135,6 +151,8 @@ where
         Self { inner }
     }
 
+    /// The name given when the cache was made. It labels the cache in
+    /// snapshots.
     pub fn name(&self) -> &str {
         &self.inner.shared.name
     }
@@ -294,6 +312,12 @@ where
         fill(self)
     }
 
+    /// Takes `key` out of the cache and returns its value, or `None` if the
+    /// key is not stored. An entry is removed even while references to it
+    /// are held. Its bytes are given back to the budget at once, although
+    /// the returned reference (and any other) keeps the value alive: from
+    /// then on that memory is not counted anywhere. Counts as neither a
+    /// hit, a miss nor an eviction.
     pub fn remove(&self, key: &K) -> Option<Arc<V>> {
         let entry = {
             let mut state = self.inner.state.lock();
@@ -309,10 +333,13 @@ where
         Some(entry.value)
     }
 
+    /// Bytes charged to the budget for the entries stored now: the sum of
+    /// the sizes given when they were stored.
     pub fn bytes(&self) -> u64 {
         self.inner.shared.bytes.load(Ordering::Relaxed)
     }
 
+    /// The cache's counters at this moment, for telemetry.
     pub fn snapshot(&self) -> CacheSnapshot {
         self.inner.shared.snapshot()
     }

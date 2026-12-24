@@ -1,27 +1,42 @@
 [workspace]
 members = ["piper-macros"]
+exclude = ["tools/gpu-bench", "tools/gpu-devices"]
 
 [package]
 name = "piper"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"  # the oldest toolchain checked; older may work
+description = "Run a graph of processing stages on threads, scaling each stage from its measured cost and keeping memory within budgets"
+repository = "https://github.com/alexipeck/piper"
+readme = "README.md"
+keywords = ["pipeline", "dataflow", "parallel", "backpressure", "scaling"]
+categories = ["concurrency"]
+license = "MIT OR Apache-2.0"
 
 [features]
 default = ["channel-crossbeam"]
 channel-kanal = ["dep:kanal"]
 channel-crossbeam = ["dep:crossbeam-channel"]
 feeder = ["dep:feeder"]
+# Per-node error policy: skip or report a failed item instead of stopping.
+error-policy = []
+# PiperControl: change worker limits and the global cap while running.
+control = []
+# Data attached to an epoch: EpochSender::set_epoch_data, NodeContext::epoch_data.
+epoch-data = []
+# Device nodes: run a submit/poll device (a GPU) as a stage; see src/device.rs.
+device = []
 
 [dependencies]
-anyhow = "1.0.102"
 feeder = { git = "https://github.com/alexipeck/feeder.git", optional = true }
 kanal = { version = "0.1.1", optional = true }
 crossbeam-channel = { version = "0.5.15", optional = true }
 parking_lot = "0.12.5"
 piper-macros = { path = "piper-macros" }
-rand = "0.10.1"
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.145"
+# float_roundtrip: a saved profile reads back to exactly the figures written.
+serde_json = { version = "1.0.145", features = ["float_roundtrip"] }
 thiserror = "2.0.18"
 
 [[example]]
@@ -32,8 +47,30 @@ required-features = ["feeder"]
 name = "scaling_pipeline_feeder"
 required-features = ["feeder"]
 
+[[example]]
+name = "feeder_bench"
+required-features = ["feeder"]
+
 [dev-dependencies]
+anyhow = "1.0.102"
+rand = "0.10.1"
 serde_json = "1.0.145"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[[example]]
+name = "epoch_data_bench"
+required-features = ["epoch-data"]
+
+[[example]]
+name = "device_node"
+required-features = ["device"]
+
+[[example]]
+name = "live_feed"
+required-features = ["error-policy"]
+
+[[example]]
+name = "batch_aggregate"
+required-features = ["error-policy"]

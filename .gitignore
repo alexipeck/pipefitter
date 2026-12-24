@@ -1,1 +1,6 @@
 /target
+.DS_Store
+# Private working notes: kept locally, not published.
+/docs/journal/
+/docs/plan-standalone-library.md
+/docs/requirements-budgets-keys-machines.md

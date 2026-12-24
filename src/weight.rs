@@ -98,6 +98,41 @@ impl Gate {
         }
     }
 
+    /// Like `admit`, but gives up at `deadline` (`Ok(false)`); a deadline in
+    /// the past makes this a single try.
+    pub(crate) fn admit_until(
+        &self,
+        weight: u64,
+        cancel: &AtomicBool,
+        deadline: std::time::Instant,
+    ) -> Result<bool, ()> {
+        if self.try_admit(weight) {
+            return Ok(true);
+        }
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err(());
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Ok(false);
+            }
+            {
+                let mut guard = self.lock.lock();
+                self.waiting.fetch_add(1, Ordering::AcqRel);
+                if self.try_admit(weight) {
+                    self.waiting.fetch_sub(1, Ordering::AcqRel);
+                    return Ok(true);
+                }
+                self.room.wait_for(&mut guard, GATE_POLL.min(deadline - now));
+                self.waiting.fetch_sub(1, Ordering::AcqRel);
+            }
+            if self.try_admit(weight) {
+                return Ok(true);
+            }
+        }
+    }
+
     pub(crate) fn release(&self, weight: u64) {
         self.items.fetch_sub(1, Ordering::AcqRel);
         self.bytes.fetch_sub(weight, Ordering::AcqRel);
@@ -116,14 +151,165 @@ struct Envelope {
     charge: Option<Charge>,
 }
 
+/// How many recent weights a charged link remembers to size the charge a
+/// producer takes before it makes an item.
+const RECENT_WEIGHTS: usize = 16;
+
 pub(crate) struct LinkPolicy {
     pub(crate) weigh: Option<WeighFn>,
     pub(crate) budget: Option<Budget>,
     pub(crate) gate: Gate,
     pub(crate) cancel: Arc<AtomicBool>,
+    /// The last weights sent, `u64::MAX` where none yet.
+    pub(crate) recent: RecentWeights,
+    /// Who may make an item before any has been weighed.
+    pub(crate) first: FirstTurns,
+}
+
+/// How many items in a row may be processed one worker at a time, with no
+/// weight recorded, before the workers stop taking turns. A node that emits
+/// nothing for its first items would otherwise run on one worker for good.
+const FIRST_TURNS: u32 = 4;
+
+/// Before a charged link has weighed anything, a worker cannot pay ahead for
+/// the item it is about to make. Workers that start together (fixed mode)
+/// would each make one unpaid item, and those finished after the others have
+/// filled the budget would sit on top of it. So until a weight is known they
+/// take turns: one makes an item, the rest wait for its weight.
+#[derive(Default)]
+pub(crate) struct FirstTurns {
+    state: Mutex<FirstTurnsState>,
+    ended: Condvar,
+}
+
+#[derive(Default)]
+struct FirstTurnsState {
+    taken: bool,
+    /// Turns that ended with no weight recorded.
+    fruitless: u32,
+}
+
+/// Held by the worker whose turn it is; dropped when its `process` returns.
+pub(crate) struct FirstTurn<'a> {
+    policy: &'a LinkPolicy,
+}
+
+impl Drop for FirstTurn<'_> {
+    fn drop(&mut self) {
+        let mut state = self.policy.first.state.lock();
+        state.taken = false;
+        if self.policy.recent.least().is_none() {
+            state.fruitless += 1;
+        }
+        self.policy.first.ended.notify_all();
+    }
+}
+
+pub(crate) struct RecentWeights {
+    slots: [AtomicU64; RECENT_WEIGHTS],
+    next: AtomicUsize,
+}
+
+impl Default for RecentWeights {
+    fn default() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| AtomicU64::new(u64::MAX)),
+            next: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl RecentWeights {
+    fn record(&self, weight: u64) {
+        let slot = self.next.fetch_add(1, Ordering::Relaxed) % RECENT_WEIGHTS;
+        self.slots[slot].store(weight, Ordering::Relaxed);
+    }
+
+    /// The smallest recent weight, if any was recorded.
+    fn least(&self) -> Option<u64> {
+        let least = self
+            .slots
+            .iter()
+            .map(|slot| slot.load(Ordering::Relaxed))
+            .min()
+            .unwrap_or(u64::MAX);
+        (least != u64::MAX).then_some(least)
+    }
 }
 
 impl LinkPolicy {
+    /// Whether the link charges a budget for what it carries.
+    pub(crate) fn charges(&self) -> bool {
+        self.weigh.is_some() && self.budget.is_some()
+    }
+
+    /// The producing side, before `process`: charges the smallest weight seen
+    /// on the link lately, so the item is paid for before it is made rather
+    /// than while it waits to be emitted. The next `emit` takes the charge
+    /// over and resizes it to the item's weight; what is left is released
+    /// when `process` returns.
+    ///
+    /// Before anything has been weighed there is nothing to charge. Workers
+    /// then take turns ([`FirstTurns`]): the caller either gets the turn,
+    /// which it holds until `process` returns, or waits for the weight of the
+    /// item another worker is making.
+    ///
+    /// It waits for room only when the item being processed holds no charge
+    /// in the same budget tree. One that does may be passed on
+    /// (`forward_input_charge`) or be all the room there is, and waiting for
+    /// a second charge then could wait forever; it only takes room that is
+    /// free now, and otherwise `emit` charges as before.
+    pub(crate) fn precharge(&self) -> Result<Option<FirstTurn<'_>>, ()> {
+        let Some(budget) = &self.budget else {
+            return Ok(None);
+        };
+        let holds_charge = budget::input_charge_in_tree_of(budget);
+        let least = match self.recent.least() {
+            Some(least) => least,
+            // An item that holds a charge in the same tree must not wait
+            // here either: its turn may never come while it holds the room.
+            None if holds_charge => return Ok(None),
+            None => match self.first_turn()? {
+                Ok(least) => least,
+                Err(turn) => return Ok(turn),
+            },
+        };
+        if least == 0 {
+            return Ok(None);
+        }
+        let charge = if holds_charge {
+            budget.try_charge(least)
+        } else {
+            Some(budget.charge(least).map_err(|_| ())?)
+        };
+        budget::set_forward_charge(charge);
+        Ok(None)
+    }
+
+    /// Waits until a weight is known (`Ok`), or takes the turn to make an
+    /// item unpaid (`Err(Some)`), or finds that turns are over (`Err(None)`).
+    /// Fails when the link is cancelled.
+    #[allow(clippy::type_complexity)]
+    fn first_turn(&self) -> Result<Result<u64, Option<FirstTurn<'_>>>, ()> {
+        let mut state = self.first.state.lock();
+        loop {
+            if let Some(least) = self.recent.least() {
+                return Ok(Ok(least));
+            }
+            if state.fruitless >= FIRST_TURNS {
+                return Ok(Err(None));
+            }
+            if !state.taken {
+                state.taken = true;
+                return Ok(Err(Some(FirstTurn { policy: self })));
+            }
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(());
+            }
+            self.first.ended.wait_for(&mut state, GATE_POLL);
+        }
+    }
+
     /// Whether a send into the link can be held up.
     pub(crate) fn can_block(&self) -> bool {
         self.gate.is_bounded() || self.budget.is_some()
@@ -140,6 +326,7 @@ impl LinkPolicy {
         let charge = match &self.budget {
             None => None,
             Some(budget) => {
+                self.recent.record(weight);
                 // A node that re-emits its input passes the charge on.
                 match budget::take_forward_charge().filter(|charge| charge.is_in(budget)) {
                     Some(mut charge) => {
@@ -151,6 +338,41 @@ impl LinkPolicy {
             }
         };
         self.gate.admit(weight, &self.cancel)?;
+        Ok(Message::new(Envelope {
+            inner: message,
+            weight,
+            charge,
+        }))
+    }
+
+    /// `seal` for a sender that will not wait past `deadline`: the message
+    /// comes back with `full = true` when the link or its budget had no room
+    /// in time, and `full = false` when the link was cancelled.
+    pub(crate) fn seal_until(
+        &self,
+        message: Message,
+        deadline: std::time::Instant,
+    ) -> Result<Message, (Message, bool)> {
+        let weight = self.weigh.as_ref().map_or(0, |weigh| weigh(&message));
+        let charge = match &self.budget {
+            Some(budget) if self.weigh.is_some() => {
+                let timeout = deadline.saturating_duration_since(std::time::Instant::now());
+                match budget.charge_timeout(weight, timeout) {
+                    Ok(charge) => Some(charge),
+                    Err(budget::BudgetError::Timeout) => return Err((message, true)),
+                    Err(budget::BudgetError::Cancelled) => return Err((message, false)),
+                }
+            }
+            _ => None,
+        };
+        match self.gate.admit_until(weight, &self.cancel, deadline) {
+            Ok(true) => {}
+            Ok(false) => return Err((message, true)),
+            Err(()) => return Err((message, false)),
+        }
+        if self.weigh.is_none() {
+            return Ok(message);
+        }
         Ok(Message::new(Envelope {
             inner: message,
             weight,
@@ -234,6 +456,58 @@ mod tests {
         // alone because it is larger than the bound.
         assert!(gate.peak_bytes() <= BOUND.max(largest));
         assert!(gate.peak_bytes() > BOUND / 2);
+    }
+
+    fn policy() -> LinkPolicy {
+        LinkPolicy {
+            weigh: None,
+            budget: None,
+            gate: Gate::new(None, None),
+            cancel: Arc::new(AtomicBool::new(false)),
+            recent: RecentWeights::default(),
+            first: FirstTurns::default(),
+        }
+    }
+
+    #[test]
+    fn one_worker_at_a_time_until_a_weight_is_known() {
+        let policy = Arc::new(policy());
+        let turn = policy.first_turn().unwrap().unwrap_err();
+        assert!(turn.is_some(), "the first caller takes the turn");
+        let waiter = {
+            let policy = Arc::clone(&policy);
+            thread::spawn(move || policy.first_turn().map(|outcome| outcome.ok()))
+        };
+        thread::sleep(Duration::from_millis(20));
+        assert!(!waiter.is_finished(), "a second caller waits");
+        policy.recent.record(7);
+        drop(turn);
+        assert_eq!(waiter.join().unwrap(), Ok(Some(7)));
+    }
+
+    #[test]
+    fn turns_end_when_the_first_items_emit_nothing() {
+        let policy = policy();
+        for _ in 0..FIRST_TURNS {
+            let turn = policy.first_turn().unwrap().unwrap_err();
+            assert!(turn.is_some());
+        }
+        // No weight was recorded in any of them: nobody waits any more.
+        assert!(policy.first_turn().unwrap().unwrap_err().is_none());
+        assert!(policy.first_turn().unwrap().unwrap_err().is_none());
+    }
+
+    #[test]
+    fn cancel_frees_a_worker_waiting_for_its_turn() {
+        let policy = Arc::new(policy());
+        let _turn = policy.first_turn().unwrap().unwrap_err();
+        let waiter = {
+            let policy = Arc::clone(&policy);
+            thread::spawn(move || policy.first_turn().is_err())
+        };
+        thread::sleep(Duration::from_millis(20));
+        policy.cancel.store(true, Ordering::Release);
+        assert!(waiter.join().unwrap());
     }
 
     #[test]

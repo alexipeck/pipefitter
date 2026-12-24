@@ -2,6 +2,9 @@
 name = "piper-macros"
 version = "0.1.0"
 edition = "2024"
+description = "Procedural macros for the piper crate"
+repository = "https://github.com/alexipeck/piper"
+license = "MIT OR Apache-2.0"
 
 [lib]
 proc-macro = true

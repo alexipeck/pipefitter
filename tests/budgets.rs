@@ -90,9 +90,13 @@ fn link_bytes_equal_the_weights_of_queued_items() {
         assert_eq!(receiver.recv().unwrap(), size);
     }
     wait_until("the link to empty", || piper.get_telemetry().links[0].bytes == 0);
-    assert_eq!(
-        piper.get_telemetry().links[0].peak_bytes,
-        sizes.iter().map(|size| *size as u64).sum::<u64>()
+    // The peak includes the first item only if the worker had not taken it
+    // yet when the last one arrived; both orders are correct.
+    let peak = piper.get_telemetry().links[0].peak_bytes;
+    let all: u64 = sizes.iter().map(|size| *size as u64).sum();
+    assert!(
+        peak == all || peak == queued,
+        "peak {peak}: expected all items ({all}) or all but the first ({queued})"
     );
     piper.shutdown();
     piper.join().unwrap();

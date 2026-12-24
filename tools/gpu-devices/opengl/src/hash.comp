@@ -1,0 +1,36 @@
+// The job of the gpu-harness crate: every word becomes hash(word, rounds).
+//
+// main.rs hands this text to the driver when a device opens (glShaderSource,
+// glCompileShader), so there is no build step and nothing to regenerate.
+#version 430 core
+
+// main.rs divides the word count by this to get the dispatch size (LOCAL_SIZE).
+layout(local_size_x = 256) in;
+
+// The binding points main.rs binds a slot's buffers to (glBindBufferBase).
+layout(std430, binding = 0) readonly buffer Input {
+    uint words_in[];
+};
+layout(std430, binding = 1) writeonly buffer Output {
+    uint words_out[];
+};
+
+uniform uint count;  // words in this submission
+uniform uint rounds;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    // The dispatch is rounded up to whole groups: skip the words past the end.
+    if (i >= count) {
+        return;
+    }
+    uint x = words_in[i];
+    for (uint r = 0u; r < rounds; r++) {
+        x ^= x >> 16;
+        x *= 0x7feb352du;
+        x ^= x >> 15;
+        x *= 0x846ca68bu;
+        x ^= x >> 16;
+    }
+    words_out[i] = x;
+}

@@ -1,0 +1,412 @@
+//! `PiperControl`: changing worker limits while a pipeline runs.
+#![cfg(feature = "control")]
+
+use piper::{
+    ControlError, KeyStep, KeyedNode, Node, NodeContext, PipelineGraphBuilder, Piper, PiperConfig,
+    anchor, inline_node, keyed_node, node_with_state_merge, PiperWithState,
+};
+use std::collections::HashMap;
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn spin(micros: u64) {
+    let until = Instant::now() + Duration::from_micros(micros);
+    while Instant::now() < until {
+        std::hint::spin_loop();
+    }
+}
+
+fn workers(piper: &Piper<u64, u64, String>, name: &str) -> usize {
+    piper.get_telemetry().node(name).unwrap().active_threads
+}
+
+/// Waits until `check` holds, for at most `timeout`.
+fn eventually(timeout: Duration, mut check: impl FnMut() -> bool) -> bool {
+    let until = Instant::now() + timeout;
+    while Instant::now() < until {
+        if check() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    check()
+}
+
+/// Keeps `piper` loaded with work that would grow `name` to its maximum.
+fn keep_busy(piper: &Piper<u64, u64, String>, seconds: f64) -> thread::JoinHandle<u64> {
+    let sender = piper.sender();
+    let receiver = piper.receiver();
+    let drain = thread::spawn(move || {
+        let mut n = 0;
+        while receiver.recv().is_ok() {
+            n += 1;
+        }
+        n
+    });
+    thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs_f64(seconds);
+        let mut i = 0;
+        while Instant::now() < until {
+            for _ in 0..200 {
+                if sender.send(i).is_err() {
+                    break;
+                }
+                i += 1;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    });
+    drain
+}
+
+fn busy_pipeline(flow: bool) -> Piper<u64, u64, String> {
+    let mut builder = PipelineGraphBuilder::<u64, String>::new();
+    if flow {
+        builder.flow_scaling();
+    }
+    let input = builder.input();
+    let work = inline_node(
+        "work",
+        || -> Result<(), String> { Ok(()) },
+        |_: &mut (), x: u64, ctx: &mut NodeContext<u64, String>| {
+            spin(200);
+            ctx.emit(x);
+            Ok(())
+        },
+    )
+    .scalable_threads(1, 8);
+    let work = if flow { work } else { anchor(work) };
+    let output = builder.add_node(input, work);
+    Piper::start(
+        PiperConfig::default().sample_interval(Duration::from_millis(5)),
+        builder.finish(output),
+    )
+    .unwrap()
+}
+
+/// Pinning holds a busy node at a count its scaler would exceed, and
+/// clearing the pin hands it back.
+#[test]
+fn a_pin_holds_against_the_scaler_and_clears() {
+    for flow in [true, false] {
+        let piper = busy_pipeline(flow);
+        let control = piper.control();
+        control.set_worker_limits("work", 3, 3).unwrap();
+        let drain = keep_busy(&piper, 1.5);
+        assert!(
+            eventually(Duration::from_millis(500), || workers(&piper, "work") == 3),
+            "flow={flow}: reached {}",
+            workers(&piper, "work")
+        );
+        // It stays there while the queue grows.
+        for _ in 0..20 {
+            thread::sleep(Duration::from_millis(10));
+            assert_eq!(workers(&piper, "work"), 3, "flow={flow}");
+        }
+        control.clear_worker_limits("work").unwrap();
+        assert!(
+            eventually(Duration::from_secs(1), || workers(&piper, "work") > 3),
+            "flow={flow}: the scaler took over again"
+        );
+        piper.shutdown();
+        piper.join().unwrap();
+        drain.join().unwrap();
+    }
+}
+
+/// A minimum adds workers to an idle node, which no scaler would do.
+#[test]
+fn a_minimum_holds_workers_on_an_idle_node() {
+    let piper = busy_pipeline(true);
+    let control = piper.control();
+    control.set_worker_limits("work", 4, 6).unwrap();
+    assert!(eventually(Duration::from_millis(500), || workers(&piper, "work") == 4));
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(workers(&piper, "work"), 4, "idle, but held at its minimum");
+    piper.shutdown();
+    piper.join().unwrap();
+}
+
+/// Lowering the global cap takes workers away across the pipeline;
+/// raising it lets the scaler grow again.
+#[test]
+fn the_global_cap_can_be_lowered_and_raised() {
+    let mut builder = PipelineGraphBuilder::<u64, String>::new();
+    builder.flow_scaling();
+    let input = builder.input();
+    let stage = |name: &str| {
+        inline_node(
+            name,
+            || -> Result<(), String> { Ok(()) },
+            |_: &mut (), x: u64, ctx: &mut NodeContext<u64, String>| {
+                spin(150);
+                ctx.emit(x);
+                Ok(())
+            },
+        )
+        .scalable_threads(1, 8)
+    };
+    let a = builder.add_node(input, stage("a"));
+    let output = builder.add_node(a, stage("b"));
+    let piper = Piper::start(
+        PiperConfig::default().sample_interval(Duration::from_millis(5)),
+        builder.finish(output),
+    )
+    .unwrap();
+    let control = piper.control();
+    let drain = keep_busy(&piper, 2.0);
+    let total = |piper: &Piper<u64, u64, String>| piper.get_telemetry().total_active_workers;
+    assert!(eventually(Duration::from_secs(1), || total(&piper) >= 6), "grew to {}", total(&piper));
+
+    control.set_global_worker_cap(3).unwrap();
+    assert!(eventually(Duration::from_secs(1), || total(&piper) <= 3), "still {}", total(&piper));
+    assert_eq!(piper.get_telemetry().global_worker_cap, 3);
+    for _ in 0..20 {
+        thread::sleep(Duration::from_millis(10));
+        assert!(total(&piper) <= 3);
+    }
+    // Below the node count, each node keeps one worker.
+    control.set_global_worker_cap(1).unwrap();
+    assert!(eventually(Duration::from_secs(1), || total(&piper) == 2));
+
+    control.set_global_worker_cap(64).unwrap();
+    assert!(eventually(Duration::from_secs(1), || total(&piper) >= 6), "back to {}", total(&piper));
+    piper.shutdown();
+    piper.join().unwrap();
+    drain.join().unwrap();
+}
+
+#[test]
+fn bad_requests_are_refused() {
+    let piper = busy_pipeline(true);
+    let control = piper.control();
+    assert_eq!(
+        control.set_worker_limits("nope", 1, 2),
+        Err(ControlError::UnknownNode("nope".into()))
+    );
+    assert_eq!(
+        control.set_worker_limits("work", 0, 2),
+        Err(ControlError::InvalidLimits { min: 0, max: 2 })
+    );
+    assert_eq!(
+        control.set_worker_limits("work", 3, 2),
+        Err(ControlError::InvalidLimits { min: 3, max: 2 })
+    );
+    assert_eq!(control.set_global_worker_cap(0), Err(ControlError::InvalidCap));
+    piper.shutdown();
+    piper.join().unwrap();
+    assert_eq!(control.set_global_worker_cap(4), Err(ControlError::Stopped));
+
+    let mut builder = PipelineGraphBuilder::<u64, String>::new();
+    builder.fixed_mode();
+    let input = builder.input();
+    let output = builder.add_node(input, busy_node("work").fixed_threads(1));
+    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
+    assert_eq!(
+        piper.control().set_worker_limits("work", 2, 2),
+        Err(ControlError::FixedMode)
+    );
+    piper.shutdown();
+    piper.join().unwrap();
+}
+
+/// A minimum on the input node does not keep the pipeline from ending. At
+/// shutdown the node's idle workers leave one by one, each at its own poll;
+/// a worker put back to keep the minimum would itself wait a whole poll, so
+/// the node would always have one, and `join` would not return.
+#[test]
+fn a_minimum_does_not_hold_a_shut_down_pipeline_open() {
+    for flow in [true, false] {
+        let mut builder = PipelineGraphBuilder::<u64, String>::new();
+        if flow {
+            builder.flow_scaling();
+        }
+        let input = builder.input();
+        let work = busy_node("work").scalable_threads(1, 8);
+        let work = if flow { work } else { anchor(work) };
+        let output = builder.add_node(input, work);
+        let piper = Piper::start(
+            PiperConfig::default()
+                .sample_interval(Duration::from_millis(2))
+                .poll_interval(Duration::from_millis(40)),
+            builder.finish(output),
+        )
+        .unwrap();
+        let control = piper.control();
+        // One worker more every 11 ms: their polls then end at different
+        // times, as they do in a pipeline that has been running a while.
+        for count in 2..=4 {
+            control.set_worker_limits("work", count, count).unwrap();
+            assert!(
+                eventually(Duration::from_secs(2), || workers(&piper, "work") == count),
+                "flow={flow}: reached {}",
+                workers(&piper, "work")
+            );
+            thread::sleep(Duration::from_millis(11));
+        }
+        piper.shutdown();
+        let (done, joined) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = done.send(piper.join());
+        });
+        let result = joined
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap_or_else(|_| panic!("flow={flow}: join had not returned 3 s after shutdown"));
+        result.unwrap();
+    }
+}
+
+fn busy_node(name: &str) -> piper::NodeSpec<u64, u64, String> {
+    use piper::IntoNodeSpec;
+    inline_node(
+        name,
+        || -> Result<(), String> { Ok(()) },
+        |_: &mut (), x: u64, ctx: &mut NodeContext<u64, String>| {
+            spin(20);
+            ctx.emit(x);
+            Ok(())
+        },
+    )
+    .into_node_spec()
+}
+
+/// Counts what it sees; workers retired by a limit merge their counts.
+struct Tally;
+
+impl Node for Tally {
+    type Input = u64;
+    type Output = u64;
+    type Error = String;
+    type State = u64;
+
+    fn init(&self) -> Result<u64, String> {
+        Ok(0)
+    }
+
+    fn process(&self, seen: &mut u64, x: u64, ctx: &mut NodeContext<u64, String>) -> Result<(), String> {
+        spin(30);
+        *seen += 1;
+        ctx.emit(x);
+        Ok(())
+    }
+}
+
+struct PerKey;
+
+impl KeyedNode for PerKey {
+    type Input = u64;
+    type Output = u64;
+    type Error = String;
+    type Key = u64;
+    type KeyState = u64;
+
+    fn key(&self, x: &u64) -> u64 {
+        x % 64
+    }
+
+    fn start_key(&self, _: &u64) -> Result<u64, String> {
+        Ok(0)
+    }
+
+    fn process(&self, _: &u64, n: &mut u64, x: u64, ctx: &mut NodeContext<u64, String>) -> Result<KeyStep, String> {
+        spin(20);
+        *n += 1;
+        ctx.emit(x);
+        Ok(KeyStep::Continue)
+    }
+
+    fn end_key(&self, _: u64, _: u64, _: &mut NodeContext<u64, String>) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Every item comes out exactly once, and merged state is whole, while
+/// limits on a plain, a state-merging and a keyed node change every few
+/// milliseconds.
+#[test]
+fn items_and_state_survive_limit_churn() {
+    for flow in [true, false] {
+        let mut builder = PipelineGraphBuilder::<u64, String>::new();
+        if flow {
+            builder.flow_scaling();
+        }
+        let input = builder.input();
+        let a = builder.add_node(input, anchor(busy_node("plain").scalable_threads(1, 6)));
+        let b = builder.add_node(a, keyed_node("keyed", PerKey).scalable_threads(1, 6));
+        let output = builder.add_node(
+            b,
+            node_with_state_merge("tally", Tally, |into: &mut u64, from: u64| {
+                *into += from;
+                Ok(())
+            })
+            .scalable_threads(1, 6),
+        );
+        let piper = PiperWithState::start(
+            PiperConfig::default().sample_interval(Duration::from_millis(2)),
+            builder.finish_with_merged_state::<u64, u64>(output),
+        )
+        .unwrap();
+        let control = piper.control();
+        let churn = thread::spawn(move || {
+            let mut k = 0usize;
+            let until = Instant::now() + Duration::from_millis(1_500);
+            while Instant::now() < until {
+                let name = ["plain", "tally", "keyed"][k % 3];
+                let (min, max) = [(1, 1), (2, 5), (4, 4), (1, 6), (3, 3)][k % 5];
+                if control.set_worker_limits(name, min, max).is_err() {
+                    break;
+                }
+                if k % 7 == 0 {
+                    let _ = control.set_global_worker_cap([3, 8, 64][k % 3]);
+                }
+                k += 1;
+                thread::sleep(Duration::from_millis(3));
+            }
+            k
+        });
+        const ITEMS: u64 = 30_000;
+        let sender = piper.sender();
+        let receiver = piper.receiver();
+        let feed = thread::spawn(move || {
+            for x in 0..ITEMS {
+                sender.send(x).unwrap();
+                if x % 500 == 0 {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        let mut seen = HashMap::new();
+        for _ in 0..ITEMS {
+            let x = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+            *seen.entry(x).or_insert(0) += 1;
+        }
+        feed.join().unwrap();
+        let changes = churn.join().unwrap();
+        piper.shutdown();
+        let tally: u64 = piper.join_merged().unwrap();
+        assert!(changes > 50, "only {changes} changes");
+        assert_eq!(seen.len() as u64, ITEMS, "flow={flow}");
+        assert!(seen.values().all(|&n| n == 1), "flow={flow}: an item came out twice");
+        assert_eq!(tally, ITEMS, "flow={flow}: merged state lost counts");
+    }
+}
+
+/// A node that feeds a keyed node in epoch mode in order keeps one worker.
+#[test]
+fn a_node_that_orders_a_keyed_node_keeps_one_worker() {
+    let mut builder = PipelineGraphBuilder::<u64, String>::new();
+    builder.enable_epochs();
+    let input = builder.input();
+    let up = builder.add_node(input, busy_node("up").fixed_threads(1));
+    let output = builder.add_node(up, keyed_node("keyed", PerKey));
+    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
+    let control = piper.control();
+    assert_eq!(
+        control.set_worker_limits("up", 1, 4),
+        Err(ControlError::OrderPinned("up".into()))
+    );
+    assert_eq!(control.set_worker_limits("up", 1, 1), Ok(()));
+    assert_eq!(control.set_worker_limits("keyed", 1, 4), Ok(()), "the keyed node itself may scale");
+    piper.shutdown();
+    piper.join().unwrap();
+}

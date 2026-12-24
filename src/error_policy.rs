@@ -1,0 +1,164 @@
+//! What a node does when `process` returns an error (cargo feature
+//! `error-policy`).
+//!
+//! By default the first error stops the pipeline. With
+//! [`NodeSpec::on_error`](crate::NodeSpec::on_error) a node can instead skip
+//! the failed item and carry on, optionally reporting each error on
+//! [`Piper::errors`](crate::Piper::errors) and stopping after a limit.
+//!
+//! Only errors returned by `process` are covered. A panic, or an error from
+//! `init`, `cleanup` or a merge, still stops the pipeline: the node's state
+//! may be broken. Ordered nodes and epoch joins refuse a policy, because
+//! their items are applied after `process` has returned.
+
+use super::*;
+
+/// A node's policy for errors returned by `process`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnError {
+    /// Stop the pipeline (the default).
+    Stop,
+    /// Drop the item, count the error, carry on.
+    Skip,
+    /// Like `Skip`, and send the error to [`Piper::errors`](crate::Piper::errors).
+    Report,
+}
+
+/// An error a node skipped, as reported on [`ErrorReceiver`].
+#[derive(Debug)]
+pub struct NodeError<E> {
+    /// The node's name.
+    pub node: String,
+    /// The worker that failed (`node/piper-worker-N`).
+    pub worker: String,
+    /// The epoch of the failed item, in epoch mode.
+    pub epoch: Option<u64>,
+    /// The node's own error.
+    pub error: E,
+}
+
+/// Reported errors. Up to [`REPORT_QUEUE`] wait here; further reports while
+/// it is full are counted in [`Piper::error_counts`](crate::Piper::error_counts)
+/// but not queued, so a pipeline nobody reads errors from keeps its memory.
+pub struct ErrorReceiver<E> {
+    pub(crate) receiver: channel::Receiver<NodeError<E>>,
+}
+
+/// How many reported errors wait unread before more are only counted.
+pub const REPORT_QUEUE: usize = 1024;
+
+impl<E> ErrorReceiver<E> {
+    /// Waits for the next reported error. `None` once the pipeline has
+    /// finished and every report was read.
+    pub fn recv(&self) -> Option<NodeError<E>> {
+        self.receiver.recv().ok()
+    }
+
+    /// Waits up to `timeout` for the next reported error. `None` both when
+    /// none arrived in time and when the pipeline has finished and every
+    /// report was read: the two cannot be told apart here. Use
+    /// [`recv`](Self::recv) to wait for the end.
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<NodeError<E>> {
+        self.receiver.recv_timeout(timeout).ok()
+    }
+
+    /// Takes a reported error if one is waiting, without blocking. `None`
+    /// both when nothing is waiting now and when no more will come.
+    pub fn try_recv(&self) -> Option<NodeError<E>> {
+        self.receiver.try_recv().ok()
+    }
+}
+
+impl<E> Clone for ErrorReceiver<E> {
+    fn clone(&self) -> Self {
+        Self {
+            receiver: self.receiver.clone(),
+        }
+    }
+}
+
+/// Errors skipped by one node, from [`Piper::error_counts`](crate::Piper::error_counts).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ErrorCount {
+    /// The node's name.
+    pub node: String,
+    /// Errors skipped (reported or not).
+    pub skipped: u64,
+    /// Reports not queued because the report queue was full.
+    pub unreported: u64,
+}
+
+/// One node's policy at run time, shared by its workers.
+pub(crate) struct ErrorSink<E> {
+    node: String,
+    policy: OnError,
+    limit: Option<u64>,
+    skipped: AtomicU64,
+    unreported: AtomicU64,
+    reports: Option<channel::Sender<NodeError<E>>>,
+}
+
+impl<E> ErrorSink<E>
+where
+    E: Debug + Display + Send + 'static,
+{
+    pub(crate) fn new(
+        node: String,
+        policy: OnError,
+        limit: Option<u64>,
+        reports: Option<channel::Sender<NodeError<E>>>,
+    ) -> Self {
+        Self {
+            node,
+            policy,
+            limit,
+            skipped: AtomicU64::new(0),
+            unreported: AtomicU64::new(0),
+            reports,
+        }
+    }
+
+    /// Takes a failure the policy covers and returns the epoch of the item
+    /// it skipped; hands back any other failure, and the one past the limit.
+    pub(crate) fn absorb(
+        &self,
+        failure: NodeFailure<E>,
+        worker: &str,
+    ) -> std::result::Result<Option<u64>, NodeFailure<E>> {
+        let NodeFailure::Process(error, epoch) = failure else {
+            return Err(failure);
+        };
+        if self.policy == OnError::Stop {
+            return Err(NodeFailure::Process(error, epoch));
+        }
+        let count = self.skipped.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.limit.is_some_and(|limit| count > limit) {
+            return Err(NodeFailure::Process(error, epoch));
+        }
+        if self.policy == OnError::Report
+            && let Some(reports) = &self.reports
+        {
+            let report = NodeError {
+                node: self.node.clone(),
+                worker: format!("{}/{worker}", self.node),
+                epoch,
+                error,
+            };
+            if reports
+                .send_deadline(report, Instant::now())
+                .is_err()
+            {
+                self.unreported.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Ok(epoch)
+    }
+
+    pub(crate) fn count(&self) -> ErrorCount {
+        ErrorCount {
+            node: self.node.clone(),
+            skipped: self.skipped.load(Ordering::Relaxed),
+            unreported: self.unreported.load(Ordering::Relaxed),
+        }
+    }
+}

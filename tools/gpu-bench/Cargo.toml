@@ -1,0 +1,16 @@
+[package]
+name = "piper-gpu-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Synthetic CUDA jobs that drive Piper device nodes on a real GPU"
+
+# Not part of Piper's build: Piper has no GPU dependency.
+[workspace]
+
+[dependencies]
+piper = { path = "../..", features = ["device"] }
+cudarc = { version = "=0.19.4", default-features = false, features = ["std", "driver", "nvrtc", "cuda-13020", "dynamic-loading"] }
+
+[profile.release]
+debug = 1

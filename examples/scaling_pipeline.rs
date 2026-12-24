@@ -1,5 +1,6 @@
 use piper::{
-    BufferLease, Node, NodeContext, NodeExt, PiperConfig, TelemetryLogConfig, anchor, pipeline,
+    BufferLease, Node, NodeContext, NodeExt, PipelineGraphBuilder, Piper, PiperConfig,
+    TelemetryLogConfig, anchor,
 };
 use std::io::{self, Write};
 use std::sync::{
@@ -139,24 +140,26 @@ impl Node for Emit {
     }
 }
 
-pipeline! {
-    pub struct ScalingPipeline {
-        type Input = Batch;
-        type Output = BatchLease;
-        type Error = ExampleError;
-
-        config = config();
-
-        nodes = [
-            Prepare.with_reusable_output(|| Vec::<u64>::with_capacity(BATCH_SIZE)),
-            Normalize.with_reusable_output(|| Vec::<u64>::with_capacity(BATCH_SIZE)),
-            anchor(Compute)
-                .max_threads(max_parallelism())
-                .initial_threads(max_parallelism().div_ceil(2).max(1))
-                .with_reusable_output(|| Vec::<u64>::with_capacity(BATCH_SIZE)),
-            Emit,
-        ];
-    }
+fn start() -> piper::Result<Piper<Batch, BatchLease, ExampleError>, ExampleError> {
+    let mut builder = PipelineGraphBuilder::<Batch, ExampleError>::new();
+    let input = builder.input();
+    let prepared = builder.add_node(
+        input,
+        Prepare.with_reusable_output(|| Vec::<u64>::with_capacity(BATCH_SIZE)),
+    );
+    let normalized = builder.add_node(
+        prepared,
+        Normalize.with_reusable_output(|| Vec::<u64>::with_capacity(BATCH_SIZE)),
+    );
+    let computed = builder.add_node(
+        normalized,
+        anchor(Compute)
+            .max_threads(max_parallelism())
+            .initial_threads(max_parallelism().div_ceil(2).max(1))
+            .with_reusable_output(|| Vec::<u64>::with_capacity(BATCH_SIZE)),
+    );
+    let emitted = builder.add_node(computed, Emit);
+    Piper::start(config(), builder.finish::<BatchLease>(emitted))
 }
 
 fn max_parallelism() -> usize {
@@ -189,7 +192,7 @@ fn config() -> PiperConfig {
 }
 
 fn main() -> piper::Result<(), ExampleError> {
-    let piper = ScalingPipeline::start()?;
+    let piper = start()?;
     let sender = piper.sender();
     let receiver = piper.receiver();
     let received_batches = Arc::new(AtomicUsize::new(0));

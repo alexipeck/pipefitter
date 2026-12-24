@@ -15,10 +15,14 @@ use std::time::{Duration, Instant};
 
 const WAIT_POLL: Duration = Duration::from_millis(2);
 
+/// Why a [`Pool`] handed out no buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolError {
     /// Every buffer is out and no more may be made (`try_acquire`).
     Exhausted,
+    /// `acquire_timeout` waited its whole `timeout` and still no buffer had
+    /// come back, nor was there room (under the pool's ceiling and in its
+    /// budget) to make one.
     Timeout,
     /// The pool was closed or its pipeline aborted while waiting.
     Cancelled,
@@ -59,6 +63,9 @@ impl PoolLimits {
     }
 
     /// The size of one buffer, used for `max_bytes` and for the budget.
+    /// It defaults to 0. With 0, `max_bytes` sets no ceiling and a pool
+    /// [`charged_to`](Self::charged_to) a budget charges nothing. The pool
+    /// does not measure its buffers: this number is taken as given.
     pub fn buffer_bytes(mut self, bytes: u64) -> Self {
         self.buffer_bytes = bytes;
         self
@@ -72,6 +79,14 @@ impl PoolLimits {
     }
 
     /// Each buffer is charged `buffer_bytes` to `budget` while it exists.
+    /// Set [`buffer_bytes`](Self::buffer_bytes) as well: it defaults to 0,
+    /// and then nothing is charged.
+    ///
+    /// A buffer stays charged while it sits idle in the pool, until
+    /// [`Pool::trim`] or [`PoolLease::into_inner`] takes it out. Idle
+    /// buffers are not counted as room the scalers could get back (only
+    /// caches are), so a warm pool can leave its budget with no headroom
+    /// and hold a scaling node at its current worker count.
     pub fn charged_to(mut self, budget: &Budget) -> Self {
         self.budget = Some(budget.clone());
         self
@@ -134,17 +149,35 @@ impl<T: Send + 'static> Clone for Pool<T> {
     }
 }
 
+/// A [`Pool`]'s counters at one moment, from [`Pool::snapshot`] or
+/// [`PiperSnapshot::pools`](crate::PiperSnapshot::pools).
 #[derive(Clone, Debug)]
 pub struct PoolSnapshot {
+    /// The pool's name.
     pub name: String,
     /// Buffers that exist, leased or waiting.
     pub buffers: usize,
+    /// Buffers out on lease now. The other `buffers - leased` sit idle in
+    /// the pool.
     pub leased: usize,
+    /// The most buffers that existed at once since the pool was made.
     pub peak_buffers: usize,
+    /// The most buffers the pool may hold at once: the smaller of
+    /// `PoolLimits::max_buffers` and `max_bytes / buffer_bytes`. `None` for
+    /// a pool with no ceiling.
     pub max_buffers: Option<usize>,
+    /// `buffers` times `PoolLimits::buffer_bytes`: the size of every buffer
+    /// that exists, leased or idle, and what the pool holds of its budget
+    /// if it is charged to one. It is 0 when `buffer_bytes` was not set,
+    /// whatever the buffers really hold.
     pub bytes: u64,
+    /// Total time `acquire` calls spent waiting, for a buffer to come back
+    /// or for room in the budget to make one. A wait is added when it ends.
     pub wait: Duration,
+    /// Acquires that had to wait and have stopped waiting, whether they got
+    /// a buffer or failed.
     pub waits: u64,
+    /// Acquires waiting now.
     pub waiters: usize,
 }
 
@@ -166,6 +199,16 @@ impl PoolShared {
 }
 
 impl<T: Send + 'static> Pool<T> {
+    /// A pool called `name`, bounded and charged as `limits` says. No buffer
+    /// is made up front: `factory` makes one when a buffer is asked for,
+    /// none is idle and the limits allow another. It runs on the thread
+    /// that asked, outside the pool's lock. A buffer that comes back is
+    /// handed out again as it was left; use [`Pool::with_reset`] to clear
+    /// it on the way back.
+    ///
+    /// A pool with [`PoolLimits::charged_to`] also needs
+    /// [`PoolLimits::buffer_bytes`]: that defaults to 0, and then the pool
+    /// charges nothing to its budget.
     pub fn new(
         name: impl Into<String>,
         limits: PoolLimits,
@@ -212,6 +255,8 @@ impl<T: Send + 'static> Pool<T> {
         }
     }
 
+    /// The name given when the pool was made. It labels the pool in
+    /// snapshots and deadlock reports.
     pub fn name(&self) -> &str {
         &self.inner.shared.name
     }
@@ -222,6 +267,11 @@ impl<T: Send + 'static> Pool<T> {
         self.acquire_until(None, false)
     }
 
+    /// Like [`acquire`](Self::acquire), but waits at most `timeout`, then
+    /// fails with [`PoolError::Timeout`]. Fails with
+    /// [`PoolError::Cancelled`] if the pool is closed or its pipeline
+    /// aborts while it waits. The deadline is checked about every 2 ms, so
+    /// the call can return that much late.
     pub fn acquire_timeout(&self, timeout: Duration) -> Result<PoolLease<T>, PoolError> {
         self.acquire_until(Some(Instant::now() + timeout), false)
     }
@@ -371,6 +421,7 @@ impl<T: Send + 'static> Pool<T> {
         self.inner.returned.notify_all();
     }
 
+    /// The pool's counters at this moment, for telemetry.
     pub fn snapshot(&self) -> PoolSnapshot {
         self.inner.shared.snapshot()
     }
