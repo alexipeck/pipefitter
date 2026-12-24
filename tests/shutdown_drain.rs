@@ -148,7 +148,8 @@ fn multi_stage_graph_drains_completely_and_scales() {
             }
             let input = builder.input();
             let a = builder.add_node(input, spin_node("a", 20, None).scalable_threads(1, 2));
-            builder.bounded_link(a, 64);
+            // Long enough that what waits in it calls for a second worker.
+            builder.bounded_link(a, 1_024);
             let joined = builder.link();
             // Waiting, so that two of its workers are in an item at once
             // even where there are few cores and other work on them.

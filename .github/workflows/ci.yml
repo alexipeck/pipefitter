@@ -12,6 +12,8 @@ env:
 jobs:
   test:
     name: test (${{ matrix.os }}, ${{ matrix.backend }})
+    # About fifteen minutes; without a limit a hang runs for six hours.
+    timeout-minutes: 40
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false

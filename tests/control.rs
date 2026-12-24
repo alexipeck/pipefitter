@@ -91,21 +91,22 @@ fn a_pin_holds_against_the_scaler_and_clears() {
     for flow in [true, false] {
         let piper = busy_pipeline(flow);
         let control = piper.control();
-        control.set_worker_limits("work", 3, 3).unwrap();
+        // Two: on three cores the scaler itself stops at three or four.
+        control.set_worker_limits("work", 2, 2).unwrap();
         let drain = keep_busy(&piper, 1.5);
         assert!(
-            eventually(Duration::from_millis(500), || workers(&piper, "work") == 3),
+            eventually(Duration::from_millis(500), || workers(&piper, "work") == 2),
             "flow={flow}: reached {}",
             workers(&piper, "work")
         );
         // It stays there while the queue grows.
         for _ in 0..20 {
             thread::sleep(Duration::from_millis(10));
-            assert_eq!(workers(&piper, "work"), 3, "flow={flow}");
+            assert_eq!(workers(&piper, "work"), 2, "flow={flow}");
         }
         control.clear_worker_limits("work").unwrap();
         assert!(
-            eventually(Duration::from_secs(1), || workers(&piper, "work") > 3),
+            eventually(Duration::from_secs(1), || workers(&piper, "work") > 2),
             "flow={flow}: the scaler took over again"
         );
         piper.shutdown();

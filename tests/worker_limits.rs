@@ -67,8 +67,9 @@ fn two_busy_nodes(
         builder.flow_scaling();
     }
     let mut link = builder.input();
-    // Bounded, so the feeder keeps pace and shutdown has little to drain.
-    builder.bounded_link(link, 64);
+    // Bounded, so the feeder keeps pace and shutdown has little to drain;
+    // long enough that what waits calls for more workers.
+    builder.bounded_link(link, 1_024);
     for (index, (node, max)) in per_node.into_iter().zip(max).enumerate() {
         let all = Arc::clone(&all);
         let spec = inline_node(
