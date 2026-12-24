@@ -97,7 +97,24 @@ fn abort_still_stops_without_draining() {
     assert!(started.elapsed() < Duration::from_secs(2), "abort took {:?}", started.elapsed());
 }
 
+fn spin(time: Duration) {
+    let until = Instant::now() + time;
+    while Instant::now() < until {
+        std::hint::spin_loop();
+    }
+}
+
 fn spin_node(name: &'static str, micros: u64, running: Option<(Arc<AtomicUsize>, Arc<AtomicUsize>)>) -> piper::NodeSpec<u64, u64, String> {
+    work_node(name, micros, spin, running)
+}
+
+/// A node whose items each take `micros` of `work`, computing or waiting.
+fn work_node(
+    name: &'static str,
+    micros: u64,
+    work: fn(Duration),
+    running: Option<(Arc<AtomicUsize>, Arc<AtomicUsize>)>,
+) -> piper::NodeSpec<u64, u64, String> {
     inline_node(
         name,
         || -> Result<(), String> { Ok(()) },
@@ -105,10 +122,7 @@ fn spin_node(name: &'static str, micros: u64, running: Option<(Arc<AtomicUsize>,
             if let Some((r, m)) = &running {
                 m.fetch_max(r.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
             }
-            let until = Instant::now() + Duration::from_micros(micros);
-            while Instant::now() < until {
-                std::hint::spin_loop();
-            }
+            work(Duration::from_micros(micros));
             if let Some((r, _)) = &running {
                 r.fetch_sub(1, Ordering::SeqCst);
             }
@@ -136,7 +150,9 @@ fn multi_stage_graph_drains_completely_and_scales() {
             let a = builder.add_node(input, spin_node("a", 20, None).scalable_threads(1, 2));
             builder.bounded_link(a, 64);
             let joined = builder.link();
-            let b1 = spin_node("b1", 300, Some((Arc::clone(&running), Arc::clone(&most))));
+            // Waiting, so that two of its workers are in an item at once
+            // even where there are few cores and other work on them.
+            let b1 = work_node("b1", 300, std::thread::sleep, Some((Arc::clone(&running), Arc::clone(&most))));
             let b1 = if flow { b1.scalable_threads(1, 4) } else { anchor::<_, String>(b1).scalable_threads(1, 4) };
             builder.add_node_to(a, b1, joined);
             builder.add_node_to(a, spin_node("b2", 300, None).fixed_threads(1), joined);

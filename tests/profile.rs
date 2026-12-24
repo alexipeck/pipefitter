@@ -455,15 +455,20 @@ fn limits_hold_in_a_seeded_run() {
                 sender.send(x).unwrap();
             }
         });
-        let drain = std::thread::spawn(move || {
-            let mut received = 0u64;
-            while receiver.recv().is_ok() {
-                received += 1;
-            }
-            received
-        });
+        let came_out = Arc::new(AtomicU64::new(0));
+        let drain = {
+            let came_out = Arc::clone(&came_out);
+            std::thread::spawn(move || {
+                while receiver.recv().is_ok() {
+                    came_out.fetch_add(1, Ordering::Relaxed);
+                }
+                came_out.load(Ordering::Relaxed)
+            })
+        };
+        // Until the outputs are there, not until the telemetry shows empty
+        // links: its last sample may be from before the items were sent.
         let mut most = [0usize; 3];
-        while !feeder.is_finished() || piper.get_telemetry().links.iter().any(|link| link.len > 0) {
+        while came_out.load(Ordering::Relaxed) < 3_000 {
             let snapshot = piper.get_telemetry();
             for (slot, name) in most.iter_mut().zip(["fixed", "capped", "free"]) {
                 *slot = (*slot).max(snapshot.node(name).unwrap().active_threads);

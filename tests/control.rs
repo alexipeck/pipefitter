@@ -154,9 +154,12 @@ fn the_global_cap_can_be_lowered_and_raised() {
     )
     .unwrap();
     let control = piper.control();
+    // Computing workers are not grown much past the cores: four on three.
+    let cores = thread::available_parallelism().map_or(1, |cores| cores.get());
+    let many = 6.min(cores + 1);
     let drain = keep_busy(&piper, 2.0);
     let total = |piper: &Piper<u64, u64, String>| piper.get_telemetry().total_active_workers;
-    assert!(eventually(Duration::from_secs(1), || total(&piper) >= 6), "grew to {}", total(&piper));
+    assert!(eventually(Duration::from_secs(1), || total(&piper) >= many), "grew to {}", total(&piper));
 
     control.set_global_worker_cap(3).unwrap();
     assert!(eventually(Duration::from_secs(1), || total(&piper) <= 3), "still {}", total(&piper));
@@ -170,7 +173,7 @@ fn the_global_cap_can_be_lowered_and_raised() {
     assert!(eventually(Duration::from_secs(1), || total(&piper) == 2));
 
     control.set_global_worker_cap(64).unwrap();
-    assert!(eventually(Duration::from_secs(1), || total(&piper) >= 6), "back to {}", total(&piper));
+    assert!(eventually(Duration::from_secs(1), || total(&piper) >= many), "back to {}", total(&piper));
     piper.shutdown();
     piper.join().unwrap();
     drain.join().unwrap();

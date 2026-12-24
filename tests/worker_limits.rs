@@ -37,8 +37,8 @@ impl Concurrency {
     }
 }
 
-fn spin(micros: u64) {
-    let until = Instant::now() + Duration::from_micros(micros);
+fn spin(time: Duration) {
+    let until = Instant::now() + time;
     while Instant::now() < until {
         std::hint::spin_loop();
     }
@@ -53,7 +53,9 @@ fn config(cap: Option<usize>) -> PiperConfig {
 }
 
 /// Two busy nodes in a row, each counting its own and the shared concurrency.
+/// `work` is what an item does for 200 µs: compute, or wait.
 fn two_busy_nodes(
+    work: fn(Duration),
     flow: bool,
     max: [usize; 2],
     cap: Option<usize>,
@@ -75,7 +77,7 @@ fn two_busy_nodes(
             move |_: &mut (), x: u64, ctx: &mut NodeContext<u64, String>| {
                 node.enter();
                 all.enter();
-                spin(200);
+                work(Duration::from_micros(200));
                 all.leave();
                 node.leave();
                 ctx.emit(x);
@@ -111,7 +113,7 @@ fn nodes_never_exceed_their_maximum_or_the_global_cap() {
         for (max, cap) in [([3, 2], None), ([8, 8], Some(4)), ([8, 8], Some(2))] {
             let per_node = [Arc::new(Concurrency::default()), Arc::new(Concurrency::default())];
             let all = Arc::new(Concurrency::default());
-            let piper = two_busy_nodes(flow, max, cap, per_node.clone(), Arc::clone(&all));
+            let piper = two_busy_nodes(spin, flow, max, cap, per_node.clone(), Arc::clone(&all));
             feed(&piper, Duration::from_millis(600));
             piper.join().unwrap();
             let most = [per_node[0].most(), per_node[1].most()];
@@ -133,7 +135,8 @@ fn a_lowered_limit_holds_once_workers_have_retired() {
     for flow in [false, true] {
         let per_node = [Arc::new(Concurrency::default()), Arc::new(Concurrency::default())];
         let all = Arc::new(Concurrency::default());
-        let piper = two_busy_nodes(flow, [8, 8], None, per_node.clone(), Arc::clone(&all));
+        // Waiting, so that the nodes grow however few cores there are.
+        let piper = two_busy_nodes(thread::sleep, flow, [8, 8], None, per_node.clone(), Arc::clone(&all));
         let control = piper.control();
         let sender = piper.sender();
         let receiver = piper.receiver();
@@ -159,9 +162,22 @@ fn a_lowered_limit_holds_once_workers_have_retired() {
         control.set_worker_limits("work0", 1, 2).unwrap();
         control.set_global_worker_cap(3).unwrap();
         // Workers above a lowered limit retire one per sample, each after
-        // finishing the item it holds, so the change takes a few samples:
-        // measured 4 to 63 ms here (5 ms samples). Count again after that.
-        thread::sleep(Duration::from_millis(150));
+        // finishing the item it holds, so the change takes a few samples
+        // (measured 4 to 63 ms here with 5 ms samples, more on a machine
+        // busy with other work). From when the workers have left, the
+        // limits hold without exception.
+        let retired = || {
+            let snapshot = piper.get_telemetry();
+            // The new cap in a sample says that it is from after the change.
+            snapshot.global_worker_cap == 3
+                && snapshot.node("work0").unwrap().active_threads <= 2
+                && snapshot.total_active_workers <= 3
+        };
+        while !retired() && changed.elapsed() < Duration::from_secs(1) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(retired(), "flow={flow}: the workers above the limits had not left after a second");
+        let settled = changed.elapsed();
         per_node[0].most.store(per_node[0].now.load(Ordering::Acquire), Ordering::Release);
         all.most.store(all.now.load(Ordering::Acquire), Ordering::Release);
         thread::sleep(Duration::from_millis(400));
@@ -172,13 +188,13 @@ fn a_lowered_limit_holds_once_workers_have_retired() {
         piper.join().unwrap();
         let last_over = all.last_over.lock().unwrap().map(|at| at.duration_since(changed));
         eprintln!(
-            "flow={flow}: grew to {grown}, after lowering: work0 {}, all {}; last over the cap {last_over:?} after the change",
+            "flow={flow}: grew to {grown}, settled in {settled:?}, after lowering: work0 {}, all {}; last over the cap {last_over:?} after the change",
             after.0, after.1
         );
         assert!(grown > 2, "flow={flow}: grew to {grown} first");
         assert!(
-            last_over.is_some_and(|at| at < Duration::from_millis(150)) || last_over.is_none(),
-            "flow={flow}: still over the cap {last_over:?} after the change"
+            last_over.is_some_and(|at| at < settled) || last_over.is_none(),
+            "flow={flow}: over the cap {last_over:?} after the change, though settled at {settled:?}"
         );
         assert!(after.0 <= 2, "flow={flow}: work0 ran {} at once after its limit became 2", after.0);
         assert!(after.1 <= 3, "flow={flow}: {} at once after the cap became 3", after.1);
