@@ -47,9 +47,9 @@ const ITEMS: u64 = 200_000;
 
 fn check(outputs: Vec<u64>, how: &str) {
     let mut seen = outputs;
+    let came = seen.len();
     seen.sort_unstable();
-    seen.dedup();
-    assert_eq!(seen.len() as u64, ITEMS, "{how}: {} of {ITEMS} came out", seen.len());
+    assert!(seen.iter().copied().eq(0..ITEMS), "{how}: {came} of {ITEMS} came out, or not those sent");
 }
 
 #[test]

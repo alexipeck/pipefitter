@@ -36,7 +36,7 @@ jobs:
       - name: Tests
         run: cargo test --release --no-fail-fast ${{ matrix.features }}
       - name: Tests, optional features on
-        run: cargo test --release --no-fail-fast ${{ matrix.features }} --features error-policy,control,epoch-data
+        run: cargo test --release --no-fail-fast ${{ matrix.features }} --features error-policy,control,epoch-data,device
       - name: Examples build
         run: cargo build --release --examples ${{ matrix.features }}
 

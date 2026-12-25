@@ -801,7 +801,7 @@ fn auto_batches_light_work_and_leaves_heavy_work_alone() {
             .map("add again", |x: u64| Ok(x + 1))
             .start()
             .unwrap();
-        let reader = std::thread::spawn(move || outputs.map(|x| x & 1).sum::<u64>());
+        let reader = std::thread::spawn(move || outputs.map(|x| u128::from(x - 2)).fold((0, 0), |(n, sum), x| (n + 1, sum + x)));
         let started = Instant::now();
         let mut sent = 0u64;
         while run.batch_size() == Some(1) && started.elapsed() < Duration::from_secs(5) {
@@ -812,10 +812,11 @@ fn auto_batches_light_work_and_leaves_heavy_work_alone() {
         }
         let size = run.batch_size().unwrap();
         drop(feed);
-        reader.join().unwrap();
-        let finished = run.finish().map_err(|error| error.to_string())?;
-        support::expect(size >= 8, || format!("the batch size stayed at {size} over {sent} inputs"))?;
-        support::expect(finished.batch_mean.unwrap() >= 1.0, || "a mean below one".to_string())
+        // Every input once, whatever the size came to be.
+        let all = u128::from(sent);
+        assert_eq!(reader.join().unwrap(), (all, all * (all - 1) / 2));
+        run.finish().unwrap();
+        support::expect(size >= 8, || format!("the batch size stayed at {size} over {sent} inputs"))
     });
 }
 

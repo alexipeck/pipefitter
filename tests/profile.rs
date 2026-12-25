@@ -561,3 +561,59 @@ fn a_wrong_profile_is_corrected_while_running() {
         }
     });
 }
+
+/// What a profile is for: the node takes the workers it needs in its first
+/// step, before it has finished an item to measure. A run without one cannot.
+#[test]
+fn a_seeded_stage_has_its_workers_before_its_first_item_ends() {
+    let _alone = support::alone();
+    const ITEM: Duration = Duration::from_millis(500);
+    let start = |profile: Option<&Profile>| {
+        let mut builder = PipelineGraphBuilder::<u64, String>::new();
+        builder.flow_scaling();
+        if let Some(profile) = profile {
+            builder.seed_profile(profile);
+        }
+        let input = builder.input();
+        let output = builder.add_node(input, sleeper("wait", ITEM.as_micros() as u64, 1).scalable_threads(1, 64));
+        Piper::start(PiperConfig::default(), builder.finish(output)).unwrap()
+    };
+    let first = start(None);
+    for x in 0..2 {
+        first.sender().send(x).unwrap();
+    }
+    let since = Instant::now();
+    while !first.profile().is_measured() {
+        assert!(since.elapsed() < Duration::from_secs(20), "nothing was measured");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let profile = first.profile();
+    first.abort();
+    first.join().unwrap();
+
+    support::load_sensitive("a seeded stage takes its workers at once", || {
+        let workers_before_an_item = |profile: Option<&Profile>| {
+            let piper = start(profile);
+            for x in 0..400 {
+                piper.sender().send(x).unwrap();
+            }
+            let mut most = 0;
+            loop {
+                let snapshot = piper.get_telemetry();
+                let node = snapshot.node("wait").unwrap();
+                if node.processed_count > 0 {
+                    break;
+                }
+                most = most.max(node.active_threads);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            piper.abort();
+            piper.join().unwrap();
+            most
+        };
+        let (cold, seeded) = (workers_before_an_item(None), workers_before_an_item(Some(&profile)));
+        support::expect(seeded >= 32 && cold < 32, || {
+            format!("before the first item ended: {seeded} workers seeded, {cold} not")
+        })
+    });
+}
