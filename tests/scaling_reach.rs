@@ -180,12 +180,14 @@ fn a_node_does_not_grow_for_a_backlog_its_reader_holds_up() {
 /// A filter that passes one item in a hundred writes to a link beside an
 /// external node. The filter has to get the workers its items need, though
 /// next to nothing comes out of it, and the stage behind no more than it needs
-/// for what does.
+/// for what does. What it needs is measured: a wait of 5 ms takes 15 on some
+/// machines, and the stage then rightly has three times the workers.
 #[test]
 fn a_filter_beside_an_external_node_is_planned_by_what_it_passes() {
     support::load_sensitive("a filter beside an external node", || {
         let mut builder = PipelineGraphBuilder::<u64, String>::new();
         builder.flow_scaling();
+        let waits = support::Sleeper::default();
         let (input, joined) = (builder.input(), builder.link::<u64>());
         let filter = inline_node(
             "filter",
@@ -201,7 +203,7 @@ fn a_filter_beside_an_external_node_is_planned_by_what_it_passes() {
         .into_node_spec();
         builder.add_node_to(input, filter, joined);
         let token = builder.add_external_node_to::<u64, u64>(input, "external", joined);
-        let output = builder.add_node(joined, wait_for("after", Duration::from_millis(5)));
+        let output = builder.add_node(joined, timed_wait("after", Duration::from_millis(5), waits.clone()));
         let mut piper = Piper::start(config(), builder.finish(output)).unwrap();
         // It takes twenty of the inputs a second and passes them on.
         let external = piper.take_external_node(token);
@@ -218,19 +220,25 @@ fn a_filter_beside_an_external_node_is_planned_by_what_it_passes() {
         for x in 0..200_000 {
             sender.send(x).unwrap();
         }
-        let since = Instant::now();
-        let (mut filters, mut after) = (0, 0);
-        while since.elapsed() < Duration::from_secs(4) {
+        // The first plans go by a handful of items, so the stage after the
+        // filter is judged once the filter has its workers.
+        thread::sleep(Duration::from_secs(1));
+        let (since, waited) = (Instant::now(), waits.total());
+        let (mut filters, mut after, mut looks) = (0, 0, 0);
+        while since.elapsed() < Duration::from_secs(3) {
             filters = filters.max(workers(&piper, "filter"));
-            after = after.max(workers(&piper, "after"));
+            after += workers(&piper, "after");
+            looks += 1;
             thread::sleep(Duration::from_millis(5));
         }
+        let after = after as f64 / looks as f64;
+        let busy = (waits.total() - waited).as_secs_f64() / since.elapsed().as_secs_f64();
         piper.abort();
         support::joined(piper.join());
         external.join().unwrap();
         reader.join().unwrap();
-        support::expect(filters >= 16 && after <= 12, || {
-            format!("the filter had at most {filters} workers, the stage after it {after}")
+        support::expect(filters >= 16 && after <= 2.0 * busy + 4.0, || {
+            format!("the filter had at most {filters} workers, the stage after it {after:.1} for work for {busy:.1}")
         })
     });
 }
