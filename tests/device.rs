@@ -734,6 +734,29 @@ fn abort_with_a_stuck_device_ends_and_leaks_its_slots() {
 }
 
 #[test]
+fn a_fast_slot_is_refilled_while_a_slow_one_runs() {
+    support::load_sensitive("a fast slot is refilled while a slow one runs", || {
+        // The second submission takes 400 ms, the others 1 ms each.
+        let fake = Fake::new(2, 4, Duration::from_millis(1)).with(Faults {
+            slow_at: Some((1, Duration::from_millis(400))),
+            ..Faults::default()
+        });
+        let Run { piper, handle } = start(Shape::Alone, vec![boxed(fake)], DeviceConfig::default());
+        let sender = piper.sender();
+        for x in 0..4_000 {
+            sender.send(x).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let submissions = handle.stats()[0].submissions;
+        piper.abort();
+        let _ = piper.join();
+        handle.join();
+        // A look every 20 ms makes about 15.
+        support::expect(submissions > 60, || format!("{submissions} submissions in 300 ms"))
+    });
+}
+
+#[test]
 fn a_failed_device_may_be_given_for_ever_to_settle() {
     for shape in SHAPES {
         let fake = Fake::new(4, 8, Duration::from_millis(1)).with(Faults {

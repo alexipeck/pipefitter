@@ -47,14 +47,15 @@
 //! it, on every way out (end of input, abort, error, panic). A slot that is
 //! still busy after [`DeviceConfig::settle_timeout`] is leaked rather than
 //! freed, and so is its device, so the device never writes into freed
-//! memory.
+//! memory. So is a slot for which [`Device::wait`] returns an error then: the
+//! loop cannot know that its memory is safe to free (see there for a lost
+//! device).
 //!
 //! # Wiring
 //!
 //! Built on [`ExternalNode`] only: add the stage with
-//! `builder.add_external_node(input, name)` (or `external_node(In, Out)` in
-//! the macro), start the pipeline, then hand `piper.take_external_node(token)`
-//! to [`spawn`]. `piper.join()` waits for the device threads and returns
+//! `builder.add_external_node(input, name)`, start the pipeline, then hand
+//! `piper.take_external_node(token)` to [`spawn`]. `piper.join()` waits for the device threads and returns
 //! their errors and panics.
 //!
 //! # Example
@@ -225,7 +226,7 @@ pub trait Device: 'static {
     fn slots(&mut self) -> Result<Vec<Self::Slot>, Self::Error>;
 
     /// The most weight one submission takes (with the default weight of 1,
-    /// the most units). Read once, at start. Devices of one node may
+    /// the most units). Read at start, and taken to stay the same. Devices of one node may
     /// differ: every unit must fit the smallest capacity among them (no
     /// device unpacks until every factory of the node has returned, so the
     /// smallest is known).
@@ -275,6 +276,17 @@ pub trait Device: 'static {
     /// work is expected to finish: that wakes late with every slot finished
     /// and waiting, and it is slower than the default. A wait with no
     /// timeout, or one that spins a core, is worse than the default too.
+    ///
+    /// It must return `Ok(true)` at once for a slot with nothing in flight,
+    /// such as one whose `submit` failed: a fence that was never submitted
+    /// is never signalled.
+    ///
+    /// On the way out it decides whether a slot can be freed. `Ok(true)` says
+    /// the device will not touch the slot's memory again. After any other
+    /// answer the slot and the device are leaked, an error included. So once
+    /// the API reports the device as lost, and its work as ended with it, let
+    /// `poll` and `wait` return the error once and `Ok(true)` from then on:
+    /// the slots and the device are then dropped as usual.
     fn wait(&mut self, slot: &mut Self::Slot, timeout: Duration) -> Result<bool, Self::Error> {
         let deadline = crate::wait_end(timeout);
         loop {
@@ -380,10 +392,10 @@ pub struct DeviceConfig {
     /// submits whatever is waiting as soon as a slot is free. Raise it only
     /// when a fuller batch is worth the latency and input trickles in.
     pub linger: Duration,
-    /// Units to unpack ahead into the shared queue while every slot is
-    /// busy, so a slot that frees is refilled at once and to capacity, even
+    /// Weight to unpack ahead into the shared queue while every slot is
+    /// busy (units, with the default weight of 1), so a slot that frees is refilled at once and to capacity, even
     /// when the link in front holds less than a batch. `None` (the default)
-    /// stages one `capacity`. Units staged here are hidden from routing
+    /// stages what a batch fills to: `capacity`, or the tuner's target. Units staged here are hidden from routing
     /// upstream (a weighted branch cannot see them); `Some(0)` stages
     /// nothing and hides the least, at the cost of smaller batches when the
     /// link is shallow.
@@ -392,15 +404,18 @@ pub struct DeviceConfig {
     /// how quickly an abort is noticed. At least 1 ms is used.
     pub idle_wait: Duration,
     /// How long one `wait` on a busy slot may block before the loop checks
-    /// for abort and polls the other slots. At least 1 ms is used.
+    /// for abort and polls the other slots. At least 1 ms is used, and at
+    /// most 200 µs on a device that has lately finished a later slot before
+    /// an older one.
     pub wait_slice: Duration,
     /// On the way out, how long to wait in all for busy slots to finish
     /// before leaking them.
     pub settle_timeout: Duration,
     /// A slot that has been the oldest in flight for longer than this counts
     /// as a device failure (then `on_error` applies; the slot and the device
-    /// are leaked if the slot is still busy after `settle_timeout`). The clock starts when the slot becomes the oldest, so slots
-    /// queued behind it do not count. `None` (the default) waits for ever,
+    /// are leaked if the slot is still busy after `settle_timeout`). The clock
+    /// starts when the slot becomes the oldest, so slots queued behind it do
+    /// not count. `None` (the default) waits for ever,
     /// and then only `abort()` ends a stuck device. When it fails the run,
     /// `join` returns [`crate::PiperError::NodeStuck`].
     pub submit_deadline: Option<Duration>,
@@ -419,7 +434,7 @@ pub struct DeviceConfig {
     pub sizing: Sizing,
 }
 
-/// How a device node sizes its submissions. See the README's "Tuning".
+/// How a device node sizes its submissions. See `docs/device-nodes.md`.
 #[derive(Clone, Debug, Default)]
 pub enum Sizing {
     /// Submit up to `capacity` of whatever is waiting (the fill rule).
@@ -547,7 +562,8 @@ pub struct DeviceStats {
     pub send_micros: u64,
     /// Units this device handed to the others when it failed.
     pub handed_back: u64,
-    /// Slots still busy after `settle_timeout`, leaked instead of dropped.
+    /// Slots still busy after `settle_timeout`, or whose `wait` failed then,
+    /// leaked instead of dropped.
     pub leaked_slots: u64,
     /// Whether the device itself was leaked (because a slot was).
     pub leaked_device: bool,
@@ -1050,6 +1066,10 @@ fn run_device<D, F, E, M>(
     }
 }
 
+/// Completions in order after which a device that finished a later slot
+/// first counts as working in order again.
+const OUT_OF_ORDER_KEPT: u32 = 64;
+
 fn stuck_message(busy: Duration) -> String {
     format!("a slot was busy for {busy:?}, past submit_deadline")
 }
@@ -1439,6 +1459,9 @@ where
     // Held while a slot is in flight and the loop is not blocked sending, so
     // the budget deadlock watch counts a long kernel as computing.
     let mut computing: Option<BusyGuard> = None;
+    // Above zero while slots are seen to finish before older ones: a wait on
+    // the oldest is then kept short, or the others would stand finished.
+    let mut out_of_order = 0u32;
 
     macro_rules! fail {
         ($error:expr) => {
@@ -1490,6 +1513,9 @@ where
             let mut flight = work.in_flight.remove(index).expect("index in range");
             if index == 0 {
                 work.front_since = Instant::now();
+                out_of_order = out_of_order.saturating_sub(1);
+            } else {
+                out_of_order = OUT_OF_ORDER_KEPT;
             }
             // The slot is done once collected: time sending its outputs is
             // not device time (for `busy_micros` and the tuner's gate).
@@ -1741,6 +1767,9 @@ where
             // Every slot busy (or only in-flight work left): block on the
             // oldest submission for a slice, then poll them all again.
             let mut slice = wait_slice;
+            if out_of_order > 0 && work.in_flight.len() > 1 {
+                slice = slice.min(Duration::from_micros(200));
+            }
             if let Some(limit) = config.submit_deadline {
                 slice = slice.min(
                     limit
