@@ -2368,15 +2368,17 @@ fn spreading_measures_every_batch_a_burst_makes() {
         // mean turnaround of both. Counting only the batches that start from
         // an empty queue measured the 88s alone, about twice that. What the
         // batches really took is read from the device: the loop sees a slot
-        // done late where timers are late.
-        let fake = Fake::<Vec<u64>>::new(3, 512, Duration::ZERO).costing(micros_cost(4_000, 20.0));
+        // done late where timers are late, and all of it takes longer there.
+        let longer = late_timers();
+        let fake = Fake::<Vec<u64>>::new(3, 512, Duration::ZERO)
+            .costing(micros_cost(4_000 * u64::from(longer), 20.0 * f64::from(longer)));
         let log = Arc::clone(&fake.log);
         let mut config = quick_tune(true);
         if let device::Sizing::Tune(t) = &mut config.sizing {
             t.dwell = 1_000;
             t.max_dwell = 1_000;
         }
-        let outcome = run_bursts(start_leases(vec![lease_boxed(fake)], config), 24, 600, Duration::from_millis(50));
+        let outcome = run_bursts(start_leases(vec![lease_boxed(fake)], config), 24, 600, Duration::from_millis(50) * longer);
         assert!(outcome.joined.is_ok(), "{:?}", outcome.joined);
         let s = &outcome.stats[0];
         support::expect(s.fill == [24, 0, 0, 0, 24], || format!("{:?}", s.fill))?;
