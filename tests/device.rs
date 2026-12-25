@@ -48,7 +48,21 @@ struct Faults {
     /// Every submit blocks this long, as a device doing its work inside
     /// `submit` would.
     submit_blocks: Option<Duration>,
+    /// No slot finishes before this many submissions were made, so that
+    /// they are all in flight together however slow the machine is.
+    hold_until_submissions: usize,
 }
+
+/// One submission as the fake device saw it.
+#[derive(Clone, Copy, Debug)]
+struct Seen {
+    units: usize,
+    submitted: Instant,
+    /// When `collect` was called for it.
+    collected: Option<Instant>,
+}
+
+type Log = Arc<std::sync::Mutex<Vec<Seen>>>;
 
 /// A device that "computes" `x * 3 + 1` and finishes `latency` after
 /// submission.
@@ -72,6 +86,13 @@ struct Fake<I = u64> {
     /// How long `slots` takes: a device that starts after the others (the
     /// node waits for every factory, not for `slots`).
     late: Duration,
+    /// `slots` waits for this: a device that starts after something else has
+    /// happened.
+    opens: Option<Arc<AtomicBool>>,
+    /// `wait` looks at the clock until the slot is done, as an interrupt
+    /// would end it on time. Sleeping can take ten times what was asked.
+    exact: bool,
+    log: Log,
     _input: std::marker::PhantomData<fn(I)>,
 }
 
@@ -96,6 +117,8 @@ struct Slot {
     results: Vec<u64>,
     done_at: Option<Instant>,
     stuck: bool,
+    /// Where its submission is in the log.
+    seen: usize,
     dropped_busy: Arc<AtomicUsize>,
 }
 
@@ -126,12 +149,25 @@ impl<I> Fake<I> {
             born: Instant::now(),
             last_done: Instant::now(),
             late: Duration::ZERO,
+            opens: None,
+            exact: false,
+            log: Log::default(),
             _input: std::marker::PhantomData,
         }
     }
 
     fn late(mut self, by: Duration) -> Self {
         self.late = by;
+        self
+    }
+
+    fn opened_by(mut self, gate: &Arc<AtomicBool>) -> Self {
+        self.opens = Some(Arc::clone(gate));
+        self
+    }
+
+    fn exact(mut self) -> Self {
+        self.exact = true;
         self
     }
 
@@ -151,8 +187,9 @@ impl<I> Fake<I> {
     }
 
     fn released(&self) -> bool {
-        !self.faults.hold_until_armed
-            || self.faults.armed.as_ref().is_some_and(|a| a.load(Ordering::SeqCst))
+        self.submissions >= self.faults.hold_until_submissions
+            && (!self.faults.hold_until_armed
+                || self.faults.armed.as_ref().is_some_and(|a| a.load(Ordering::SeqCst)))
     }
 
     /// A slot with nothing in flight counts as finished, as the trait asks.
@@ -170,11 +207,15 @@ impl<I: Source> Device for Fake<I> {
 
     fn slots(&mut self) -> Result<Vec<Slot>, String> {
         std::thread::sleep(self.late);
+        if let Some(gate) = &self.opens {
+            wait_until("the device may start", || gate.load(Ordering::SeqCst));
+        }
         Ok((0..self.slots)
             .map(|_| Slot {
                 results: Vec::new(),
                 done_at: None,
                 stuck: false,
+                seen: 0,
                 dropped_busy: Arc::clone(&self.dropped_busy),
             })
             .collect())
@@ -220,6 +261,10 @@ impl<I: Source> Device for Fake<I> {
         if self.faults.panic_after_queue_at == Some(self.submissions) {
             panic!("submit {} panicked after queueing", self.submissions);
         }
+        let mut log = self.log.lock().unwrap();
+        slot.seen = log.len();
+        log.push(Seen { units: items.len(), submitted: Instant::now(), collected: None });
+        drop(log);
         let live = self.live.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(live, Ordering::SeqCst);
         Ok(())
@@ -235,7 +280,11 @@ impl<I: Source> Device for Fake<I> {
             if Instant::now() >= deadline {
                 return Ok(false);
             }
-            std::thread::sleep(Duration::from_micros(50));
+            if self.exact {
+                std::hint::spin_loop();
+            } else {
+                std::thread::sleep(Duration::from_micros(50));
+            }
         }
         Ok(true)
     }
@@ -243,6 +292,7 @@ impl<I: Source> Device for Fake<I> {
     fn collect(&mut self, slot: &mut Slot, items: &[u64], out: &mut Emit<'_, u64>) -> Result<(), String> {
         assert_eq!(items.len(), slot.results.len());
         self.collects += 1;
+        self.log.lock().unwrap()[slot.seen].collected = Some(Instant::now());
         let armed = self.faults.armed.as_ref().is_some_and(|a| a.load(Ordering::SeqCst));
         let panics = self.faults.panic_collect_at == Some(self.collects) || (armed && self.faults.armed_panics);
         let fails = self.faults.fail_collect_at == Some(self.collects)
@@ -263,6 +313,16 @@ impl<I: Source> Device for Fake<I> {
         slot.done_at = None;
         self.live.fetch_sub(1, Ordering::SeqCst);
         Ok(())
+    }
+}
+
+/// Waits for something another thread does, and fails the test if it does
+/// not happen.
+fn wait_until(what: &str, mut happened: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !happened() {
+        assert!(Instant::now() < deadline, "waited 10 s and this did not happen: {what}");
+        std::thread::sleep(Duration::from_micros(200));
     }
 }
 
@@ -415,6 +475,12 @@ fn shutdown_drains_what_is_in_flight() {
 
 #[test]
 fn linger_fills_batches_from_a_trickling_source() {
+    // The linger is a number of the source's own steps: on a machine with
+    // late timers a step is far longer than the 200 µs asked for.
+    let step = Duration::from_micros(200);
+    let source = support::Sleeper::default();
+    (0..20).for_each(|_| source.sleep(step));
+    let linger = Duration::from_secs_f64(25.0 * source.mean_secs()).max(Duration::from_millis(5));
     let mean_batch = |linger: Duration| {
         let Run { piper, handle } = start(
             Shape::Alone,
@@ -428,7 +494,7 @@ fn linger_fills_batches_from_a_trickling_source() {
         let receiver = piper.receiver();
         for x in 0..500u64 {
             sender.send(x).unwrap();
-            std::thread::sleep(Duration::from_micros(200));
+            source.sleep(step);
         }
         drop(sender);
         piper.shutdown();
@@ -442,7 +508,7 @@ fn linger_fills_batches_from_a_trickling_source() {
         stats[0].submitted as f64 / stats[0].submissions as f64
     };
     let eager = mean_batch(Duration::ZERO);
-    let lingering = mean_batch(Duration::from_millis(5));
+    let lingering = mean_batch(linger);
     assert!(eager < 4.0, "eager mean batch {eager}");
     assert!(lingering > 8.0, "lingering mean batch {lingering}");
 }
@@ -1066,29 +1132,42 @@ fn only_the_failing_batch_counts_against_max_failures() {
     // in four batches and fails the one holding 0; the other three were
     // healthy. B starts next, takes those units back, and fails the batch
     // holding 15 (one of A's healthy batches). C, started last, is healthy,
-    // so the run must succeed: no unit was in two failing batches.
-    let delayed = |fake: Fake, ms: u64| -> Factory { boxed(fake.late(Duration::from_millis(ms))) };
+    // so the run must succeed: no unit was in two failing batches. Each
+    // device starts once the one before it has handed its units back, and
+    // fails only with its four batches in flight.
+    let gates: [Arc<AtomicBool>; 3] = std::array::from_fn(|_| Arc::new(AtomicBool::new(false)));
     for _ in 0..5 {
-        let a = Fake::new(4, 4, Duration::from_millis(5)).with(Faults {
-            fail_collect_on: Some(0),
-            ..Faults::default()
-        });
-        let b = Fake::new(4, 4, Duration::from_millis(5)).with(Faults {
-            fail_collect_on: Some(15),
-            ..Faults::default()
-        });
-        let c = Fake::new(4, 4, Duration::from_micros(100));
-        let factories = vec![delayed(a, 20), delayed(b, 60), delayed(c, 150)];
-        let Run { piper, handle } = start(Shape::Alone, factories, retire());
+        gates.iter().for_each(|gate| gate.store(false, Ordering::SeqCst));
+        let failing_on = |unit: u64, gate: &Arc<AtomicBool>| {
+            Fake::new(4, 4, Duration::from_micros(100)).opened_by(gate).with(Faults {
+                fail_collect_on: Some(unit),
+                hold_until_submissions: 4,
+                ..Faults::default()
+            })
+        };
+        let a = failing_on(0, &gates[0]);
+        let b = failing_on(15, &gates[1]);
+        let c = Fake::new(4, 4, Duration::from_micros(100)).opened_by(&gates[2]);
+        let Run { piper, handle } = start(Shape::Alone, vec![boxed(a), boxed(b), boxed(c)], retire());
         let sender = piper.sender();
         for x in 0..400 {
             sender.send(x).unwrap();
         }
         drop(sender);
+        gates[0].store(true, Ordering::SeqCst);
+        for failed in 0..2 {
+            // A run that fails here has judged the units wrongly.
+            wait_until("the device fails", || {
+                let stats = &handle.stats()[failed];
+                stats.failed && stats.handed_back > 0
+            });
+            gates[failed + 1].store(true, Ordering::SeqCst);
+        }
         let outcome = run(Run { piper, handle }, 0, || {});
         assert!(outcome.joined.is_ok(), "{:?}", outcome.joined);
         assert_eq!(outcome.got.len(), 400);
-        assert!(outcome.stats[0].failed && outcome.stats[1].failed && !outcome.stats[2].failed);
+        assert!(outcome.stats[0].handed_back >= 16 && outcome.stats[1].handed_back > 0, "{:?}", outcome.stats);
+        assert!(!outcome.stats[2].failed);
     }
 }
 
@@ -1450,25 +1529,27 @@ fn staging_fills_batches_behind_a_shallow_link() {
 
 #[test]
 fn linger_counts_from_when_units_were_staged() {
-    // One slot, 200 ms per submission, 150 ms of linger. A goes out at
-    // ~150 ms and holds the slot until ~350 ms. B, sent at ~160 ms, is
-    // staged; when the slot frees it has lingered long enough, so it goes
-    // out at once and is done at ~550 ms. Timing linger from the free slot
-    // instead would submit it at ~500 ms and finish at ~700 ms.
+    // One slot, 300 ms per submission, 150 ms of linger. B is sent once A
+    // holds the slot, and is staged; when the slot frees it has lingered
+    // long enough, so it goes out at once. Timing linger from the free slot
+    // instead would submit it 150 ms later.
+    const LINGER: Duration = Duration::from_millis(150);
+    let fake = Fake::new(1, 1_000, Duration::from_millis(300));
+    let log = Arc::clone(&fake.log);
     let (piper, handle) = start_leases(
-        vec![lease_boxed(Fake::new(1, 1_000, Duration::from_millis(200)))],
-        DeviceConfig { linger: Duration::from_millis(150), ..DeviceConfig::default() },
+        vec![lease_boxed(fake)],
+        DeviceConfig { linger: LINGER, ..DeviceConfig::default() },
     );
     let sender = piper.sender();
     let receiver = piper.receiver();
-    let started = Instant::now();
     sender.send(vec![0]).unwrap();
-    std::thread::sleep(Duration::from_millis(160));
+    wait_until("the first batch is submitted", || log.lock().unwrap().len() == 1);
     sender.send(vec![1]).unwrap();
-    assert_eq!(receiver.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
-    assert_eq!(receiver.recv_timeout(Duration::from_secs(2)).unwrap(), 4);
-    let took = started.elapsed();
-    assert!(took < Duration::from_millis(625), "B came out after {took:?}");
+    assert_eq!(receiver.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+    assert_eq!(receiver.recv_timeout(Duration::from_secs(5)).unwrap(), 4);
+    let [a, b] = log.lock().unwrap()[..] else { panic!("two submissions") };
+    let waited = b.submitted.duration_since(a.collected.unwrap());
+    assert!(waited < LINGER / 2, "B went out {waited:?} after the slot was free");
     drop(sender);
     piper.shutdown();
     while receiver.recv().is_ok() {}
@@ -1858,6 +1939,16 @@ fn micros_cost(fixed: u64, per_unit: f64) -> impl Fn(usize, Duration) -> Duratio
     move |w, _| Duration::from_micros(fixed + (per_unit * w as f64) as u64)
 }
 
+/// How many times longer than on a machine with good timers the times in a
+/// test have to be for a device loop that sleeps too long to be a small part
+/// of them: 1 where a sleep of 200 µs takes about that, up to 4.
+fn late_timers() -> u32 {
+    let sleeper = support::Sleeper::default();
+    (0..20).for_each(|_| sleeper.sleep(Duration::from_micros(200)));
+    let late_millis = (sleeper.mean_secs() - 200e-6) * 1e3;
+    (late_millis.ceil() as u32).clamp(1, 4)
+}
+
 /// Sends `bursts` bursts of `burst` units (each burst one input) every
 /// `every`, then shuts down and reads everything.
 fn run_bursts(
@@ -1880,15 +1971,25 @@ fn run_bursts(
         }
         got
     });
-    let started = Instant::now();
+    // A steady trickle has to be steady: between bursts two milliseconds or
+    // less apart the source looks at the clock, since a sleep that takes ten
+    // times what was asked makes one burst of many. Bursts further apart are
+    // at least `every` apart: a late one does not bring the next one nearer.
+    let spin = every <= Duration::from_millis(2);
+    let mut last = Instant::now();
     for b in 0..bursts {
         for lease in leases(burst, burst) {
             let base = b * burst;
             sender.send(lease.into_iter().map(|x| x + base).collect()).unwrap();
         }
-        let next = started + every * (b as u32 + 1);
-        if let Some(wait) = next.checked_duration_since(Instant::now()) {
-            std::thread::sleep(wait);
+        if spin {
+            last += every;
+            while Instant::now() < last {
+                std::hint::spin_loop();
+            }
+        } else {
+            std::thread::sleep(every.saturating_sub(last.elapsed()));
+            last = Instant::now();
         }
     }
     drop(sender);
@@ -1926,7 +2027,7 @@ fn tuning_finds_a_cliff() {
             let beyond = w.saturating_sub(91) as f64;
             Duration::from_micros(1_000 + (8.0 * (w as f64 - beyond) + 40.0 * beyond) as u64)
         };
-        let fake = Fake::<Vec<u64>>::new(3, 256, Duration::ZERO).serial().costing(cost);
+        let fake = Fake::<Vec<u64>>::new(3, 256, Duration::ZERO).serial().exact().costing(cost);
         let n = 200_000;
         let outcome = run_leases(start_leases(vec![lease_boxed(fake)], quick_tune(false)), leases(n, 64));
         assert!(outcome.joined.is_ok(), "{:?}", outcome.joined);
@@ -1951,7 +2052,7 @@ fn tuning_with_weights_sends_a_unit_heavier_than_the_target_alone() {
             let beyond = n.saturating_sub(24) as f64;
             Duration::from_micros(500 + (20.0 * (n as f64 - beyond) + 100.0 * beyond) as u64)
         };
-        let (factory, seen) = weighted(Fake::new(3, 256, Duration::ZERO).serial().costing(cost), None);
+        let (factory, seen) = weighted(Fake::new(3, 256, Duration::ZERO).serial().exact().costing(cost), None);
         let units: Vec<u64> = (0..60_000u64).map(|x| if x % 499 == 0 { ENCODED + 200 } else { x }).collect();
         let n = units.len();
         let outcome = run_weighted(vec![factory], quick_tune(false), units);
@@ -1969,7 +2070,8 @@ fn tuning_with_weights_sends_a_unit_heavier_than_the_target_alone() {
 #[test]
 fn tuning_never_probes_when_supply_is_the_limit() {
     // 64 units every 2 ms against a device that can take 256 per 3 ms.
-    let fake = Fake::<Vec<u64>>::new(3, 256, Duration::ZERO).serial().costing(micros_cost(1_000, 8.0));
+    let _alone = support::alone();
+    let fake = Fake::<Vec<u64>>::new(3, 256, Duration::ZERO).serial().exact().costing(micros_cost(1_000, 8.0));
     let outcome = run_bursts(start_leases(vec![lease_boxed(fake)], quick_tune(false)), 500, 64, Duration::from_millis(2));
     assert!(outcome.joined.is_ok(), "{:?}", outcome.joined);
     check(&outcome, 500 * 64);
@@ -1988,7 +2090,10 @@ fn tuning_never_probes_under_a_steady_trickle() {
     let _alone = support::alone();
     for slots in [1, 3] {
         support::load_sensitive("no probe under a steady trickle", || {
-            let fake = Fake::<Vec<u64>>::new(slots, 256, Duration::ZERO).serial().costing(micros_cost(1_000, 8.0));
+            let fake = Fake::<Vec<u64>>::new(slots, 256, Duration::ZERO)
+                .serial()
+                .exact()
+                .costing(micros_cost(1_000, 8.0));
             let outcome = run_bursts(start_leases(vec![lease_boxed(fake)], quick_tune(false)), 2_500, 32, Duration::from_micros(600));
             assert!(outcome.joined.is_ok(), "{:?}", outcome.joined);
             check(&outcome, 2_500 * 32);
@@ -2037,22 +2142,41 @@ fn spreading_is_dropped_on_one_queue_with_a_large_overhead() {
 #[test]
 fn spreading_measures_every_batch_a_burst_makes() {
     support::load_sensitive("spreading measures every batch a burst makes", || {
-        // Spreading held off: each burst of 600 goes out as 512 (14.2 ms) and 88
-        // (5.8 ms), both counted, so the weighted mean turnaround is 13 ms and
-        // the metric about 77 per second. Counting only the batches that start
-        // from an empty queue measured the 88s alone (about 170).
+        // Spreading held off: each burst of 600 goes out as 512 (14 ms) and
+        // 88 (6 ms), both counted, so the metric is one over the weighted
+        // mean turnaround of both. Counting only the batches that start from
+        // an empty queue measured the 88s alone, about twice that. What the
+        // batches really took is read from the device: the loop sees a slot
+        // done late where timers are late.
         let fake = Fake::<Vec<u64>>::new(3, 512, Duration::ZERO).costing(micros_cost(4_000, 20.0));
+        let log = Arc::clone(&fake.log);
         let mut config = quick_tune(true);
         if let device::Sizing::Tune(t) = &mut config.sizing {
             t.dwell = 1_000;
             t.max_dwell = 1_000;
         }
-        let outcome = run_bursts(start_leases(vec![lease_boxed(fake)], config), 40, 600, Duration::from_millis(30));
+        let outcome = run_bursts(start_leases(vec![lease_boxed(fake)], config), 24, 600, Duration::from_millis(50));
         assert!(outcome.joined.is_ok(), "{:?}", outcome.joined);
         let s = &outcome.stats[0];
-        support::expect(s.fill == [40, 0, 0, 0, 40], || format!("{:?}", s.fill))?;
+        support::expect(s.fill == [24, 0, 0, 0, 24], || format!("{:?}", s.fill))?;
+        // The metric over batches as the device saw them.
+        let metric = |batches: &[&Seen]| {
+            let secs = |b: &Seen| b.collected.unwrap().duration_since(b.submitted).as_secs_f64();
+            let units: f64 = batches.iter().map(|b| b.units as f64).sum();
+            units / batches.iter().map(|b| b.units as f64 * secs(b)).sum::<f64>()
+        };
+        // Six batches make a window; which six the last one had is not known.
+        let mut seen = log.lock().unwrap().clone();
+        seen.sort_by_key(|b| b.collected);
+        let all: Vec<&Seen> = seen.iter().collect();
+        let windows = || all.windows(6).map(metric);
+        let (low, high) = (windows().fold(f64::MAX, f64::min) * 0.9, windows().fold(0.0, f64::max) * 1.1);
+        let small: Vec<&Seen> = seen.iter().filter(|b| b.units < 512).collect();
+        support::expect(small.windows(6).map(metric).all(|m| m > high), || {
+            format!("the small batches were not told from the rest: up to {high}")
+        })?;
         let metric = s.spreading.as_ref().unwrap().last_metric;
-        support::expect((55.0..95.0).contains(&metric), || format!("metric {metric}"))?;
+        support::expect((low..high).contains(&metric), || format!("metric {metric}, not in {low}..{high}"))?;
         Ok(())
     });
 }
@@ -2064,10 +2188,16 @@ fn spreading_stays_off_on_one_queue_where_it_is_slower() {
         // As 512 + 88 the units finish at 8.1 and 12 ms (mean 8.7); spread
         // 200 × 3 they finish at 5, 10 and 15 ms (mean 10). Counting only the
         // first two shares would make spreading look 14 % faster.
-        let fake = Fake::<Vec<u64>>::new(3, 512, Duration::ZERO).serial().costing(micros_cost(3_000, 10.0));
-        let outcome = run_bursts(start_leases(vec![lease_boxed(fake)], quick_tune(true)), 100, 600, Duration::from_millis(25));
+        // All of it longer where the device loop wakes late.
+        let longer = late_timers();
+        let bursts = if longer == 1 { 100 } else { 60 };
+        let fake = Fake::<Vec<u64>>::new(3, 512, Duration::ZERO)
+            .serial()
+            .costing(micros_cost(3_000 * u64::from(longer), 10.0 * f64::from(longer)));
+        let every = Duration::from_millis(25) * longer;
+        let outcome = run_bursts(start_leases(vec![lease_boxed(fake)], quick_tune(true)), bursts, 600, every);
         assert!(outcome.joined.is_ok(), "{:?}", outcome.joined);
-        check(&outcome, 100 * 600);
+        check(&outcome, bursts * 600);
         let spreading = outcome.stats[0].spreading.as_ref().unwrap();
         support::expect(spreading.probes >= 1, || format!("never tried: {spreading:?}"))?;
         support::expect(settled(spreading) == 0, || format!("{spreading:?}"))?;

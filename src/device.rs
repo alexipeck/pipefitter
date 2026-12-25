@@ -1983,6 +1983,35 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_device_whose_batches_are_not_full_never_probes() {
+        // Every slot busy all the time, as under a steady trickle on one
+        // queue. While supply bounds the batches the windows do not count;
+        // once the target does, they do.
+        let config = TuneConfig { window: Duration::ZERO, window_completions: 8, dwell: 1, ..TuneConfig::default() };
+        let probes_with = |full_of_eight: usize| {
+            let counters = Counters::default();
+            let lock = tune::Lock::default();
+            let mut tuning = Tuning::new(0, 256, &config, 0);
+            let mut busy = 0;
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(1));
+                // Never less than the window's length.
+                busy += 3_600_000_000;
+                for n in 0..8 {
+                    let full = n < full_of_eight;
+                    let weight = if full { 256 } else { 200 };
+                    let generation = tuning.generation;
+                    tuning.completed(generation, weight, Instant::now(), false, full, busy, &lock, &counters);
+                }
+            }
+            tuning.sizer.as_ref().unwrap().stats().probes
+        };
+        assert_eq!(probes_with(0), 0);
+        assert_eq!(probes_with(5), 0, "five of eight full");
+        assert!(probes_with(6) >= 1, "six of eight full");
+    }
+
+    #[test]
     fn a_spreading_probe_ends_when_the_device_saturates() {
         // A spreading probe, then full batches with every slot busy: the
         // size window counts, so spreading cannot apply and the probe ends

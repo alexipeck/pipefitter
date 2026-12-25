@@ -12,12 +12,17 @@ use std::time::{Duration, Instant};
 
 /// A node that sleeps `micros` per item and emits `outputs` copies of it.
 fn sleeper(name: &str, micros: u64, outputs: usize) -> NodeSpec<u64, u64, String> {
+    timed_sleeper(name, micros, outputs, support::Sleeper::default())
+}
+
+/// The same, with the real length of its sleeps kept in `sleeps`.
+fn timed_sleeper(name: &str, micros: u64, outputs: usize, sleeps: support::Sleeper) -> NodeSpec<u64, u64, String> {
     inline_node(
         name.to_string(),
         || -> Result<(), String> { Ok(()) },
         move |_: &mut (), x: u64, ctx: &mut NodeContext<u64, String>| {
             if micros > 0 {
-                std::thread::sleep(Duration::from_micros(micros));
+                sleeps.sleep(Duration::from_micros(micros));
             }
             for _ in 0..outputs {
                 ctx.emit(x);
@@ -39,10 +44,14 @@ fn chain(seed: Option<&Profile>) -> PipelineGraphBuilder<u64, String> {
 }
 
 fn start_chain(names: [&str; 3], seed: Option<&Profile>) -> Piper<u64, u64, String> {
+    start_timed_chain(names, seed, support::Sleeper::default())
+}
+
+fn start_timed_chain(names: [&str; 3], seed: Option<&Profile>, sleeps: support::Sleeper) -> Piper<u64, u64, String> {
     let mut builder = chain(seed);
     let input = builder.input();
     let a = builder.add_node(input, sleeper(names[0], 0, 1));
-    let b = builder.add_node(a, sleeper(names[1], 1_000, 2));
+    let b = builder.add_node(a, timed_sleeper(names[1], 1_000, 2, sleeps));
     let c = builder.add_node(b, sleeper(names[2], 0, 1));
     Piper::start(PiperConfig::default(), builder.finish(c)).unwrap()
 }
@@ -50,7 +59,16 @@ fn start_chain(names: [&str; 3], seed: Option<&Profile>) -> Piper<u64, u64, Stri
 /// Feeds `items`, waits for `2 * items` outputs, and returns the profile and
 /// the peak worker count of the middle node before joining.
 fn run_chain(names: [&str; 3], seed: Option<&Profile>, items: u64) -> (Profile, bool, u64) {
-    let piper = start_chain(names, seed);
+    run_timed_chain(names, seed, items, support::Sleeper::default())
+}
+
+fn run_timed_chain(
+    names: [&str; 3],
+    seed: Option<&Profile>,
+    items: u64,
+    sleeps: support::Sleeper,
+) -> (Profile, bool, u64) {
+    let piper = start_timed_chain(names, seed, sleeps);
     let seeded = piper.seeded();
     let (sender, receiver) = (piper.sender(), piper.receiver());
     let feeder = std::thread::spawn(move || {
@@ -76,7 +94,8 @@ const NAMES: [&str; 3] = ["first", "wait", "last"];
 
 #[test]
 fn a_run_records_each_node_and_link() {
-    let (profile, seeded, received) = run_chain(NAMES, None, 2_000);
+    let sleeps = support::Sleeper::default();
+    let (profile, seeded, received) = run_timed_chain(NAMES, None, 2_000, sleeps.clone());
     assert!(!seeded);
     assert_eq!(received, 4_000);
     assert!(profile.is_measured());
@@ -84,9 +103,11 @@ fn a_run_records_each_node_and_link() {
     assert_eq!(profile.links.len(), 4);
     let wait = profile.node("wait").unwrap();
     assert!(wait.items > 0 && wait.items <= 2_000, "{wait:?}");
-    // The node sleeps a millisecond per item; by the clock it cannot be less.
+    // The node sleeps a millisecond per item; by the clock it cannot be less,
+    // and it is about what the sleeps really took.
     assert!(wait.service_secs >= 0.001, "{wait:?}");
-    assert!(wait.service_secs < 0.02, "{wait:?}");
+    let slept = sleeps.mean_secs();
+    assert!(wait.service_secs < 2.0 * slept + 0.002, "slept {slept} s an item: {wait:?}");
     // Two outputs per input on the link out of the waiting node, one elsewhere.
     let ratio = profile.links[2].outputs_per_input;
     assert!((1.8..=2.2).contains(&ratio), "{ratio}");
