@@ -279,15 +279,18 @@ mod limits {
     }
 
     #[test]
-    fn limits_replace_an_anchors_own_maximum() {
-        support::load_sensitive("limits replace the node's maximum", || {
-            let work = wait_for("work", Duration::from_millis(1)).scalable_threads(1, 2);
-            let piper = start(false, anchor(work));
-            while_fed(piper, |piper| {
-                reaches(piper, "work", 2)?;
-                piper.control().set_worker_limits("work", 1, 6).unwrap();
-                reaches(piper, "work", 6)
-            })
-        });
+    fn limits_replace_a_nodes_own_maximum() {
+        for flow in [false, true] {
+            support::load_sensitive("limits replace the node's maximum", || {
+                let work = wait_for("work", Duration::from_millis(1)).scalable_threads(1, 2);
+                let piper = start(flow, anchor(work));
+                while_fed(piper, |piper| {
+                    reaches(piper, "work", 2)?;
+                    piper.control().set_worker_limits("work", 1, 6).unwrap();
+                    reaches(piper, "work", 6)
+                })
+                .map_err(|error| format!("flow scaling {flow}: {error}"))
+            });
+        }
     }
 }

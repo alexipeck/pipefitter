@@ -4,7 +4,7 @@ There are no tagged releases yet. Depend on a commit, and use this file to see w
 
 ## Unreleased
 
-From a complete review of the library. Each fix has a test that fails on the code before it, most of them in `tests/last_items.rs`, `tests/shared_budgets.rs`, `tests/endings.rs` and `tests/scaling_reach.rs`.
+From a complete review of the library. Nearly every fix has a test that fails on the code before it, most of them in `tests/last_items.rs`, `tests/shared_budgets.rs`, `tests/endings.rs` and `tests/scaling_reach.rs`.
 
 Fixed, results that were lost while `join` returned `Ok`:
 - An item whose `send` was under way at `shutdown()` could be accepted and then dropped. Every item whose `send` returned `Ok` is now processed.
@@ -13,7 +13,7 @@ Fixed, results that were lost while `join` returned `Ok`:
 - An abort of one pipeline ended the budget and pool waits of every other pipeline that shared them, which lost those items. It ends only its own.
 - `Budget::cancel()` under a running pipeline lost the items that waited. The run now fails.
 - `try_send` on a keyed or weighted input returned `Ok` after an abort. It gives the input back.
-- What `end_epoch` emitted was put in the wrong place by later nodes with `max_outputs_per_item` above 1, when epochs were long. The seqs given to such outputs now start at 2^48 and not at 2^63.
+- What `end_epoch` emitted was put in the wrong place by later nodes with `max_outputs_per_item` above 1, when epochs were long.
 - An error policy did not cover `end_key` for keys still open at shutdown: one failure ended the run, and the remaining keys with it.
 
 Fixed, runs that never ended:
@@ -30,10 +30,11 @@ Fixed, crashes:
 Fixed, scaling:
 - Behind a bounded, byte-bounded or feeder link, anchor scaling saw no demand and left the node at its starting workers. In `examples/scaler_bench.rs` with bounded links, a load that moves between stages took 1.2 s where it took 2.3 to 4.0 s.
 - Items that take longer than a sample were measured short, so flow scaling added workers late or took them away with work still queued. Waits for input and for room in the output no longer count as time per item.
-- `set_worker_limits` could not raise a node above the maximum in its graph, its minimum did not hold on an idle anchor, and a `fixed_threads` node did not get its workers back after a cap or limit was lifted.
+- `set_worker_limits` could not raise an anchor above the maximum in its graph, and a `fixed_threads` node did not get its workers back after a cap or limit was lifted.
 - A device node waited on its oldest slot while others stood finished. It now refills those (feature `device`).
 
 Changed (breaking):
+- `END_EPOCH_SEQ_BASE`, where the seqs of what `end_epoch` emits start, is 2^48 and no longer 2^63.
 - `run_all` returns `PiperError::InvalidGraph` when an external node's handle has not been taken. It used to hang.
 - `Piper::start` refuses a link that a node writes, that nothing reads and that has a limit (a bound, a byte bound or a budget). The node would have stopped for ever once it was full.
 - A `send` that is waiting for a budget when `shutdown()` is called fails. One that waits for room on a bounded link still goes in.

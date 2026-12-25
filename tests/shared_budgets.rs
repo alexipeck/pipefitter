@@ -104,7 +104,15 @@ fn an_item_larger_than_the_budget_follows_a_small_one() {
 /// The input link's items can fill a budget that the output link shares.
 #[test]
 fn one_budget_over_the_links_around_a_stage_keeps_moving() {
-    for (weight_in, weight_out, workers) in [(100, 100, 1), (100, 100, 3), (100, 700, 2), (500, 10, 2)] {
+    for (weight_in, weight_out, workers) in [
+        (100, 100, 1),
+        (100, 100, 3),
+        (100, 700, 2),
+        (500, 10, 2),
+        // One input and one output do not fit together.
+        (700, 700, 2),
+        (1000, 1000, 3),
+    ] {
         let mut builder = PipelineGraphBuilder::<u64, String>::new();
         let budget = builder.budget("both", 1000);
         builder.budget_deadlock_timeout(Duration::from_secs(1));
