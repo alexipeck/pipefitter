@@ -1536,6 +1536,7 @@ where
     /// upstream nodes have finished, or, for a stage reading the pipeline's
     /// input, `shutdown()` was called and the input is empty.
     pub fn recv(&self) -> std::result::Result<In, RecvOutputError> {
+        budget::adopt_pipeline(&self.abort);
         if self.is_input_stage {
             loop {
                 match self.recv_timeout(EXTERNAL_SHUTDOWN_POLL) {
@@ -1555,8 +1556,8 @@ where
     /// closed: shutdown was called and nothing is queued.
     fn input_finished_by_shutdown(&self) -> bool {
         self.is_input_stage
-            && self.shutdown.load(Ordering::Acquire)
-            && self.input.should_stop_on_shutdown_timeout(self.is_input_stage)
+            && self.input.ends_when_empty()
+            && self.input_stats.input_over(&self.shutdown)
             && !self.input.has_queued()
     }
 
@@ -1564,6 +1565,7 @@ where
     /// `Timeout` when nothing arrived in time and more input can still come,
     /// `Closed` when it cannot.
     pub fn recv_timeout(&self, duration: Duration) -> std::result::Result<In, RecvOutputError> {
+        budget::adopt_pipeline(&self.abort);
         let input = match self.input.recv_timeout(duration) {
             Ok(input) => input,
             Err(LinkRecvError::Closed) => return Err(RecvOutputError::Closed),
@@ -1584,6 +1586,7 @@ where
     /// Takes an input if one is queued, without waiting. Returns `Empty` when
     /// none is queued and more can still come, `Closed` when it cannot.
     pub fn try_recv(&self) -> std::result::Result<In, TryRecvOutputError> {
+        budget::adopt_pipeline(&self.abort);
         let input = match self.input.try_recv() {
             Ok(input) => input,
             Err(LinkTryRecvError::Empty) => {
@@ -1759,13 +1762,17 @@ where
     ///
     /// It fails once `shutdown()` has been called, and once the pipeline has
     /// stopped after an abort or a failure; the input is then dropped
-    /// (`try_send` gives it back instead). A send made just as the pipeline
+    /// (`try_send` gives it back instead). An input that was accepted before
+    /// or during a shutdown is always processed. A send that is waiting when
+    /// `shutdown()` is called still goes in if it waits for room on the link,
+    /// which the nodes make as they empty it; one that waits for room in the
+    /// link's budget fails. A send made just as the pipeline
     /// aborts may still be accepted, and its item is then discarded with the
     /// rest of the queue.
     pub fn send(&self, input: In) -> std::result::Result<(), SendInputError> {
-        if self.shutdown.load(Ordering::Acquire) {
+        let Some(sending) = self.stats.begin_send(&self.shutdown) else {
             return Err(SendInputError);
-        }
+        };
         if self.inner.can_block() {
             // A wait for room is demand the pipeline does not see arrive:
             // flow scaling is told how long senders were held back. It is
@@ -1785,7 +1792,7 @@ where
                 .send(Message::new(input))
                 .map_err(|_| SendInputError)?;
         }
-        self.stats.arrival();
+        sending.sent();
         Ok(())
     }
 
@@ -1795,7 +1802,7 @@ where
     /// behind. Only a bounded input (`bounded_link`, `byte_bounded_link` or
     /// `charge_link` on `builder.input()`) can be full.
     pub fn try_send(&self, input: In) -> std::result::Result<(), TrySendInputError<In>> {
-        self.send_until(input, Instant::now())
+        self.send_until(input, Some(Instant::now()))
     }
 
     /// Sends `input`, waiting at most `timeout` for room on the input link.
@@ -1805,7 +1812,7 @@ where
         timeout: Duration,
     ) -> std::result::Result<(), TrySendInputError<In>> {
         let started = Instant::now();
-        let sent = self.send_until(input, started + timeout);
+        let sent = self.send_until(input, started.checked_add(timeout));
         // As `send`: the wait is demand flow scaling did not see arrive,
         // whether or not room came in time.
         if self.inner.can_block() && !matches!(sent, Err(TrySendInputError::Closed(_))) {
@@ -1817,29 +1824,27 @@ where
         sent
     }
 
+    /// `deadline`: `None` for one too far off to ever come.
     fn send_until(
         &self,
         input: In,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> std::result::Result<(), TrySendInputError<In>> {
-        if self.shutdown.load(Ordering::Acquire) {
+        let Some(sending) = self.stats.begin_send(&self.shutdown) else {
             return Err(TrySendInputError::Closed(input));
-        }
+        };
+        let deadline = deadline.unwrap_or_else(far_off);
         match self.inner.send_until(Message::new(input), deadline) {
             Ok(()) => {
-                self.stats.arrival();
+                sending.sent();
                 Ok(())
             }
             Err(channel::SendDeadlineError::Full(message)) => Err(TrySendInputError::Full(
                 message.downcast::<In>().ok().expect("a refused input comes back as itself"),
             )),
-            Err(channel::SendDeadlineError::Closed(message)) => match message.downcast::<In>() {
-                Ok(input) => Err(TrySendInputError::Closed(input)),
-                // Admitted to a weighted or keyed link, then the link was
-                // aborted before delivery: the item is gone, as with a
-                // plain `send` racing an abort. Only an abort does this.
-                Err(_) => Ok(()),
-            },
+            Err(channel::SendDeadlineError::Closed(message)) => Err(TrySendInputError::Closed(
+                message.downcast::<In>().ok().expect("a refused input comes back as itself"),
+            )),
         }
     }
 
@@ -1850,6 +1855,16 @@ where
     pub fn is_closed(&self) -> bool {
         self.shutdown.load(Ordering::Acquire) || self.inner.is_closed()
     }
+}
+
+/// A moment that a wait set to `Duration::MAX` ends at: a year from now.
+fn far_off() -> Instant {
+    Instant::now() + Duration::from_secs(365 * 24 * 3600)
+}
+
+/// When a wait of `duration` from now ends.
+pub(crate) fn wait_end(duration: Duration) -> Instant {
+    Instant::now().checked_add(duration).unwrap_or_else(far_off)
 }
 
 /// The way results leave a pipeline: it receives from the pipeline's output
@@ -1907,7 +1922,7 @@ where
     /// Returns `Timeout` when no output arrived in time and the output link is
     /// still open.
     pub fn recv_timeout(&self, duration: Duration) -> std::result::Result<Out, RecvOutputError> {
-        let deadline = Instant::now() + duration;
+        let deadline = wait_end(duration);
         loop {
             let output = self
                 .inner
@@ -3836,17 +3851,25 @@ impl SpecialSender {
             Some(policy) => policy.seal(message)?,
             None => message,
         };
-        match (&self.router, partition) {
+        self.deliver(partition, message).map_err(drop)
+    }
+
+    /// Hands over a sealed item; gives it back, as it was before, if the link
+    /// has closed.
+    fn deliver(&self, partition: Option<u64>, message: Message) -> std::result::Result<(), Message> {
+        let delivered = match (&self.router, partition) {
             (Some(router), Some(partition)) => router.0.deliver(partition, message),
             _ => match &self.sender {
-                Some(sender) => sender.send(message).map_err(|_| ()),
-                None => Err(()),
+                Some(sender) => sender.send_or_return(message),
+                None => Err(message),
             },
-        }
+        };
+        delivered.map_err(|message| match &self.policy {
+            Some(policy) => policy.unseal(message),
+            None => message,
+        })
     }
-}
 
-impl SpecialSender {
     fn send_until(
         &self,
         message: Message,
@@ -3863,16 +3886,8 @@ impl SpecialSender {
             None => message,
         };
         // Admitted: the queues behind the gate are unbounded, so delivery
-        // does not wait. It fails only when the link has closed meanwhile,
-        // and then the item (sealed in its envelope) is dropped.
-        let delivered = match (&self.router, partition) {
-            (Some(router), Some(partition)) => router.0.deliver(partition, message),
-            _ => match &self.sender {
-                Some(sender) => sender.send(message).map_err(|_| ()),
-                None => Err(()),
-            },
-        };
-        delivered.map_err(|()| Fail::Closed(Message::new(())))
+        // does not wait. It fails only when the link has closed meanwhile.
+        self.deliver(partition, message).map_err(Fail::Closed)
     }
 }
 
@@ -4115,7 +4130,7 @@ impl LinkReceiver {
                 if input.is_closed() {
                     return Err(LinkRecvError::Closed);
                 }
-                let deadline = Instant::now() + duration;
+                let deadline = wait_end(duration);
                 loop {
                     match input.poll_try_get_one() {
                         feeder::TryGetOne::Item(item) => return Ok(item),
@@ -4171,7 +4186,7 @@ impl LinkReceiver {
             if input.is_closed() {
                 return RecvPoll::Disconnected;
             }
-            let deadline = Instant::now() + timeout;
+            let deadline = wait_end(timeout);
             loop {
                 match input.poll_try_get_one() {
                     feeder::TryGetOne::Item(item) => return RecvPoll::Item(item),
@@ -4216,16 +4231,13 @@ impl LinkReceiver {
         }
     }
 
-    /// Whether a reader that found nothing by its timeout is done once
-    /// `shutdown()` was called. A feeder link says itself when nothing more
-    /// can come from it, and finding it empty does not mean that: an item
-    /// may be on its way inside it.
-    fn should_stop_on_shutdown_timeout(&self, is_input_stage: bool) -> bool {
+    /// Whether a reader of the pipeline's input that finds it empty is done
+    /// once nothing more can come in. A feeder link says itself when nothing
+    /// more can come from it, and finding it empty does not mean that: an
+    /// item may be on its way inside it.
+    fn ends_when_empty(&self) -> bool {
         match &self.inner {
-            LinkReceiverInner::Standard(receiver)
-            | LinkReceiverInner::Policy { receiver, .. } => {
-                is_input_stage && receiver.is_empty()
-            }
+            LinkReceiverInner::Standard(_) | LinkReceiverInner::Policy { .. } => true,
             #[cfg(feature = "feeder")]
             LinkReceiverInner::Feeder(_) => false,
         }
@@ -4414,9 +4426,20 @@ impl Link {
 #[repr(align(128))]
 struct CounterCell(AtomicU64);
 
+/// What one thread's senders have put on a link. Both numbers are written by
+/// that thread's endpoints only, so they share a cache line.
+#[derive(Default)]
+#[repr(align(128))]
+struct ArrivalCell {
+    count: AtomicU64,
+    /// On the pipeline's input link: sends begun. Those not in `count` yet
+    /// are in progress (see [`LinkCounters::begin_send`]).
+    begun: AtomicU64,
+}
+
 /// The counters one thread's endpoints keep for a link.
 struct EndpointCells {
-    arrivals: CounterCell,
+    arrivals: ArrivalCell,
     drains: CounterCell,
     /// The thread that created the cells (see [`thread_key`]).
     owner: usize,
@@ -4469,7 +4492,7 @@ impl LinkCells {
             // Check for the endpoints first: once nobody else holds the cells,
             // the counts read afterwards are final.
             let endpoints_gone = Arc::strong_count(cells) == 1;
-            let cell_arrivals = cells.arrivals.0.load(Ordering::Relaxed);
+            let cell_arrivals = cells.arrivals.count.load(Ordering::Relaxed);
             let cell_drains = cells.drains.0.load(Ordering::Relaxed);
             if endpoints_gone {
                 retired_arrivals += cell_arrivals;
@@ -4495,6 +4518,16 @@ impl LinkStats {
         self.cells.lock().sweep().1
     }
 
+    /// Whether some thread is between `begin_send` and the end of its send.
+    /// Once `shutdown` was seen set, a `false` is final, and everything that
+    /// was sent is in the queue.
+    fn sends_in_progress(&self) -> bool {
+        self.cells.lock().live.iter().any(|cells| {
+            let begun = cells.arrivals.begun.load(Ordering::SeqCst);
+            begun != cells.arrivals.count.load(Ordering::Acquire)
+        })
+    }
+
     fn counters(self: &Arc<Self>) -> LinkCounters {
         LinkCounters {
             shared: Arc::clone(self),
@@ -4505,7 +4538,7 @@ impl LinkStats {
 
     fn new_cells(&self) -> Arc<EndpointCells> {
         let cells = Arc::new(EndpointCells {
-            arrivals: CounterCell::default(),
+            arrivals: ArrivalCell::default(),
             drains: CounterCell::default(),
             owner: thread_key(),
         });
@@ -4571,12 +4604,51 @@ impl LinkCounters {
 
     #[inline]
     fn arrival(&self) {
-        self.cells().arrivals.0.fetch_add(1, Ordering::Relaxed);
+        self.cells().arrivals.count.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     fn drain(&self) {
         self.cells().drains.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl LinkCounters {
+    /// The start of a send into the pipeline, or `None` once it is shut down.
+    ///
+    /// A worker that finds the input empty after `shutdown()` may leave only
+    /// when nobody can still put something there. The sender says that it is
+    /// sending and then looks at the flag; the worker looks at the flag and
+    /// then for senders. Whichever comes second sees the other.
+    #[inline]
+    fn begin_send(&self, shutdown: &AtomicBool) -> Option<Sending<'_>> {
+        let sending = Sending(&self.cells().arrivals);
+        sending.0.begun.fetch_add(1, Ordering::SeqCst);
+        (!shutdown.load(Ordering::SeqCst)).then_some(sending)
+    }
+
+    /// Whether nothing more can come into the pipeline: it was shut down and
+    /// every send that got in before has ended.
+    fn input_over(&self, shutdown: &AtomicBool) -> bool {
+        shutdown.load(Ordering::SeqCst) && !self.shared.sends_in_progress()
+    }
+}
+
+/// A send into the pipeline in progress. Dropped without [`Sending::sent`] it
+/// takes itself back: the send failed.
+struct Sending<'a>(&'a ArrivalCell);
+
+impl Sending<'_> {
+    #[inline]
+    fn sent(self) {
+        self.0.count.fetch_add(1, Ordering::Release);
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Sending<'_> {
+    fn drop(&mut self) {
+        self.0.begun.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -6764,6 +6836,17 @@ where
                         budget,
                         gate: weight::Gate::new(count_bound, byte_bound),
                         cancel: Arc::clone(&abort),
+                        stop: (link_index == input_link).then(|| Arc::clone(&shutdown)),
+                        on_cancelled: (link_index != input_link).then(|| {
+                            let failures = internal_failure_sender.clone();
+                            let abort = Arc::clone(&abort);
+                            Box::new(move |budget: &str| {
+                                let _ = failures.send(InternalFailure::internal(format!(
+                                    "budget `{budget}` was cancelled while an item waited for it"
+                                )));
+                                abort.store(true, Ordering::Release);
+                            }) as Box<dyn Fn(&str) + Send + Sync>
+                        }),
                         recent: Default::default(),
                         first: Default::default(),
                     }));
@@ -7455,6 +7538,7 @@ where
             epoch: 0,
             seq: 0,
             acquired: false,
+            begun: false,
             _marker: PhantomData,
         })
     }
@@ -7467,6 +7551,7 @@ where
             stats: self.receiver.stats.clone(),
             pending: Default::default(),
             gate: epoch::EpochGateHandle::new(),
+            rt: self.epoch.clone(),
             ready: Default::default(),
             meter: self.epoch.as_ref().and_then(|rt| rt.output_meter.clone()).inspect(|meter| meter.set_active(true)),
             ready_bytes: Default::default(),
@@ -7529,7 +7614,7 @@ where
     /// This does not wait for any of that: [`Piper::join`] does. Calling it
     /// again changes nothing.
     pub fn shutdown(&self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.shutdown.store(true, Ordering::SeqCst);
         let _ = self.wake.send(WorkerEvent::Stopped);
     }
 
@@ -7567,7 +7652,7 @@ where
         let shutdown = Arc::clone(&self.shutdown);
         let wake = self.wake.clone();
         Box::new(move || {
-            shutdown.store(true, Ordering::Release);
+            shutdown.store(true, Ordering::SeqCst);
             let _ = wake.send(WorkerEvent::Stopped);
         })
     }
@@ -9174,10 +9259,19 @@ where
                 }
             }
             // Epoch hooks hold output senders; drop them once their node has
-            // no workers left, so downstream links can terminate.
+            // no workers left, so downstream links can terminate. An epoch is
+            // released by whoever finishes its last item on the link, which
+            // may be a worker of another node that reads the same link, so
+            // those have to be done as well.
             if let Some(rt) = &epoch_rt {
                 for node_index in 0..stages.len() {
-                    if !epoch_released[node_index] && active_by_node[node_index].is_empty() {
+                    let link = stages[node_index].input_link;
+                    if !epoch_released[node_index]
+                        && stages
+                            .iter()
+                            .zip(&active_by_node)
+                            .all(|(stage, active)| stage.input_link != link || active.is_empty())
+                    {
                         rt.release_node(node_index);
                         epoch_released[node_index] = true;
                     }
@@ -9324,7 +9418,12 @@ where
                     sum.wrapping_add(link.stats.arrivals())
                         .wrapping_add(link.stats.drains())
                 });
-                watch.check(waiters, any_computing, moved)
+                // Results that wait for a reader who has read before: the
+                // reader is taking its time, and will make room.
+                let output = &links[output_link];
+                let consumer_pauses =
+                    output.queue_len().is_some_and(|queued| queued > 0) && output.stats.drains() > 0;
+                watch.check(waiters, any_computing || consumer_pauses, moved)
             };
             if stuck && stored_failure.is_none() {
                 let report = resources.deadlock_report(&|owner| match stages.get(owner) {
@@ -10267,6 +10366,7 @@ fn run_assignment<E, const SPECIAL: bool>(
     let _owner = assignment
         .track_resources
         .then(|| budget::enter_owner(node_index, Arc::clone(&assignment.stats.blocked_now)));
+    let _pipeline = budget::enter_pipeline(&assignment.abort);
     let mut key_inbox = assignment.key_handoff.clone().map(keyed::HandoffInbox::new);
     // Known when compiled: see the two calls in `worker_loop`.
     let special = SPECIAL;
@@ -10341,18 +10441,18 @@ fn run_assignment<E, const SPECIAL: bool>(
                             exit = WorkerExit::Abort;
                             break;
                         }
-                        if assignment.input.is_terminated()
-                            || (assignment.shutdown.load(Ordering::Acquire)
-                                && assignment
-                                    .input
-                                    .should_stop_on_shutdown_timeout(assignment.is_input_stage))
-                        {
-                            // Items sent between the timeout and this check
-                            // (the last ones before the senders went away)
-                            // are still to be processed.
-                            if !assignment.input.has_queued() {
-                                break;
-                            }
+                        // The queue is looked at last: items sent between the
+                        // timeout and the first check (the last ones before
+                        // the senders went away) are still to be processed.
+                        let over = assignment.input.is_terminated()
+                            || (assignment.is_input_stage
+                                && assignment.input.ends_when_empty()
+                                && assignment.input_stats.input_over(&assignment.shutdown));
+                        if over && assignment.is_input_stage && let Some(rt) = &epoch_rt {
+                            rt.finish_input();
+                        }
+                        if over && !assignment.input.has_queued() {
+                            break;
                         }
                         continue;
                     }
@@ -10360,6 +10460,8 @@ fn run_assignment<E, const SPECIAL: bool>(
                         timing.after_wait();
                         if assignment.abort.load(Ordering::Acquire) {
                             exit = WorkerExit::Abort;
+                        } else if assignment.is_input_stage && let Some(rt) = &epoch_rt {
+                            rt.finish_input();
                         }
                         break;
                     }
@@ -10654,6 +10756,7 @@ fn run_weighted_branch_assignment<E>(
 {
     let node_index = assignment.node_index;
     affinity::apply(None);
+    let _pipeline = budget::enter_pipeline(&assignment.abort);
     let _ = event_sender.send(WorkerEvent::Started { worker_id });
     let mut last_controller_sample =
         Instant::now() - assignment.sample_interval - Duration::from_micros(1);
@@ -10751,13 +10854,15 @@ fn run_weighted_branch_assignment<E>(
                     duration_nanos_u64(wait_started.elapsed()),
                     Ordering::Relaxed,
                 );
-                if assignment.input.is_terminated()
-                    || (assignment.shutdown.load(Ordering::Acquire)
-                        && assignment
-                            .input
-                            .should_stop_on_shutdown_timeout(assignment.is_input_stage))
-                    && !assignment.input.has_queued()
-                {
+                // As in `run_assignment`: the queue is looked at last.
+                let over = assignment.input.is_terminated()
+                    || (assignment.is_input_stage
+                        && assignment.input.ends_when_empty()
+                        && assignment.input_stats.input_over(&assignment.shutdown));
+                if over && assignment.is_input_stage && let Some(branch) = &assignment.epoch {
+                    branch.rt.finish_input();
+                }
+                if over && !assignment.input.has_queued() {
                     break;
                 }
             }
@@ -10766,6 +10871,9 @@ fn run_weighted_branch_assignment<E>(
                     duration_nanos_u64(wait_started.elapsed()),
                     Ordering::Relaxed,
                 );
+                if assignment.is_input_stage && let Some(branch) = &assignment.epoch {
+                    branch.rt.finish_input();
+                }
                 break;
             }
         }

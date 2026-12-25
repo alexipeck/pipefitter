@@ -156,7 +156,7 @@ where
         &mut self,
         data: Arc<D>,
     ) -> std::result::Result<(), EpochDataError> {
-        if self.seq > 0 {
+        if self.begun {
             return Err(EpochDataError::ItemsAlreadySent);
         }
         self.ensure_open().map_err(|_| EpochDataError::Closed)?;

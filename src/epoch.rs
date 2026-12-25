@@ -367,8 +367,24 @@ pub(crate) struct EpochRuntime {
     /// Epoch senders handed out, and how many there may be.
     senders_taken: AtomicUsize,
     sources: usize,
+    progress: Mutex<SourceProgress>,
+    /// Set once the epochs left open by the sources have been closed. Held
+    /// while that is done.
+    input_finished: Mutex<bool>,
     #[cfg(feature = "epoch-data")]
     pub(crate) data: crate::epoch_data::DataRing,
+}
+
+/// How far each epoch source has got.
+struct SourceProgress {
+    /// By source: the epoch it closes next.
+    at: Vec<u64>,
+    /// By source: whether its sender was dropped.
+    gone: Vec<bool>,
+    /// Epochs below this one have been opened.
+    opened: u64,
+    /// Epochs that ended without every source having closed them.
+    cut_short: BTreeSet<u64>,
 }
 
 pub(crate) struct EpochLinkSpec {
@@ -437,6 +453,13 @@ impl EpochRuntime {
             shutdown,
             senders_taken: AtomicUsize::new(0),
             sources,
+            progress: Mutex::new(SourceProgress {
+                at: vec![0; sources],
+                gone: vec![false; sources],
+                opened: 0,
+                cut_short: BTreeSet::new(),
+            }),
+            input_finished: Mutex::new(false),
             #[cfg(feature = "epoch-data")]
             data: crate::epoch_data::DataRing::new(window),
         }
@@ -507,6 +530,7 @@ impl EpochRuntime {
                     match slot.compare_exchange(0, owner, Ordering::AcqRel, Ordering::Acquire) {
                         Ok(_) => {
                             self.open.fetch_add(1, Ordering::AcqRel);
+                            self.opened(epoch);
                             return Ok(());
                         }
                         Err(current) if current == owner => return Ok(()),
@@ -527,6 +551,83 @@ impl EpochRuntime {
                 thread::sleep(Duration::from_micros(50));
             }
         }
+    }
+
+    /// `epoch` was opened: closes it for the sources that have left.
+    fn opened(&self, epoch: u64) {
+        let gone = {
+            let mut progress = self.progress.lock();
+            progress.opened = progress.opened.max(epoch + 1);
+            let SourceProgress { at, gone, .. } = &mut *progress;
+            let mut count = 0;
+            for (at, _) in at.iter_mut().zip(gone.iter()).filter(|(_, gone)| **gone) {
+                *at = epoch + 1;
+                count += 1;
+            }
+            count
+        };
+        for _ in 0..gone {
+            self.close(self.input_link, epoch);
+        }
+    }
+
+    /// Source `src` closed `epoch`.
+    fn close_source(&self, src: u32, epoch: u64) {
+        self.progress.lock().at[src as usize] = epoch + 1;
+        self.close(self.input_link, epoch);
+    }
+
+    /// The sender of source `src` was dropped: the epochs that are open need
+    /// not wait for it, nor do those opened later. `unfinished`: it had sent
+    /// items of its open epoch.
+    fn source_left(&self, src: u32, unfinished: bool) {
+        let open = {
+            let mut progress = self.progress.lock();
+            let at = progress.at[src as usize];
+            let opened = progress.opened.max(at);
+            progress.gone[src as usize] = true;
+            progress.at[src as usize] = opened;
+            if unfinished {
+                progress.cut_short.insert(at);
+            }
+            at..opened
+        };
+        for epoch in open {
+            self.close(self.input_link, epoch);
+        }
+    }
+
+    /// The pipeline was shut down and nothing more can be sent into it:
+    /// closes the epochs that are still open, so that what was sent in them
+    /// is delivered. Returns once that is done, whichever thread does it.
+    pub(crate) fn finish_input(&self) {
+        let mut finished = self.input_finished.lock();
+        if std::mem::replace(&mut *finished, true) {
+            return;
+        }
+        let mut open = Vec::new();
+        {
+            let mut progress = self.progress.lock();
+            let SourceProgress { at, opened, cut_short, .. } = &mut *progress;
+            for at in at.iter_mut() {
+                open.extend(*at..*opened);
+                *at = (*at).max(*opened);
+            }
+            open.sort_unstable();
+            cut_short.extend(open.iter().copied());
+        }
+        for epoch in open {
+            self.close(self.input_link, epoch);
+        }
+    }
+
+    pub(crate) fn was_cut_short(&self, epoch: u64) -> bool {
+        self.progress.lock().cut_short.contains(&epoch)
+    }
+
+    /// Whether the pipeline is aborting: what is still held back is dropped.
+    fn aborted(&self) -> bool {
+        self.abort.load(Ordering::Acquire)
     }
 
     fn may_open(&self) -> bool {
@@ -736,6 +837,9 @@ impl<S: Node> EpochHook for OrderedNode<S> {
             let OrderedInner { state, ctx, .. } = &mut *inner;
             if let (Some(state), Some(ctx)) = (state.as_mut(), ctx.as_mut()) {
                 for (_, src, tag, input) in items {
+                    if rt.aborted() {
+                        return;
+                    }
                     ctx.begin_item(Some((tag, src)));
                     if let Err(failure) = run_process(&self.stage, state, input, ctx, Some(epoch)) {
                         drop(inner);
@@ -963,6 +1067,9 @@ impl<T: Send + 'static, E: Debug + Display + Send + 'static> EpochHook for Epoch
             }
             if let Some(ctx) = inner.ctx.as_mut() {
                 for (index, (_, _, value)) in items.into_iter().enumerate() {
+                    if rt.aborted() {
+                        return;
+                    }
                     ctx.emit_tagged(
                         value,
                         Tag {
@@ -1119,6 +1226,12 @@ impl<Out: Send + 'static, E: Debug + Display + Send + 'static> EpochHook for Epo
                 .as_ref()
                 .map(|slot| slot.counts.clone())
                 .unwrap_or_else(|| vec![0; self.sides]);
+            if counts.iter().any(|&count| count != 1) && rt.was_cut_short(epoch) {
+                // The source did not get to send all of it: there is nothing
+                // to put together, and that is not the graph's mistake.
+                rt.close_outputs(node_index, epoch);
+                continue;
+            }
             if counts.iter().any(|&count| count != 1) {
                 drop(inner);
                 self.report(NodeFailure::Epoch {
@@ -1284,6 +1397,13 @@ pub enum EpochSendError {
 /// epoch with `seq = 0, 1, 2, ...`; `close_epoch(k)` is the stopper for `k`
 /// and opens `k + 1`. At most `epoch_window` epochs can be open at once; a
 /// send into a newer epoch waits for the oldest to reach the output.
+///
+/// An epoch that is still open when the pipeline is shut down ends there:
+/// what was sent in it is processed and delivered like any other, `end_epoch`
+/// is called, and [`EpochReceiver::was_cut_short`] tells that the source had
+/// not closed it. Dropping a sender ends its part in the same way: the epoch
+/// it had open, and with several sources every later one, no longer wait for
+/// it.
 pub struct EpochSender<In> {
     pub(crate) rt: Arc<EpochRuntime>,
     pub(crate) inner: LinkSender,
@@ -1294,7 +1414,18 @@ pub struct EpochSender<In> {
     pub(crate) epoch: u64,
     pub(crate) seq: u64,
     pub(crate) acquired: bool,
+    /// Whether an item of the open epoch was sent.
+    pub(crate) begun: bool,
     pub(crate) _marker: PhantomData<fn(In)>,
+}
+
+impl<In> Drop for EpochSender<In> {
+    fn drop(&mut self) {
+        // After a shutdown the input's readers close what is open.
+        if let Some(_sending) = self.stats.begin_send(&self.shutdown) {
+            self.rt.source_left(self.src, self.begun);
+        }
+    }
 }
 
 impl<In> EpochSender<In>
@@ -1306,15 +1437,25 @@ where
         self.epoch
     }
 
+    /// Opens the epoch if it is not open yet, without sending anything.
+    #[cfg(feature = "epoch-data")]
     pub(crate) fn ensure_open(&mut self) -> std::result::Result<(), EpochSendError> {
-        if self.shutdown.load(Ordering::Acquire) {
-            return Err(EpochSendError::Closed);
-        }
-        if !self.acquired {
-            self.rt
-                .acquire(self.epoch)
-                .map_err(|_| EpochSendError::Closed)?;
-            self.acquired = true;
+        let _sending = self
+            .stats
+            .begin_send(&self.shutdown)
+            .ok_or(EpochSendError::Closed)?;
+        Self::open(&self.rt, self.epoch, &mut self.acquired)
+    }
+
+    #[inline]
+    fn open(
+        rt: &EpochRuntime,
+        epoch: u64,
+        acquired: &mut bool,
+    ) -> std::result::Result<(), EpochSendError> {
+        if !*acquired {
+            rt.acquire(epoch).map_err(|_| EpochSendError::Closed)?;
+            *acquired = true;
         }
         Ok(())
     }
@@ -1330,21 +1471,30 @@ where
     /// Sends `input` in the open epoch with a caller-chosen sequence number.
     /// Sequence numbers must be unique within the epoch.
     pub fn send_with_seq(&mut self, seq: u64, input: In) -> std::result::Result<Tag, EpochSendError> {
-        self.ensure_open()?;
+        let sending = self
+            .stats
+            .begin_send(&self.shutdown)
+            .ok_or(EpochSendError::Closed)?;
+        Self::open(&self.rt, self.epoch, &mut self.acquired)?;
         let tag = Tag {
             epoch: self.epoch,
             seq,
         };
         let input_link = self.rt.input_link;
         self.rt.add_item(input_link, tag.epoch);
-        self.inner
-            .send(Message::new(Tagged {
-                tag,
-                src: self.src,
-                value: input,
-            }))
-            .map_err(|_| EpochSendError::Closed)?;
-        self.stats.arrival();
+        let sent = self.inner.send(Message::new(Tagged {
+            tag,
+            src: self.src,
+            value: input,
+        }));
+        if sent.is_err() {
+            // Counted before it was sent, so that the epoch could not end
+            // without it.
+            self.rt.finish(input_link, tag.epoch);
+            return Err(EpochSendError::Closed);
+        }
+        self.begun = true;
+        sending.sent();
         Ok(tag)
     }
 
@@ -1357,12 +1507,16 @@ where
                 got: epoch,
             });
         }
-        self.ensure_open()?;
-        let input_link = self.rt.input_link;
-        self.rt.close(input_link, epoch);
+        let _sending = self
+            .stats
+            .begin_send(&self.shutdown)
+            .ok_or(EpochSendError::Closed)?;
+        Self::open(&self.rt, self.epoch, &mut self.acquired)?;
+        self.rt.close_source(self.src, epoch);
         self.epoch += 1;
         self.seq = 0;
         self.acquired = false;
+        self.begun = false;
         Ok(())
     }
 }
@@ -1395,6 +1549,7 @@ pub struct EpochReceiver<Out> {
     pub(crate) stats: LinkCounters,
     pub(crate) pending: BTreeMap<u64, Vec<(u64, u32, Out)>>,
     pub(crate) gate: EpochGateHandle,
+    pub(crate) rt: Option<Arc<EpochRuntime>>,
     pub(crate) ready: VecDeque<EpochEvent<Out>>,
     /// Weighs held-back outputs when the output link is weighted.
     pub(crate) meter: Option<Arc<HoldMeter>>,
@@ -1510,7 +1665,7 @@ where
         &mut self,
         duration: Duration,
     ) -> std::result::Result<EpochEvent<Out>, RecvOutputError> {
-        let deadline = Instant::now() + duration;
+        let deadline = wait_end(duration);
         loop {
             if let Some(event) = self.ready.pop_front() {
                 if matches!(event, EpochEvent::EndOfEpoch { .. }) {
@@ -1528,6 +1683,15 @@ where
                 })?;
             self.absorb(message)?;
         }
+    }
+
+    /// Whether `epoch` ended without its source having closed it: the
+    /// pipeline was shut down, or the [`EpochSender`] dropped, in the middle
+    /// of it. Every item that was sent in it is there, but the source may
+    /// have meant to send more, and what a node made of the whole epoch (a
+    /// sum, say) covers only those items. Ask once its `EndOfEpoch` has come.
+    pub fn was_cut_short(&self, epoch: u64) -> bool {
+        self.rt.as_ref().is_some_and(|rt| rt.was_cut_short(epoch))
     }
 
     /// Blocks until a whole epoch is released and returns it in seq order.

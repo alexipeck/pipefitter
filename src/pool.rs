@@ -6,7 +6,7 @@
 //! out. A pool charged to a budget holds the charge for as long as a buffer
 //! exists, leased or not.
 
-use crate::budget::{Budget, BudgetError, Charge, OwnerTable, WaitScope};
+use crate::budget::{self, Budget, BudgetError, Charge, OwnerTable, WaitScope};
 use parking_lot::{Condvar, Mutex};
 use std::fmt;
 use std::sync::Arc;
@@ -273,7 +273,7 @@ impl<T: Send + 'static> Pool<T> {
     /// aborts while it waits. The deadline is checked about every 2 ms, so
     /// the call can return that much late.
     pub fn acquire_timeout(&self, timeout: Duration) -> Result<PoolLease<T>, PoolError> {
-        self.acquire_until(Some(Instant::now() + timeout), false)
+        self.acquire_until(budget::deadline_after(timeout), false)
     }
 
     /// Takes a buffer if one is waiting or may be made now.
@@ -292,15 +292,13 @@ impl<T: Send + 'static> Pool<T> {
         let result = loop {
             let may_make = {
                 let mut state = inner.state.lock();
+                if shared.closed.load(Ordering::Acquire) {
+                    break Err(PoolError::Cancelled);
+                }
                 if let Some(value) = state.free.pop() {
                     break Ok(value);
                 }
-                if shared.closed.load(Ordering::Acquire)
-                    || state
-                        .aborts
-                        .iter()
-                        .any(|flag| flag.upgrade().is_some_and(|flag| flag.load(Ordering::Acquire)))
-                {
+                if budget::pipeline_aborted(&state.aborts) {
                     break Err(PoolError::Cancelled);
                 }
                 if state.existing < shared.ceiling {

@@ -4,14 +4,14 @@
 //! A link without any of this never comes here; its sends and receives take
 //! the plain channel path.
 
-use crate::budget::{self, Budget, Charge};
+use crate::budget::{self, Budget, BudgetError, Charge};
 use crate::channel;
 use crate::keyed::KeyControl;
 use crate::message::Message;
 use parking_lot::{Condvar, Mutex};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) type WeighFn = Arc<dyn Fn(&Message) -> u64 + Send + Sync>;
 
@@ -104,7 +104,7 @@ impl Gate {
         &self,
         weight: u64,
         cancel: &AtomicBool,
-        deadline: std::time::Instant,
+        deadline: Instant,
     ) -> Result<bool, ()> {
         if self.try_admit(weight) {
             return Ok(true);
@@ -113,7 +113,7 @@ impl Gate {
             if cancel.load(Ordering::Acquire) {
                 return Err(());
             }
-            let now = std::time::Instant::now();
+            let now = Instant::now();
             if now >= deadline {
                 return Ok(false);
             }
@@ -159,7 +159,15 @@ pub(crate) struct LinkPolicy {
     pub(crate) weigh: Option<WeighFn>,
     pub(crate) budget: Option<Budget>,
     pub(crate) gate: Gate,
+    /// The pipeline's abort flag: waits end when it is set.
     pub(crate) cancel: Arc<AtomicBool>,
+    /// On the pipeline's input link, the shutdown flag. A send that waits for
+    /// room in a budget then ends with an error: nothing says that there will
+    /// be room again, and the shutdown would wait for it.
+    pub(crate) stop: Option<Arc<AtomicBool>>,
+    /// On the links nodes write to: where a cancelled budget is reported.
+    /// The item that waited is lost, so the run has failed.
+    pub(crate) on_cancelled: Option<Box<dyn Fn(&str) + Send + Sync>>,
     /// The last weights sent, `u64::MAX` where none yet.
     pub(crate) recent: RecentWeights,
     /// Who may make an item before any has been weighed.
@@ -280,10 +288,37 @@ impl LinkPolicy {
         let charge = if holds_charge {
             budget.try_charge(least)
         } else {
-            Some(budget.charge(least).map_err(|_| ())?)
+            let charge = budget.charge_ahead(least, &[&self.cancel]);
+            Some(charge.map_err(|_| self.wait_cancelled(budget))?)
         };
         budget::set_forward_charge(charge);
         Ok(None)
+    }
+
+    /// A wait for `budget` ended without a charge. Told apart here: the
+    /// pipeline is aborting (nothing to say), or the budget itself was
+    /// cancelled under a running pipeline.
+    fn wait_cancelled(&self, budget: &Budget) {
+        if budget.is_cancelled()
+            && !self.cancel.load(Ordering::Acquire)
+            && let Some(report) = &self.on_cancelled
+        {
+            report(budget.name());
+        }
+    }
+
+    /// Charges the budget for an item of `weight` that goes onto the link.
+    fn charge(
+        &self,
+        budget: &Budget,
+        weight: u64,
+        deadline: Option<Instant>,
+    ) -> Result<Charge, BudgetError> {
+        self.recent.record(weight);
+        // What was charged ahead, or the charge of an input that is passed on.
+        let paid = budget::take_forward_charge();
+        let stop = self.stop.as_ref().unwrap_or(&self.cancel);
+        budget.charge_sent(weight, paid, &[&self.cancel, stop], deadline)
     }
 
     /// Waits until a weight is known (`Ok`), or takes the turn to make an
@@ -325,17 +360,13 @@ impl LinkPolicy {
         let weight = weigh(&message);
         let charge = match &self.budget {
             None => None,
-            Some(budget) => {
-                self.recent.record(weight);
-                // A node that re-emits its input passes the charge on.
-                match budget::take_forward_charge().filter(|charge| charge.is_in(budget)) {
-                    Some(mut charge) => {
-                        charge.resize(weight).map_err(|_| ())?;
-                        Some(charge)
-                    }
-                    None => Some(budget.charge(weight).map_err(|_| ())?),
+            Some(budget) => match self.charge(budget, weight, None) {
+                Ok(charge) => Some(charge),
+                Err(_) => {
+                    self.wait_cancelled(budget);
+                    return Err(());
                 }
-            }
+            },
         };
         self.gate.admit(weight, &self.cancel)?;
         Ok(Message::new(Envelope {
@@ -351,16 +382,15 @@ impl LinkPolicy {
     pub(crate) fn seal_until(
         &self,
         message: Message,
-        deadline: std::time::Instant,
+        deadline: Instant,
     ) -> Result<Message, (Message, bool)> {
         let weight = self.weigh.as_ref().map_or(0, |weigh| weigh(&message));
         let charge = match &self.budget {
             Some(budget) if self.weigh.is_some() => {
-                let timeout = deadline.saturating_duration_since(std::time::Instant::now());
-                match budget.charge_timeout(weight, timeout) {
+                match self.charge(budget, weight, Some(deadline)) {
                     Ok(charge) => Some(charge),
-                    Err(budget::BudgetError::Timeout) => return Err((message, true)),
-                    Err(budget::BudgetError::Cancelled) => return Err((message, false)),
+                    Err(BudgetError::Timeout) => return Err((message, true)),
+                    Err(BudgetError::Cancelled) => return Err((message, false)),
                 }
             }
             _ => None,
@@ -378,6 +408,11 @@ impl LinkPolicy {
             weight,
             charge,
         }))
+    }
+
+    /// Takes back what `seal` did, for a message that could not be delivered.
+    pub(crate) fn unseal(&self, message: Message) -> Message {
+        self.open(message, false)
     }
 
     /// The receiving side: the item leaves the link. With `hold`, its charge
@@ -464,6 +499,8 @@ mod tests {
             budget: None,
             gate: Gate::new(None, None),
             cancel: Arc::new(AtomicBool::new(false)),
+            stop: None,
+            on_cancelled: None,
             recent: RecentWeights::default(),
             first: FirstTurns::default(),
         }

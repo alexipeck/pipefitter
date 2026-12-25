@@ -33,6 +33,60 @@ thread_local! {
     static BLOCK_FLAG: RefCell<Option<Arc<AtomicU32>>> = const { RefCell::new(None) };
     static INPUT_CHARGE: RefCell<Option<Charge>> = const { RefCell::new(None) };
     static FORWARD_CHARGE: RefCell<Option<Charge>> = const { RefCell::new(None) };
+    static PIPELINE: RefCell<Weak<AtomicBool>> = const { RefCell::new(Weak::new()) };
+}
+
+/// Makes the current thread a worker of the pipeline with this abort flag
+/// until the returned guard is dropped: its waits on budgets and pools end
+/// when that pipeline aborts, and not when another that shares them does.
+pub(crate) fn enter_pipeline(abort: &Arc<AtomicBool>) -> PipelineGuard {
+    PIPELINE.with(|cell| *cell.borrow_mut() = Arc::downgrade(abort));
+    PipelineGuard
+}
+
+pub(crate) struct PipelineGuard;
+
+impl Drop for PipelineGuard {
+    fn drop(&mut self) {
+        PIPELINE.with(|cell| *cell.borrow_mut() = Weak::new());
+    }
+}
+
+/// `enter_pipeline` for a thread Piper does not run: one that receives from
+/// an external node works for that node's pipeline from then on.
+#[inline]
+pub(crate) fn adopt_pipeline(abort: &Arc<AtomicBool>) {
+    PIPELINE.with(|cell| {
+        let mut current = cell.borrow_mut();
+        if !std::ptr::eq(current.as_ptr(), Arc::as_ptr(abort)) {
+            *current = Arc::downgrade(abort);
+        }
+    });
+}
+
+/// Whether a wait of the current thread must give up because its pipeline
+/// aborted. `attached` are the flags of the pipelines that were told about
+/// the resource. A thread that works for no pipeline Piper knows of cannot
+/// say whose abort concerns it, so it gives up once every pipeline that is
+/// still there has aborted.
+pub(crate) fn pipeline_aborted(attached: &[Weak<AtomicBool>]) -> bool {
+    if let Some(own) = PIPELINE.with(|cell| cell.borrow().upgrade()) {
+        return own.load(Ordering::Acquire);
+    }
+    let mut any = false;
+    for flag in attached.iter().filter_map(Weak::upgrade) {
+        if !flag.load(Ordering::Acquire) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+/// The moment a wait of `timeout` ends; `None` if it is too far off to ever
+/// come (`Duration::MAX`).
+pub(crate) fn deadline_after(timeout: Duration) -> Option<Instant> {
+    Instant::now().checked_add(timeout)
 }
 
 /// Marks the current thread as working for node `owner` until the returned
@@ -276,6 +330,9 @@ struct Node {
     parent: Option<Arc<Node>>,
     root: Arc<Root>,
     held: OwnerTable,
+    /// What each node has put on links charged to this budget and nobody has
+    /// released yet (this budget only, not those above it).
+    sent: OwnerTable,
     wait_by_owner: OwnerTable,
     reclaimers: Mutex<Vec<Weak<dyn Reclaim>>>,
     has_reclaimers: AtomicBool,
@@ -291,14 +348,14 @@ impl Node {
         charged == 0 || charged.saturating_add(amount) <= self.capacity.load(Ordering::Relaxed)
     }
 
-    /// Adds `amount` if it fits, or if the budget is empty. Returns the
-    /// amount charged afterwards.
-    fn try_add(&self, amount: u64) -> Option<u64> {
+    /// Adds `amount` if it fits, or if the budget holds nothing but `own`
+    /// (the charge that is growing). Returns the amount charged afterwards.
+    fn try_add(&self, amount: u64, own: u64) -> Option<u64> {
         let capacity = self.capacity.load(Ordering::Relaxed);
         let mut charged = self.charged.load(Ordering::Relaxed);
         loop {
             let next = charged.saturating_add(amount);
-            if charged != 0 && next > capacity {
+            if charged > own && next > capacity {
                 return None;
             }
             match self.charged.compare_exchange_weak(
@@ -314,15 +371,15 @@ impl Node {
     }
 }
 
-/// Charges every level from `node` up, or none. Returns the level that had
-/// no room.
-fn try_chain(node: &Arc<Node>, amount: u64) -> Result<(), Arc<Node>> {
+/// Charges every level from `node` up, or none. `own`: as in `try_add`.
+/// Returns the level that had no room.
+fn try_chain(node: &Arc<Node>, amount: u64, own: u64) -> Result<(), Arc<Node>> {
     // Peaks are recorded once every level has agreed, so an attempt that is
     // taken back at an outer level leaves no trace.
     const DEPTH: usize = 8;
     let mut reached = [0u64; DEPTH];
     for (depth, level) in node.chain().enumerate() {
-        match level.try_add(amount) {
+        match level.try_add(amount, own) {
             Some(next) => {
                 if depth < DEPTH {
                     reached[depth] = next;
@@ -336,15 +393,28 @@ fn try_chain(node: &Arc<Node>, amount: u64) -> Result<(), Arc<Node>> {
             }
         }
     }
-    for (depth, level) in node.chain().enumerate() {
-        let next = if depth < DEPTH {
+    note_peaks(node, |depth, level| {
+        if depth < DEPTH {
             reached[depth]
         } else {
             level.charged.load(Ordering::Relaxed)
-        };
-        level.peak.fetch_max(next, Ordering::Relaxed);
-    }
+        }
+    });
     Ok(())
+}
+
+fn note_peaks(node: &Arc<Node>, reached: impl Fn(usize, &Node) -> u64) {
+    for (depth, level) in node.chain().enumerate() {
+        level.peak.fetch_max(reached(depth, level), Ordering::Relaxed);
+    }
+}
+
+/// Charges every level whatever room there is.
+fn force_chain(node: &Arc<Node>, amount: u64) {
+    for level in node.chain() {
+        level.charged.fetch_add(amount, Ordering::AcqRel);
+    }
+    note_peaks(node, |_, level| level.charged.load(Ordering::Relaxed));
 }
 
 fn record_charge(node: &Arc<Node>, amount: u64, owner: u16, reserved: bool) {
@@ -357,9 +427,12 @@ fn record_charge(node: &Arc<Node>, amount: u64, owner: u16, reserved: bool) {
     }
 }
 
-fn release(node: &Arc<Node>, amount: u64, owner: u16, reserved: bool) {
+fn release(node: &Arc<Node>, amount: u64, owner: u16, reserved: bool, sender: Option<u16>) {
     if amount == 0 {
         return;
+    }
+    if let Some(sender) = sender {
+        node.sent.sub(sender, amount);
     }
     for level in node.chain() {
         level.charged.fetch_sub(amount, Ordering::AcqRel);
@@ -409,12 +482,43 @@ fn reclaim(node: &Arc<Node>, amount: u64) -> bool {
     freed_any
 }
 
-fn is_cancelled(root: &Root, accountant: &Accountant) -> bool {
-    root.cancelled.load(Ordering::Acquire)
-        || accountant
-            .aborts
-            .iter()
-            .any(|flag| flag.upgrade().is_some_and(|flag| flag.load(Ordering::Acquire)))
+/// A request for room.
+#[derive(Default)]
+pub(crate) struct Request<'a> {
+    amount: u64,
+    reserved: bool,
+    deadline: Option<Instant>,
+    /// What the charge that is growing holds already: a budget that holds
+    /// nothing else counts as empty.
+    own: u64,
+    /// An `emit` by a worker that holds room in the same tree already: the
+    /// charge of the item it is processing, or what it paid ahead. It gives
+    /// that up only once the `emit` has returned, so waiting for others that
+    /// hold on to their room in the same way could last for ever. The room
+    /// that is sure to come back is that of what this node has sent: when
+    /// none of it is left, the request is let in past the limit.
+    holding: bool,
+    /// The amount goes onto a link: it counts as sent by the current node.
+    sent: bool,
+    /// The flags that end the wait, where the caller knows them; otherwise
+    /// see `pipeline_aborted`.
+    stop: Option<&'a [&'a AtomicBool]>,
+}
+
+impl Request<'_> {
+    /// Whoever holds room and asks for more does not queue behind requests
+    /// that may be waiting for the room it holds.
+    fn queues(&self) -> bool {
+        self.own == 0 && !self.holding
+    }
+
+    fn is_cancelled(&self, root: &Root, accountant: &Accountant) -> bool {
+        root.cancelled.load(Ordering::Acquire)
+            || match self.stop {
+                Some(flags) => flags.iter().any(|flag| flag.load(Ordering::Acquire)),
+                None => pipeline_aborted(&accountant.aborts),
+            }
+    }
 }
 
 /// Whether the waiter at `position` may take room now.
@@ -442,23 +546,28 @@ fn may_proceed(accountant: &Accountant, position: usize) -> bool {
     })
 }
 
-fn charge_blocking(
-    node: &Arc<Node>,
-    amount: u64,
-    reserved: bool,
-    deadline: Option<Instant>,
-) -> Result<(), BudgetError> {
+fn charge_blocking(node: &Arc<Node>, request: Request<'_>) -> Result<(), BudgetError> {
+    let Request {
+        amount,
+        reserved,
+        deadline,
+        own,
+        holding,
+        sent,
+        ..
+    } = request;
     let root = &node.root;
-    if root.waiting.load(Ordering::Acquire) == 0 && try_chain(node, amount).is_ok() {
-        record_charge(node, amount, current_owner(), reserved);
-        return Ok(());
-    }
+    let try_now = || {
+        (amount == 0 || !request.queues() || root.waiting.load(Ordering::Acquire) == 0)
+            && try_chain(node, amount, own).is_ok()
+    };
     // Caches give room back before anyone is made to wait.
-    if reclaim(node, amount)
-        && root.waiting.load(Ordering::Acquire) == 0
-        && try_chain(node, amount).is_ok()
-    {
-        record_charge(node, amount, current_owner(), reserved);
+    if try_now() || (reclaim(node, amount) && try_now()) {
+        let owner = current_owner();
+        if sent {
+            node.sent.add(owner, amount);
+        }
+        record_charge(node, amount, owner, reserved);
         return Ok(());
     }
     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -489,10 +598,21 @@ fn charge_blocking(
                 .iter()
                 .position(|waiter| waiter.id == id)
                 .expect("waiter is queued");
-            if may_proceed(&accountant, position) && try_chain(node, amount).is_ok() {
+            let mut granted = (!request.queues() || may_proceed(&accountant, position))
+                && try_chain(node, amount, own).is_ok();
+            if !granted && holding && node.sent.get(owner as usize) == 0 {
+                force_chain(node, amount);
+                granted = true;
+            }
+            if granted {
+                // Counted before the lock is dropped, so that the next worker
+                // of this node does not find nothing sent as well.
+                if sent {
+                    node.sent.add(owner, amount);
+                }
                 break Ok(());
             }
-            if is_cancelled(root, &accountant) {
+            if request.is_cancelled(root, &accountant) {
                 break Err(BudgetError::Cancelled);
             }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -572,6 +692,7 @@ impl Budget {
                 parent,
                 root,
                 held: OwnerTable::new(),
+                sent: OwnerTable::new(),
                 wait_by_owner: OwnerTable::new(),
                 reclaimers: Mutex::new(Vec::new()),
                 has_reclaimers: AtomicBool::new(false),
@@ -715,8 +836,7 @@ impl Budget {
 
     /// Charges `amount`, waiting for room. Fails only when cancelled.
     pub fn charge(&self, amount: u64) -> Result<Charge, BudgetError> {
-        charge_blocking(&self.node, amount, false, None)?;
-        Ok(self.granted(amount, false))
+        self.charge_until(amount, None)
     }
 
     /// Like [`charge`](Self::charge), but waits at most `timeout`. Fails with
@@ -727,8 +847,70 @@ impl Budget {
     /// [`try_charge`](Self::try_charge). An `amount` larger than the whole
     /// budget is granted once the budget is empty, as with `charge`.
     pub fn charge_timeout(&self, amount: u64, timeout: Duration) -> Result<Charge, BudgetError> {
-        charge_blocking(&self.node, amount, false, Some(Instant::now() + timeout))?;
+        self.charge_until(amount, deadline_after(timeout))
+    }
+
+    fn charge_until(&self, amount: u64, deadline: Option<Instant>) -> Result<Charge, BudgetError> {
+        let request = Request { amount, deadline, ..Default::default() };
+        charge_blocking(&self.node, request)?;
         Ok(self.granted(amount, false))
+    }
+
+    /// Charges what a worker is about to make, before it makes it. `stop`:
+    /// the flags that end the wait.
+    pub(crate) fn charge_ahead(
+        &self,
+        amount: u64,
+        stop: &[&AtomicBool],
+    ) -> Result<Charge, BudgetError> {
+        let request = Request { amount, stop: Some(stop), ..Default::default() };
+        charge_blocking(&self.node, request)?;
+        Ok(self.granted(amount, false))
+    }
+
+    /// The charge for an item of `weight` going onto a link: `paid` (what
+    /// was charged ahead, or the charge of an input that is passed on)
+    /// brought to that weight, or a new one.
+    pub(crate) fn charge_sent(
+        &self,
+        weight: u64,
+        paid: Option<Charge>,
+        stop: &[&AtomicBool],
+        deadline: Option<Instant>,
+    ) -> Result<Charge, BudgetError> {
+        let mut request = Request {
+            amount: weight,
+            deadline,
+            sent: true,
+            stop: Some(stop),
+            ..Default::default()
+        };
+        let Some(mut charge) = paid.filter(|charge| charge.is_in(self)) else {
+            request.holding = input_charge_in_tree_of(self);
+            charge_blocking(&self.node, request)?;
+            let mut charge = self.granted(weight, false);
+            charge.sender = Some(charge.owner);
+            return Ok(charge);
+        };
+        let sender = current_owner();
+        if weight > charge.amount {
+            request.amount = weight - charge.amount;
+            request.own = charge.amount;
+            request.holding = true;
+            charge_blocking(&self.node, request)?;
+            charge.rehome(weight - charge.amount);
+        } else {
+            charge.shrink(charge.amount - weight);
+            charge.amount = weight;
+        }
+        // What it held before counts as sent by this node too, now.
+        let before = charge.amount.min(weight);
+        if let Some(earlier) = charge.sender.replace(sender) {
+            self.node.sent.sub(earlier, before);
+        }
+        self.node.sent.add(sender, before);
+        charge.amount = weight;
+        Ok(charge)
     }
 
     /// Charges `amount` if there is room now and nobody is waiting.
@@ -737,8 +919,8 @@ impl Budget {
         if node.root.waiting.load(Ordering::Acquire) != 0 {
             return None;
         }
-        if try_chain(node, amount).is_err()
-            && (!reclaim(node, amount) || try_chain(node, amount).is_err()) {
+        if try_chain(node, amount, 0).is_err()
+            && (!reclaim(node, amount) || try_chain(node, amount, 0).is_err()) {
                 return None;
             }
         record_charge(node, amount, current_owner(), false);
@@ -748,8 +930,7 @@ impl Budget {
     /// Reserves `amount` for work whose size is known before it starts. All
     /// of it is granted or none; nothing is held while waiting.
     pub fn reserve(&self, amount: u64) -> Result<Charge, BudgetError> {
-        charge_blocking(&self.node, amount, true, None)?;
-        Ok(self.granted(amount, true))
+        self.reserve_until(amount, None)
     }
 
     /// Like [`reserve`](Self::reserve), but waits at most `timeout`. The wait
@@ -757,7 +938,12 @@ impl Budget {
     /// [`BudgetError::Timeout`], or with [`BudgetError::Cancelled`] if the
     /// budget is cancelled or its pipeline aborts first.
     pub fn reserve_timeout(&self, amount: u64, timeout: Duration) -> Result<Charge, BudgetError> {
-        charge_blocking(&self.node, amount, true, Some(Instant::now() + timeout))?;
+        self.reserve_until(amount, deadline_after(timeout))
+    }
+
+    fn reserve_until(&self, amount: u64, deadline: Option<Instant>) -> Result<Charge, BudgetError> {
+        let request = Request { amount, deadline, reserved: true, ..Default::default() };
+        charge_blocking(&self.node, request)?;
         Ok(self.granted(amount, true))
     }
 
@@ -777,7 +963,14 @@ impl Budget {
             amount,
             owner: current_owner(),
             reserved,
+            sender: None,
         }
+    }
+
+    /// Whether the budget was cancelled (`cancel`), as opposed to a pipeline
+    /// that uses it having aborted.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.node.root.cancelled.load(Ordering::Acquire)
     }
 
     /// Wakes every waiter with `BudgetError::Cancelled`, on this budget and
@@ -964,6 +1157,8 @@ pub struct Charge {
     amount: u64,
     owner: u16,
     reserved: bool,
+    /// The node that put the item it is for on a link.
+    sender: Option<u16>,
 }
 
 impl fmt::Debug for Charge {
@@ -1007,6 +1202,7 @@ impl Charge {
             amount,
             owner: self.owner,
             reserved: self.reserved,
+            sender: self.sender,
         }
     }
 
@@ -1022,18 +1218,39 @@ impl Charge {
                 level.held.add(self.owner, other.amount);
             }
         }
+        if other.sender != self.sender {
+            if let Some(sender) = other.sender {
+                self.node.sent.sub(sender, other.amount);
+            }
+            if let Some(sender) = self.sender {
+                self.node.sent.add(sender, other.amount);
+            }
+        }
         self.amount += other.amount;
         other.amount = 0;
         Ok(())
     }
 
     /// Grows or shrinks the charge to `amount`. Growing waits for room and
-    /// keeps what is already held while it waits.
+    /// keeps what is already held while it waits. It does not queue behind
+    /// requests that came earlier, since they may be waiting for the room
+    /// this charge holds, and a budget that holds nothing but this charge
+    /// counts as empty. Two charges that each hold a part of the budget and
+    /// both wait to grow can still wait for each other.
     pub fn resize(&mut self, amount: u64) -> Result<(), BudgetError> {
         if amount > self.amount {
             let extra = amount - self.amount;
-            charge_blocking(&self.node, extra, self.reserved, None)?;
+            let request = Request {
+                amount: extra,
+                own: self.amount,
+                reserved: self.reserved,
+                ..Default::default()
+            };
+            charge_blocking(&self.node, request)?;
             self.rehome(extra);
+            if let Some(sender) = self.sender {
+                self.node.sent.add(sender, extra);
+            }
         } else {
             self.shrink(self.amount - amount);
         }
@@ -1046,11 +1263,14 @@ impl Charge {
         if amount > self.amount {
             let extra = amount - self.amount;
             if self.node.root.waiting.load(Ordering::Acquire) != 0
-                || try_chain(&self.node, extra).is_err()
+                || try_chain(&self.node, extra, 0).is_err()
             {
                 return false;
             }
             record_charge(&self.node, extra, self.owner, self.reserved);
+            if let Some(sender) = self.sender {
+                self.node.sent.add(sender, extra);
+            }
         } else {
             self.shrink(self.amount - amount);
         }
@@ -1071,13 +1291,13 @@ impl Charge {
     }
 
     fn shrink(&self, less: u64) {
-        release(&self.node, less, self.owner, self.reserved);
+        release(&self.node, less, self.owner, self.reserved, self.sender);
     }
 }
 
 impl Drop for Charge {
     fn drop(&mut self) {
-        release(&self.node, self.amount, self.owner, self.reserved);
+        release(&self.node, self.amount, self.owner, self.reserved, self.sender);
     }
 }
 

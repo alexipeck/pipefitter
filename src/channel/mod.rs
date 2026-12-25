@@ -250,6 +250,23 @@ mod backend {
             Ok(())
         }
 
+        /// `send` on an unbounded channel, giving the value back if every
+        /// receiver has been dropped.
+        pub(crate) fn send_or_return(&self, value: T) -> Result<(), T> {
+            let mut slot = Some(value);
+            loop {
+                match self.inner.try_send_option(&mut slot) {
+                    Ok(true) => {
+                        self.sleepers.value_sent();
+                        return Ok(());
+                    }
+                    // Another thread holds the channel's lock.
+                    Ok(false) => std::hint::spin_loop(),
+                    Err(_) => return Err(slot.take().expect("kanal keeps the value on failure")),
+                }
+            }
+        }
+
         /// Whether every receiver has been dropped, so that a send would
         /// fail.
         pub fn is_closed(&self) -> bool {
@@ -562,6 +579,12 @@ mod backend {
         /// use [`Self::send_cancellable`].
         pub fn send(&self, value: T) -> Result<(), SendError> {
             self.inner.send(value).map_err(|_| SendError)
+        }
+
+        /// `send` on an unbounded channel, giving the value back if every
+        /// receiver has been dropped.
+        pub(crate) fn send_or_return(&self, value: T) -> Result<(), T> {
+            self.inner.send(value).map_err(|error| error.into_inner())
         }
 
         /// Whether every receiver has been dropped, so that a send would

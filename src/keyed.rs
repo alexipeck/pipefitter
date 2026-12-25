@@ -362,16 +362,17 @@ impl Router {
         (self.hash)(message)
     }
 
-    /// Sends `message` to the worker that owns `partition`'s bucket.
-    pub(crate) fn deliver(&self, partition: u64, message: Message) -> Result<(), ()> {
+    /// Sends `message` to the worker that owns `partition`'s bucket. Gives it
+    /// back if the link has closed.
+    pub(crate) fn deliver(&self, partition: u64, message: Message) -> Result<(), Message> {
         let table = self.table.read();
         if table.closed {
-            return Err(());
+            return Err(message);
         }
         let slot = table.buckets[bucket_of(partition) as usize] as usize;
         match table.slots.get(slot).and_then(Option::as_ref) {
-            Some(slot) => slot.queue.send(message).map_err(|_| ()),
-            None => Err(()),
+            Some(slot) => slot.queue.send_or_return(message),
+            None => Err(message),
         }
     }
 
@@ -631,7 +632,7 @@ mod tests {
         for round in 0..3 {
             for key in 0..10_000u64 {
                 let _ = round;
-                router.deliver(key, Message::new(key)).unwrap();
+                assert!(router.deliver(key, Message::new(key)).is_ok());
             }
         }
         let mut owner: HashMap<u64, usize> = HashMap::new();
