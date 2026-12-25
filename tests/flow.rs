@@ -456,16 +456,21 @@ fn shutdown_while_shrinking(flow_scaling: bool) {
         let workers = || piper.get_telemetry().nodes[0].active_threads;
         let sender = piper.sender();
         let receiver = piper.receiver();
-        let items = 1_500;
-        for item in 0..items {
-            sender.send(item).unwrap();
-        }
+        // Batches until the node has grown: one is not always enough for the
+        // default scaler, which adds workers to a node that is no anchor
+        // with some patience.
         let mut peak = 0;
-        for _ in 0..items {
-            receiver.recv_timeout(Duration::from_secs(30)).unwrap();
-            peak = peak.max(workers());
+        let since = Instant::now();
+        while peak < 2 {
+            assert!(since.elapsed() < Duration::from_secs(20), "round {round}: the node never grew");
+            for item in 0..1_500 {
+                sender.send(item).unwrap();
+            }
+            for _ in 0..1_500 {
+                receiver.recv_timeout(Duration::from_secs(30)).unwrap();
+                peak = peak.max(workers());
+            }
         }
-        assert!(peak >= 2, "round {round}: the node never grew");
         // Idle now: the node hands workers back after its hold. Shut down as
         // soon as the first is seen to have gone, and on every other round a
         // little into it.

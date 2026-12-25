@@ -40,7 +40,7 @@ pub fn attempts() -> usize {
 /// Writes to the real standard error, past the test runner, which shows
 /// nothing of a test that passes in the end. A test that needs its second
 /// attempt every time should be seen.
-fn say(message: &str) {
+pub fn say(message: &str) {
     use std::io::Write;
     let _ = writeln!(std::io::stderr(), "{message}");
 }
