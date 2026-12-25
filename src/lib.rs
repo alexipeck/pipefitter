@@ -6112,8 +6112,8 @@ struct WorkerStats {
     cpu_nanos: AtomicU64,
     cpu_items: AtomicU64,
     /// One run of items measured on both clocks since the last collection:
-    /// nanoseconds per item the worker was off the processors while working
-    /// on them, plus one (zero means no sample).
+    /// how long per item the worker was off the processors while working on
+    /// them, and why ([`cputime::OffCpu`], packed; zero means no sample).
     off_cpu_sample: AtomicU64,
     processed_items: AtomicU64,
     /// Items the worker finished in the supervisor's last sample. Written and
@@ -6243,7 +6243,7 @@ struct NodeControl {
     last_sample_process_nanos: u64,
     /// This sample's per-worker measurements of time off the processors per
     /// item, in nanoseconds.
-    off_cpu_samples: Vec<u64>,
+    off_cpu_samples: Vec<cputime::OffCpu>,
     /// Time the node's workers were occupied (not waiting for input, not held
     /// up by a full output link) and the items they finished, both as
     /// sums that fade as items are finished. Their ratio is the time a worker
@@ -9244,6 +9244,7 @@ where
     let mut memory_gate = track_resources
         .then(|| resources::MemoryGate::new(stages.len(), resources.budgets.len()));
     let mut host = HostMemory::default();
+    let mut spare = cputime::Spare::default();
     let mut first_event: Option<WorkerEvent<E>> = None;
     let mut epoch_released = vec![false; stages.len()];
     let mut marker_released = false;
@@ -9539,6 +9540,7 @@ where
                     sample_elapsed,
                     fair_share,
                     source_held.swap(0, Ordering::Relaxed),
+                    spare.sample(),
                 );
                 snapshot.write().processor_budget_factor = flow_state.push_level();
             }
@@ -10340,7 +10342,7 @@ struct WorkTiming<'a> {
     cpu_items: u64,
     /// Thread processor time at the start of the current run, when this run
     /// is the one being measured on both clocks.
-    sample_start: Option<u64>,
+    sample_start: Option<(u64, Option<u64>)>,
     /// Whether sends into the node's output can be held up by a full link.
     output_can_block: bool,
     /// Whether the worker can be held up on budgets and pools.
@@ -10419,13 +10421,19 @@ impl<'a> WorkTiming<'a> {
         } else {
             nanos
         };
-        if let Some(start) = self.sample_start.take()
-            && let Some(cpu) = cputime::thread_nanos() {
-                let off_cpu = nanos.saturating_sub(cpu.saturating_sub(start)) / self.items;
-                self.stats
-                    .off_cpu_sample
-                    .store(off_cpu.saturating_add(1), Ordering::Relaxed);
-            }
+        if let Some((start, waits)) = self.sample_start.take()
+            && let Some(cpu) = cputime::thread_nanos()
+        {
+            let off = cputime::OffCpu {
+                nanos: nanos.saturating_sub(cpu.saturating_sub(start)) / self.items,
+                why: match (waits, cputime::thread_waits()) {
+                    (Some(before), Some(after)) if after == before => cputime::Off::Pushed,
+                    (Some(_), Some(_)) => cputime::Off::Waited,
+                    _ => cputime::Off::Unknown,
+                },
+            };
+            self.stats.off_cpu_sample.store(off.pack(), Ordering::Relaxed);
+        }
         self.stats.process_nanos.fetch_add(nanos, Ordering::Relaxed);
         self.stats
             .processed_items
@@ -10463,8 +10471,11 @@ impl<'a> WorkTiming<'a> {
             self.cpu_mark = cpu;
             self.cpu_items = 0;
             // A run starts where this is called from, so it can be the one
-            // measured on both clocks.
-            self.sample_start = Some(cpu);
+            // measured on both clocks. Not while a measurement waits to be
+            // collected: after a long item the short one behind it would
+            // take its place, and long items would hardly ever be seen.
+            self.sample_start = (self.stats.off_cpu_sample.load(Ordering::Relaxed) == 0)
+                .then(|| (cpu, cputime::thread_waits()));
         }
     }
 
@@ -11555,9 +11566,8 @@ fn collect_node_samples<E>(
         controls[node_index].off_cpu_samples.clear();
         for worker_id in worker_ids {
             let stats = &workers[*worker_id].stats;
-            match stats.off_cpu_sample.swap(0, Ordering::Relaxed) {
-                0 => {}
-                sampled => controls[node_index].off_cpu_samples.push(sampled - 1),
+            if let Some(off) = cputime::OffCpu::unpack(stats.off_cpu_sample.swap(0, Ordering::Relaxed)) {
+                controls[node_index].off_cpu_samples.push(off);
             }
             let taken = take_worker_sample(stats, &mut controls[node_index].times);
             sample.process_nanos += taken.process_nanos;
@@ -11854,6 +11864,7 @@ fn update_flow_targets(
     sample_elapsed: Duration,
     fair_share: bool,
     source_held_nanos: u64,
+    spare: bool,
 ) {
     for (node, control) in controls.iter().enumerate() {
         state.observe_node(
@@ -11868,7 +11879,7 @@ fn update_flow_targets(
             },
             now,
         );
-        state.observe_off_cpu(node, &control.off_cpu_samples);
+        state.observe_off_cpu(node, &control.off_cpu_samples, spare);
     }
     for (link, control) in links.iter().enumerate() {
         let produced_from: u64 = topology
@@ -13073,7 +13084,7 @@ mod tests {
             collect_node_samples(&workers, &active, &links, &nodes, &mut controls, elapsed);
             let now = Instant::now();
             update_flow_targets(
-                &topology, &mut state, &links, &active, &mut controls, 8.0, 64, now, None, elapsed, true, 0,
+                &topology, &mut state, &links, &active, &mut controls, 8.0, 64, now, None, elapsed, true, 0, false,
             );
             let measured = state.steady_service_secs(0);
             assert!(measured == 0.0 || (measured - 0.005).abs() < 1e-9, "sample {sample}: {measured}");

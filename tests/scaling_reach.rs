@@ -207,6 +207,62 @@ fn flow_scaling_grows_a_stage_with_long_items() {
     });
 }
 
+/// One item in five waits a hundred milliseconds and the rest take next to
+/// nothing, as with a cache in front of something slow. At 1,000 items a
+/// second that keeps twenty workers waiting. Planned as a stage that computes,
+/// which the few that wait were once left out to find, it got a worker more
+/// now and then while the queue grew.
+#[test]
+fn a_stage_of_which_few_items_wait_keeps_up() {
+    support::load_sensitive("a stage of which few items wait keeps up", || {
+        let mut builder = PipelineGraphBuilder::<u64, String>::new();
+        builder.flow_scaling();
+        let input = builder.input();
+        let node = inline_node(
+            "cached",
+            || -> Res<()> { Ok(()) },
+            |_: &mut (), x: u64, ctx: &mut NodeContext<u64, String>| {
+                // At random, so that no worker and no sample gets only the one kind.
+                if (x.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) % 5 == 0 {
+                    thread::sleep(Duration::from_millis(100));
+                } else {
+                    let since = Instant::now();
+                    while since.elapsed() < Duration::from_micros(100) {
+                        std::hint::spin_loop();
+                    }
+                }
+                ctx.emit(x);
+                Ok(())
+            },
+        )
+        .into_node_spec();
+        let out = builder.add_node(input, node);
+        let piper = Piper::start(config(), builder.finish(out)).unwrap();
+        let (sender, receiver) = (piper.sender(), piper.receiver());
+        let reader = thread::spawn(move || while receiver.recv().is_ok() {});
+        let since = Instant::now();
+        let (mut sent, mut most, mut queued) = (0, 0, usize::MAX);
+        while since.elapsed() < Duration::from_secs(3) {
+            while sent < since.elapsed().as_millis() as u64 {
+                sender.send(sent).unwrap();
+                sent += 1;
+            }
+            let telemetry = piper.get_telemetry();
+            most = most.max(telemetry.node("cached").unwrap().active_threads);
+            if since.elapsed() > Duration::from_millis(1_500) {
+                queued = queued.min(telemetry.links[0].len);
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        piper.abort();
+        reader.join().unwrap();
+        piper.join().map_err(|error| error.to_string())?;
+        support::expect(most >= 20 && queued <= 100, || {
+            format!("at most {most} workers, never fewer than {queued} items queued")
+        })
+    });
+}
+
 /// The time an item takes is that of the work alone: not of the wait for the
 /// next item, nor of the wait for room in the output.
 #[test]

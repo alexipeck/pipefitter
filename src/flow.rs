@@ -21,6 +21,7 @@
 //! uses. The model follows DS2 (Kalavri et al., OSDI 2018); the shared budget
 //! and the backward pass are additions.
 
+use crate::cputime::{Off, OffCpu};
 use std::time::{Duration, Instant};
 
 /// Who produces and consumes each link, and an order of the nodes in which
@@ -332,12 +333,14 @@ const STEADY_KEEP: f64 = 0.7;
 /// judged step at a time: sleeping on I/O and queueing for a lock look the
 /// same until more workers have been tried.
 const WAITING_SHARE: f64 = 0.15;
-/// Per-run measurements of time off the processors kept per node, and the
-/// share of the highest ones left out of the average. A worker pushed off a
-/// processor by a crowded machine shows up as a few very long runs, which is
-/// what the trim removes; waiting that belongs to the work shows up in most
-/// runs.
-const OFF_CPU_WINDOW: usize = 32;
+/// Per-run measurements of time off the processors kept per node. Of those
+/// that do not say why the worker was off its processor, this share of the
+/// highest is left out of the average. A worker pushed off a processor by a
+/// crowded machine shows up as a few very long runs, which is what the trim
+/// removes; waiting that belongs to the work shows up in most runs. Where a
+/// run is known to have waited it counts in full, so a stage of which one
+/// item in ten waits long is planned for that wait.
+const OFF_CPU_WINDOW: usize = 64;
 const OFF_CPU_TRIM: f64 = 0.25;
 /// An added worker must bring at least this share of what one more worker
 /// would bring if the node scaled perfectly. Low on purpose: three workers on
@@ -355,6 +358,9 @@ const STEP_NOISE: f64 = 0.03;
 /// A step whose effect is within this many deviations of what it has to
 /// bring is measured further.
 const STEP_SURE: f64 = 3.0;
+/// The same for the part of the noise that comes from items taking unequal
+/// times ([`State::scatter`]), which is itself a rough figure.
+const SCATTER_SURE: f64 = 2.0;
 /// But no longer than this: then it is taken as measured.
 const STEP_LONGEST: Duration = Duration::from_secs(2);
 /// Share of the sums behind [`Steady::settled_secs`] kept over a sample:
@@ -551,6 +557,8 @@ struct Probe {
     base_workers: usize,
     /// Seconds a worker was taken up per item before the add.
     base_service: f64,
+    /// Items that was measured over.
+    base_items: f64,
     started: Instant,
 }
 
@@ -572,6 +580,8 @@ struct Check {
     /// Worker count and items per second the node could do when suspected.
     from_workers: usize,
     from_capacity: f64,
+    /// Items that was measured over.
+    from_items: f64,
     /// Count to step down to for the comparison.
     step_to: usize,
     started: Instant,
@@ -630,17 +640,20 @@ impl Steady {
         self.items = self.items * keep + items as f64;
     }
 
-    /// The best figure for the seconds a worker is taken up per item, and
-    /// how far an effect judged by it is off by chance.
-    fn measured(&self) -> (f64, f64) {
+    /// The best figure for the seconds a worker is taken up per item.
+    fn measured(&self) -> Measured {
         // Samples in which a node of long items finishes a few say as little
         // as the rounds they make up.
         let samples = self.settled_samples.min(self.settled_rounds * f64::from(PROBE_SAMPLES));
         let over = samples / f64::from(PROBE_SAMPLES);
         if over > 1.0 && self.settled_items > 0.0 && self.settled_busy_secs > 0.0 {
-            (self.settled_busy_secs / self.settled_items, STEP_NOISE / over.sqrt())
+            Measured {
+                service_secs: self.settled_busy_secs / self.settled_items,
+                noise: STEP_NOISE / over.sqrt(),
+                items: self.settled_items,
+            }
         } else {
-            (self.service_secs(), STEP_NOISE)
+            Measured { service_secs: self.service_secs(), noise: STEP_NOISE, items: self.items }
         }
     }
 
@@ -656,6 +669,26 @@ impl Steady {
     }
 }
 
+/// A time per item and what it rests on.
+#[derive(Clone, Copy, Debug)]
+struct Measured {
+    service_secs: f64,
+    /// How far an effect judged by it is off by chance ([`STEP_NOISE`]).
+    noise: f64,
+    /// Items it was taken over.
+    items: f64,
+}
+
+/// How far a comparison of two measured times is off by chance: once and
+/// taken as often as it takes to be sure.
+fn chance(after: Measured, items_before: f64, scatter: f64) -> (f64, f64) {
+    let uneven = scatter * (1.0 / after.items.max(1.0) + 1.0 / items_before.max(1.0)).sqrt();
+    (
+        after.noise.hypot(uneven),
+        (STEP_SURE * after.noise).hypot(SCATTER_SURE * uneven),
+    )
+}
+
 #[derive(Clone, Debug)]
 struct NodeState {
     cpu_secs: f64,
@@ -663,8 +696,9 @@ struct NodeState {
     /// it (sleeping, blocked on I/O or a lock), as far as that belongs to the
     /// node's work and not to a crowded machine. `None` until measured.
     off_cpu_secs: Option<f64>,
-    /// The last per-run measurements behind `off_cpu_secs`, in seconds.
-    off_cpu_window: std::collections::VecDeque<f64>,
+    /// The last per-run measurements behind `off_cpu_secs`, in seconds, and
+    /// whether each is known to be the work's own.
+    off_cpu_window: std::collections::VecDeque<(f64, bool)>,
     probe: Option<Probe>,
     steady: Steady,
     ceiling: Option<Ceiling>,
@@ -913,22 +947,30 @@ impl State {
     }
 
     /// Takes this tick's per-run measurements of a node's time off the
-    /// processors per item, in nanoseconds.
-    pub(crate) fn observe_off_cpu(&mut self, node: usize, samples_nanos: &[u64]) {
-        if samples_nanos.is_empty() {
+    /// processors per item. `spare` says that the machine had processors
+    /// idle, so that nothing was pushed off one.
+    pub(crate) fn observe_off_cpu(&mut self, node: usize, samples: &[OffCpu], spare: bool) {
+        if samples.is_empty() {
             return;
         }
         let state = &mut self.nodes[node];
-        for sample in samples_nanos.iter().rev().take(OFF_CPU_WINDOW).rev() {
+        for sample in samples.iter().rev().take(OFF_CPU_WINDOW).rev() {
             if state.off_cpu_window.len() == OFF_CPU_WINDOW {
                 state.off_cpu_window.pop_front();
             }
-            state.off_cpu_window.push_back(*sample as f64 / 1e9);
+            let secs = sample.nanos as f64 / 1e9;
+            state.off_cpu_window.push_back(match sample.why {
+                Off::Waited => (secs, true),
+                Off::Pushed => (0.0, true),
+                Off::Unknown => (secs, spare),
+            });
         }
-        let mut sorted: Vec<f64> = state.off_cpu_window.iter().copied().collect();
-        sorted.sort_by(f64::total_cmp);
-        let kept = ((sorted.len() as f64 * (1.0 - OFF_CPU_TRIM)).ceil() as usize).max(1);
-        state.off_cpu_secs = Some(sorted[..kept].iter().sum::<f64>() / kept as f64);
+        let known = |known: bool| state.off_cpu_window.iter().filter(move |run| run.1 == known).map(|run| run.0);
+        let mut unknown: Vec<f64> = known(false).collect();
+        unknown.sort_by(f64::total_cmp);
+        let kept = (unknown.len() as f64 * (1.0 - OFF_CPU_TRIM)).ceil() as usize;
+        let sum = known(true).chain(unknown[..kept].iter().copied()).sum::<f64>();
+        state.off_cpu_secs = Some(sum / (known(true).count() + kept) as f64);
     }
 
     pub(crate) fn observe_node(
@@ -960,6 +1002,7 @@ impl State {
         }
         let steady = state.steady.is_enough(PROBE_SAMPLES);
         let service_secs = state.steady.service_secs();
+        let items = state.steady.items;
 
         // Check a suspected ceiling once the node has stepped down.
         if let Some(Ceiling {
@@ -967,12 +1010,17 @@ impl State {
         }) = state.ceiling
         {
             let stepped_down = sample.workers <= check.step_to && sample.workers > 0;
-            if stepped_down && state.steady.is_enough(CHECK_SAMPLES) {
-                let capacity = sample.workers as f64 / service_secs;
-                let removed =
-                    (check.from_workers - sample.workers) as f64 / check.from_workers as f64;
-                // Halfway between "no slower" and "slower in proportion".
-                if capacity < check.from_capacity * (1.0 - removed / 2.0) {
+            let left = sample.workers as f64 / check.from_workers as f64;
+            // Halfway between "no slower" and "slower in proportion".
+            let slower = (1.0 + left) / 2.0;
+            let measured = state.steady.measured();
+            let kept = sample.workers as f64 / measured.service_secs / check.from_capacity;
+            let (_, sure) = chance(measured, check.from_items, Self::scatter(state));
+            if stepped_down
+                && state.steady.is_enough(CHECK_SAMPLES)
+                && ((kept - slower).abs() >= sure || now.duration_since(check.started) >= STEP_LONGEST)
+            {
+                if kept < slower {
                     state.ceiling = None;
                     state.ceiling_hold = CEILING_FIRST_HOLD;
                 } else if let Some(ceiling) = state.ceiling.as_mut() {
@@ -1008,6 +1056,7 @@ impl State {
                     check: Some(Check {
                         from_workers: sample.workers,
                         from_capacity: capacity,
+                        from_items: items,
                         step_to: sample.workers.saturating_sub(step).max(workers),
                         started: now,
                     }),
@@ -1037,13 +1086,14 @@ impl State {
             state.probe = None;
             return;
         }
-        let (service_secs, noise) = state.steady.measured();
+        let measured = state.steady.measured();
+        let service_secs = measured.service_secs;
         let capacity = sample.workers as f64 / service_secs;
         let gain = capacity / (probe.base_workers as f64 / probe.base_service);
         let added = (sample.workers - probe.base_workers) as f64;
         let needed = 1.0 + PROBE_MIN_GAIN * added / probe.base_workers as f64;
-        let sure = (gain - needed).abs() >= STEP_SURE * noise;
-        if !sure && now.duration_since(probe.started) < STEP_LONGEST {
+        let (noise, sure) = chance(measured, probe.base_items, Self::scatter(state));
+        if (gain - needed).abs() < sure && now.duration_since(probe.started) < STEP_LONGEST {
             return;
         }
         state.probe = None;
@@ -1060,6 +1110,7 @@ impl State {
                 check: Some(Check {
                     from_workers: sample.workers,
                     from_capacity: capacity,
+                    from_items: measured.items,
                     step_to: sample.workers.saturating_sub(step).max(workers),
                     started: now,
                 }),
@@ -1082,14 +1133,30 @@ impl State {
         if state.probe.is_none() && before > 0 && service_secs > 0.0 {
             // What the node did at this count, if it was measured there for
             // a while; `service_secs` holds the last few samples.
-            let (settled, noise) = state.steady.measured();
-            let known = state.steady.workers == before && noise < STEP_NOISE && settled > 0.0;
+            let settled = state.steady.measured();
+            let known = state.steady.workers == before && settled.noise < STEP_NOISE;
             state.probe = Some(Probe {
                 base_workers: before,
-                base_service: if known { settled } else { service_secs },
+                base_service: if known { settled.service_secs } else { service_secs },
+                base_items: settled.items,
                 started: now,
             });
         }
+    }
+
+    /// How unequal the times are that the node's items take: their standard
+    /// deviation over their mean, from the runs measured on both clocks.
+    /// Where one item in five waits a hundred times as long as the rest
+    /// compute it is 2, and a dozen items say nothing about the node's rate.
+    fn scatter(state: &NodeState) -> f64 {
+        let runs = state.off_cpu_window.len() as f64;
+        if runs < 2.0 {
+            return 0.0;
+        }
+        let mean = state.off_cpu_window.iter().map(|run| run.0).sum::<f64>() / runs;
+        let square = state.off_cpu_window.iter().map(|run| (run.0 - mean).powi(2)).sum::<f64>() / runs;
+        let time = mean + state.cpu_secs;
+        if time > 0.0 { square.sqrt() / time } else { 0.0 }
     }
 
     fn waiting(state: &NodeState) -> bool {
@@ -1169,6 +1236,11 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A run off the processors for so long, with no word on why.
+    fn unknown(nanos: u64) -> OffCpu {
+        OffCpu { nanos, why: Off::Unknown }
+    }
 
     fn chain(count: usize) -> Topology {
         let nodes: Vec<(usize, Vec<usize>)> = (0..count).map(|i| (i, vec![i + 1])).collect();
@@ -1467,7 +1539,7 @@ mod tests {
         state.workers_added(0, 1, 1e-3, at);
         for _ in 0..PROBE_SAMPLES + 1 {
             at += Duration::from_millis(10);
-            state.observe_off_cpu(0, &[(service_micros * 0.99e3) as u64]);
+            state.observe_off_cpu(0, &[unknown((service_micros * 0.99e3) as u64)], false);
             state.observe_node(0, steady(40, service_micros), at);
         }
         state
@@ -1478,7 +1550,7 @@ mod tests {
     fn run_steady(state: &mut State, at: &mut Instant, workers: usize, service_micros: f64, samples: u32) {
         for _ in 0..samples {
             *at += Duration::from_millis(10);
-            state.observe_off_cpu(0, &[(service_micros * 0.99e3) as u64]);
+            state.observe_off_cpu(0, &[unknown((service_micros * 0.99e3) as u64)], false);
             let mut sample = steady(workers, service_micros);
             sample.cpu_nanos = (service_micros * 10.0 * sample.cpu_items as f64) as u64;
             state.observe_node(0, sample, *at);
@@ -1493,7 +1565,7 @@ mod tests {
         let mut feed = |state: &mut State, samples: usize| {
             for _ in 0..samples {
                 at += Duration::from_millis(10);
-                state.observe_off_cpu(0, &[990_000]);
+                state.observe_off_cpu(0, &[unknown(990_000)], false);
                 let sample = NodeSampleInput { items: 40, busy_secs: 5.12, ..steady(512, 0.0) };
                 state.observe_node(0, sample, at);
                 state.at_target(0);
@@ -1533,7 +1605,7 @@ mod tests {
             seed ^= seed << 17;
             let off = (seed % 2_001) as f64 / 10_000.0 - 0.1;
             *at += Duration::from_millis(10);
-            state.observe_off_cpu(0, &[2_000_000]);
+            state.observe_off_cpu(0, &[unknown(2_000_000)], false);
             let sample = NodeSampleInput {
                 items: (workers.min(places) as f64 * 5.0 * (1.0 + off)).round() as u64,
                 busy_secs: workers as f64 * 0.01,
@@ -1733,7 +1805,7 @@ mod tests {
         let mut at = Instant::now();
         for _ in 0..PROBE_SAMPLES + 1 {
             at += Duration::from_millis(10);
-            state.observe_off_cpu(0, &[990_000]);
+            state.observe_off_cpu(0, &[unknown(990_000)], false);
             state.observe_node(0, steady(40, 1_000.0), at);
         }
         assert!(!state.trusted(0));
@@ -1750,7 +1822,7 @@ mod tests {
             at += Duration::from_millis(10);
             state.observe_node(0, sample, at);
             // Nearly all of an item's time is spent off the processors.
-            state.observe_off_cpu(0, &[(sample.busy_secs / sample.items as f64 * 0.9e9) as u64]);
+            state.observe_off_cpu(0, &[unknown((sample.busy_secs / sample.items as f64 * 0.9e9) as u64)], false);
         };
         let mut state = State::new(1, 2);
         for _ in 0..10 {
@@ -1788,7 +1860,7 @@ mod tests {
         for _ in 0..10 {
             at += Duration::from_millis(10);
             state.observe_node(0, measured(100.0, 100.0), at);
-            state.observe_off_cpu(0, &[500]);
+            state.observe_off_cpu(0, &[unknown(500)], false);
         }
         state.workers_added(0, 1, 100e-6, at);
         // More workers than cores for a moment: twice as long on the clock.
@@ -1797,7 +1869,7 @@ mod tests {
         for tick in 0..10 {
             at += Duration::from_millis(10);
             state.observe_node(0, crowded, at);
-            state.observe_off_cpu(0, &[if tick == 3 { 4_000_000 } else { 500 }]);
+            state.observe_off_cpu(0, &[unknown(if tick == 3 { 4_000_000 } else { 500 })], false);
         }
         assert_eq!(state.ceiling(0), None);
     }
@@ -1915,10 +1987,31 @@ mod tests {
         for tick in 0..20u64 {
             state.observe_node(0, measured(200.0, 100.0), start);
             let off_cpu = if tick % 10 == 0 { 5_000_000 } else { 1_000 };
-            state.observe_off_cpu(0, &[off_cpu]);
+            state.observe_off_cpu(0, &[unknown(off_cpu)], false);
         }
         let planned = state.planning_service_secs(0, 200e-6);
         assert!(planned < 105e-6, "{planned}");
+    }
+
+    #[test]
+    fn a_stage_of_which_few_items_wait_is_planned_for_the_wait() {
+        // One item in ten waits 100 ms, the rest compute 1 ms: 11 ms an item.
+        let planned = |why: Off, spare: bool| {
+            let mut state = State::new(1, 2);
+            let start = Instant::now();
+            for tick in 0..60u64 {
+                state.observe_node(0, measured(11_000.0, 1_000.0), start);
+                let nanos = if tick % 10 == 0 { 100_000_000 } else { 1_000 };
+                state.observe_off_cpu(0, &[OffCpu { nanos, why }], spare);
+            }
+            state.planning_service_secs(0, 11e-3)
+        };
+        assert!(planned(Off::Waited, false) > 10e-3);
+        // Where it is not known why, a machine with idle processors says it.
+        assert!(planned(Off::Unknown, true) > 10e-3);
+        // The same times lost to other threads are not the stage's.
+        assert!(planned(Off::Pushed, false) < 1.1e-3);
+        assert!(planned(Off::Unknown, false) < 1.1e-3);
     }
 
     #[test]
@@ -1928,7 +2021,7 @@ mod tests {
         // Sleeps 600 µs per item, 6 µs of processor time.
         for _ in 0..20 {
             state.observe_node(0, measured(606.0, 6.0), start);
-            state.observe_off_cpu(0, &[600_000, 598_000, 603_000]);
+            state.observe_off_cpu(0, &[unknown(600_000), unknown(598_000), unknown(603_000)], false);
         }
         let planned = state.planning_service_secs(0, 606e-6);
         assert!((planned - 606e-6).abs() < 5e-6, "{planned}");
