@@ -38,16 +38,19 @@ epoch-data = []
 # Device nodes: run a submit/poll device (a GPU) as a stage; see src/device.rs.
 device = []
 
+# The oldest versions that work, so that a project with an older lock file can
+# use Piper; CI builds with exactly these. crossbeam-channel before 0.5.15 can
+# free memory twice.
 [dependencies]
 feeder = { git = "https://github.com/alexipeck/feeder.git", rev = "849f7ac", optional = true }
 kanal = { version = "0.1.1", optional = true }
-crossbeam-channel = { version = "0.5.17", optional = true }
+crossbeam-channel = { version = "0.5.15", optional = true }
 parking_lot = "0.13"
 piper-macros = { path = "piper-macros", version = "=0.1.0" }
-serde = { version = "1.0.230", features = ["derive"] }
+serde = { version = "1.0.190", features = ["derive"] }
 # float_roundtrip: a saved profile reads back to exactly the figures written.
-serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
-thiserror = "2.0.21"
+serde_json = { version = "1.0.59", features = ["float_roundtrip"] }
+thiserror = "2"
 
 [[example]]
 name = "fork_join_feeder"
@@ -62,11 +65,11 @@ name = "feeder_bench"
 required-features = ["feeder"]
 
 [dev-dependencies]
-anyhow = "1.0.105"
-rand = "0.10.5"
+anyhow = "1"
+rand = "0.10"
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = "0.2.191" # what parking_lot 0.13 asks for
 
 [[example]]
 name = "epoch_data_bench"

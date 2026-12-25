@@ -78,6 +78,20 @@ jobs:
       - run: cargo check --all-targets --features feeder,error-policy,control,epoch-data,device
       - run: cargo check --all-targets --no-default-features --features channel-kanal,error-policy,control,epoch-data,device
 
+  oldest-dependencies:
+    name: works with the oldest dependencies allowed
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Only nightly's cargo can choose the versions; stable builds with them.
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo +nightly update -Z direct-minimal-versions
+      - run: cargo +stable test --locked --features feeder,error-policy,control,epoch-data,device --lib --test runtime --test describe --test describe_macro --test profile
+      - run: cargo +stable check --locked --all-targets --no-default-features --features channel-kanal,error-policy,control,epoch-data,device
+
   lint:
     timeout-minutes: 20
     runs-on: ubuntu-latest
