@@ -1,3 +1,6 @@
+//! The procedural macro behind `piper::describe!`. Use it through that crate;
+//! nothing here is meant to be used by itself.
+
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
