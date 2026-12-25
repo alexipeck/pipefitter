@@ -289,6 +289,55 @@ fn a_long_item_does_not_hold_up_the_rest_while_a_node_shrinks() {
     });
 }
 
+/// The same where a limit takes the workers away: the one that stays is not
+/// the one in the long item.
+#[cfg(feature = "control")]
+#[test]
+fn a_limit_leaves_a_worker_that_is_free() {
+    const LONG: u64 = u64::MAX;
+    support::load_sensitive("a limit leaves a worker that is free", || {
+        for _ in 0..4 {
+            let in_long = Arc::new(AtomicBool::new(false));
+            let done = Arc::new(AtomicU64::new(0));
+            let (in_long_too, done_too) = (Arc::clone(&in_long), Arc::clone(&done));
+            let mut builder = PipelineGraphBuilder::<u64, String>::new();
+            builder.flow_scaling();
+            let input = builder.input();
+            let node = inline_node(
+                "work",
+                || -> Res<()> { Ok(()) },
+                move |_: &mut (), x: u64, _: &mut NodeContext<u64, String>| {
+                    in_long_too.fetch_or(x == LONG, Ordering::Relaxed);
+                    thread::sleep(Duration::from_millis(if x == LONG { 2_000 } else { 1 }));
+                    done_too.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+            )
+            .into_node_spec();
+            let output = builder.add_node(input, node);
+            let piper = Piper::start(config(), builder.finish(output)).unwrap();
+            piper.control().set_worker_limits("work", 8, 8).unwrap();
+            let sender = piper.sender();
+            support::expect(reaches(&piper, "work", 8).is_ok(), || "never had 8 workers".into())?;
+            sender.send(LONG).unwrap();
+            (0..20_000).for_each(|x| sender.send(x).unwrap());
+            while !in_long.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            thread::sleep(Duration::from_millis(150));
+            piper.control().set_worker_limits("work", 1, 1).unwrap();
+            thread::sleep(Duration::from_millis(250));
+            let before = done.load(Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(500));
+            let finished = done.load(Ordering::Relaxed) - before;
+            piper.abort();
+            let _ = piper.join();
+            support::expect(finished > 0, || "nothing was done until the long item was".into())?;
+        }
+        Ok(())
+    });
+}
+
 #[cfg(feature = "feeder")]
 #[test]
 fn an_anchor_grows_behind_a_feeder_link() {

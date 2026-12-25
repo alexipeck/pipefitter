@@ -33,7 +33,7 @@ Fixed, scaling:
 - Items that take longer than a sample were measured short, so flow scaling added workers late or took them away with work still queued. Waits for input and for room in the output no longer count as time per item.
 - Flow scaling judged a step up by a time per item that still held samples from before it. With many workers and few items finished in a sample (most of them queueing for a lock), a step that brought nothing could pass, and the node grew to the worker cap and stayed there. A step is now judged on what was measured since it.
 - The step was also judged by a sample whose time was not counted yet but whose items were, and by a difference that chance alone can make. A node at its limit then crept up by a little at each try. A step is now measured until its effect is beyond what chance does, up to two seconds.
-- Flow scaling planned a stage of which fewer than one item in four waits (a cache in front of something slow) as one that only computes, and gave it far too few workers. The longest waits were left out, as those of workers pushed off a processor by other programs. On Linux the two are now told apart by how often a thread gave its processor up. On macOS all waits count while the machine has idle processors; on other systems, and on a full Mac, the longest quarter is still left out.
+- Flow scaling planned a stage of which fewer than one item in four waits (a cache in front of something slow) as one that only computes, and gave it far too few workers. The longest waits were left out, as those of workers pushed off a processor by other programs. On Linux the two are now told apart by how often a thread gave its processor up and how long it queued for one. On macOS all waits count while the machine has idle processors; on other systems, and on a full Mac, the longest quarter is still left out.
 - What a producer sent from inside a long item was not counted until the item was done, so flow scaling took the node behind it for idle while its queue grew. An outgrown link is now planned from what arrives on it.
 - A node whose items take longer than the scaler had waited stayed at one worker until the first of them was done. After 250 ms with work queued and nothing finished, flow scaling now adds workers.
 - One worker asked to leave in the middle of a long item held up all other scaling in the pipeline until it was done, on every node and not only on its own. The request is now left with the node, idle workers take it first, and the other nodes are scaled meanwhile. Keyed nodes and nodes that merge state still wait for the worker that was named.
@@ -45,6 +45,10 @@ Fixed, scaling:
   - Under flow scaling, a filter that wrote to a link beside an external node was planned as if it sent one output for each input. It could stay at one worker, or the stage after it get dozens it had no use for.
   - Under anchor scaling, a support node with a full input that waited for room behind it was given more and more workers, for its backlog.
   - Under flow scaling, a node that shrank could be left with only the worker that was inside a long item, and its other items waited until that was done.
+  - The same under a worker limit (feature `control`): the worker that stays is now one that is free, and the one in the long item is over the limit until it is done.
+  - Under flow scaling, a node whose items take unequal times could stand at about four workers for two seconds after its start, as its first step was measured on and on against the few items one worker had done.
+  - Under flow scaling on a busy Linux machine, a node that computes and now and then waits for a moment was taken for one that mostly waits, and got up to twice the workers.
+  - `Piper::start` refused 0 and infinity as `target_queue_seconds`, and infinity as `low_queue_seconds`, which work.
 - A worker held up by a full link is seen to be while it waits there. The scalers learned of it when the item ended and took the worker for busy until then.
 - `processor_budget_factor` in the telemetry could be of another sample than the figures beside it.
 - `BacklogLimit::Auto` counted a message at the size it may have and not the size it has, which with batches of 1,024 on 32 cores let 131,072 inputs wait where about 8,192 are meant. It goes by the messages lately sent.
@@ -62,8 +66,8 @@ Fixed, `describe!`:
 
 Changed (breaking):
 - `parking_lot`, which Piper re-exports, moves from 0.12 to 0.13. The other dependencies move to their latest versions.
-- `PiperControl::set_worker_limits` on an external node or a weighted branch returns the new `ControlError::NotScaled`. It used to return `Ok` and do nothing. `ControlError` is not `#[non_exhaustive]`, so a `match` that names every variant needs one more arm.
-- `Piper::start` returns `PiperError::InvalidGraph` for a scaling policy with a figure that cannot work (not a number, negative, a ratio outside its range). It used to run with it. That holds under every scaler, also for `target_queue_seconds` and `underutilized_busy_ratio` under flow scaling, which does not read them.
+- `PiperControl::set_worker_limits` and `clear_worker_limits` on an external node or a weighted branch return the new `ControlError::NotScaled`. They used to return `Ok` and do nothing. `ControlError` is not `#[non_exhaustive]`, so a `match` that names every variant needs one more arm.
+- `Piper::start` returns `PiperError::InvalidGraph` for a scaling policy with a figure that cannot work: one that is not a number or negative, or a ratio outside 0 to 1. It used to run with it. That holds under every scaler, also for `target_queue_seconds` and `underutilized_busy_ratio` under flow scaling, which does not read them.
 - `END_EPOCH_SEQ_BASE`, where the seqs of what `end_epoch` emits start, is 2^48 and no longer 2^63.
 - `run_all` returns `PiperError::InvalidGraph` when an external node's handle has not been taken. It used to hang.
 - `Piper::start` refuses a link that a node writes, that nothing reads and that has a limit (a bound, a byte bound or a budget). The node would have stopped for ever once it was full.

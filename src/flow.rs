@@ -690,14 +690,27 @@ struct Measured {
     items: f64,
 }
 
-/// How far a comparison of two measured times is off by chance: once and
-/// taken as often as it takes to be sure.
-fn chance(after: Measured, items_before: f64, scatter: f64) -> (f64, f64) {
+/// How far a comparison of two measured times is off by chance.
+struct Chance {
+    /// One standard deviation.
+    noise: f64,
+    /// As many as it takes to be sure.
+    sure: f64,
+    /// Measuring on would make it little surer: what is uncertain is mostly
+    /// how unequal the items are, and the time from before rests on no more
+    /// of them than the one from after. A node just started is there at once,
+    /// as its first worker has finished only a few.
+    settled: bool,
+}
+
+fn chance(after: Measured, items_before: f64, scatter: f64) -> Chance {
     let uneven = scatter * (1.0 / after.items.max(1.0) + 1.0 / items_before.max(1.0)).sqrt();
-    (
-        after.noise.hypot(uneven),
-        (STEP_SURE * after.noise).hypot(SCATTER_SURE * uneven),
-    )
+    let (steady, uneven_sure) = (STEP_SURE * after.noise, SCATTER_SURE * uneven);
+    Chance {
+        noise: after.noise.hypot(uneven),
+        sure: steady.hypot(uneven_sure),
+        settled: after.items >= items_before && uneven_sure > steady,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1040,10 +1053,12 @@ impl State {
             let slower = (1.0 + left) / 2.0;
             let measured = state.steady.measured();
             let kept = sample.workers as f64 / measured.service_secs / check.from_capacity;
-            let (_, sure) = chance(measured, check.from_items, Self::scatter(state));
+            let chance = chance(measured, check.from_items, Self::scatter(state));
             if stepped_down
                 && state.steady.is_enough(CHECK_SAMPLES)
-                && ((kept - slower).abs() >= sure || now.duration_since(check.started) >= STEP_LONGEST)
+                && ((kept - slower).abs() >= chance.sure
+                    || chance.settled
+                    || now.duration_since(check.started) >= STEP_LONGEST)
             {
                 if kept < slower {
                     state.ceiling = None;
@@ -1117,8 +1132,10 @@ impl State {
         let gain = capacity / (probe.base_workers as f64 / probe.base_service);
         let added = (sample.workers - probe.base_workers) as f64;
         let needed = 1.0 + PROBE_MIN_GAIN * added / probe.base_workers as f64;
-        let (noise, sure) = chance(measured, probe.base_items, Self::scatter(state));
-        if (gain - needed).abs() < sure && now.duration_since(probe.started) < STEP_LONGEST {
+        let chance = chance(measured, probe.base_items, Self::scatter(state));
+        if (gain - needed).abs() < chance.sure
+            && !chance.settled
+            && now.duration_since(probe.started) < STEP_LONGEST {
             return;
         }
         state.probe = None;
@@ -1126,7 +1143,7 @@ impl State {
             // The workers that would bring what the step brought beyond what
             // chance does: else each try of a ceiling would leave it a little
             // higher.
-            let worth = probe.base_workers as f64 * (gain - 2.0 * noise);
+            let worth = probe.base_workers as f64 * (gain - 2.0 * chance.noise);
             let workers = (worth.round() as usize).clamp(probe.base_workers, sample.workers - 1);
             let step = ((sample.workers as f64 * CHECK_STEP).ceil() as usize).max(1);
             state.ceiling = Some(Ceiling {
@@ -1313,6 +1330,20 @@ mod tests {
         utilization: 1.0,
         min_scale_service_secs: 0.0,
     };
+
+    #[test]
+    fn a_step_from_a_few_items_is_judged_without_waiting_for_more() {
+        let after = |items| Measured { service_secs: 0.01, noise: 0.02, items };
+        // The one worker before the step finished six uneven items: however
+        // many more come after it, six is what is known of the time before.
+        assert!(chance(after(40.0), 6.0, 1.0).settled);
+        // A node known from thousands: more items after the step do help. So
+        // a node at its limit does not get past it by chance.
+        assert!(!chance(after(200.0), 5_000.0, 1.0).settled);
+        // Even items: only the noise of the samples counts, and that falls.
+        assert!(!chance(after(40.0), 6.0, 0.0).settled);
+        assert!(chance(after(40.0), 6.0, 1.0).sure > chance(after(400.0), 600.0, 1.0).sure);
+    }
 
     #[test]
     fn order_follows_the_links() {

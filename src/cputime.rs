@@ -27,7 +27,7 @@ pub(crate) fn thread_nanos() -> Option<u64> {
 /// counted, so a run in which this did not change did not wait, however long
 /// it took. `None` where the platform does not say.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub(crate) fn thread_waits() -> Option<u64> {
+fn thread_waits() -> Option<u64> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: `usage` is a valid rusage for the kernel to fill, and is read
     // only if it did.
@@ -38,8 +38,56 @@ pub(crate) fn thread_waits() -> Option<u64> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub(crate) fn thread_waits() -> Option<u64> {
+fn thread_waits() -> Option<u64> {
     None
+}
+
+/// How long the calling thread has been ready to run and had no processor,
+/// in nanoseconds, the time after each wake included. `None` where the
+/// platform does not say. It opens a file, which takes a few microseconds.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn thread_queued_nanos() -> Option<u64> {
+    use std::io::Read;
+    let mut text = [0; 64];
+    let len = std::fs::File::open("/proc/thread-self/schedstat").ok()?.read(&mut text).ok()?;
+    std::str::from_utf8(&text[..len]).ok()?.split_ascii_whitespace().nth(1)?.parse().ok()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn thread_queued_nanos() -> Option<u64> {
+    None
+}
+
+/// The two counts at the start of a run of items.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Waits {
+    count: Option<u64>,
+    queued_nanos: Option<u64>,
+}
+
+impl Waits {
+    pub(crate) fn now() -> Self {
+        Self { count: thread_waits(), queued_nanos: thread_queued_nanos() }
+    }
+
+    /// Why the thread was off the processors for `off_nanos` over the `items`
+    /// since then. A thread that waited also queues for a processor
+    /// afterwards, on a crowded machine for much longer than it waited: that
+    /// part is not the work's own.
+    pub(crate) fn explain(self, off_nanos: u64, items: u64) -> OffCpu {
+        let (nanos, why) = match (self.count, thread_waits()) {
+            (Some(before), Some(after)) if after == before => (off_nanos, Off::Pushed),
+            (Some(_), Some(_)) => {
+                let queued = match (self.queued_nanos, thread_queued_nanos()) {
+                    (Some(before), Some(after)) => after.saturating_sub(before),
+                    _ => 0,
+                };
+                (off_nanos.saturating_sub(queued), Off::Waited)
+            }
+            _ => (off_nanos, Off::Unknown),
+        };
+        OffCpu { nanos: nanos / items.max(1), why }
+    }
 }
 
 /// What a worker measured of one run of items: how long it was off the
@@ -52,7 +100,8 @@ pub(crate) struct OffCpu {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Off {
-    /// It waited: it gave its processor up at least once.
+    /// It waited: it gave its processor up at least once. Time it queued for
+    /// one is left out where the platform tells it.
     Waited,
     /// It did not: other threads had the processor.
     Pushed,
@@ -168,6 +217,62 @@ mod tests {
         let before = thread_waits().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(1));
         assert!(thread_waits().unwrap() > before);
+    }
+
+    /// Two threads on one processor: the time one of them waits for the other
+    /// is not its own, though it also sleeps.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn queueing_for_a_processor_is_not_the_works_own_wait() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        let pin = || {
+            // SAFETY: the set is a plain bit field that lives through both calls.
+            unsafe {
+                let mut set: libc::cpu_set_t = std::mem::zeroed();
+                let size = std::mem::size_of_val(&set);
+                assert_eq!(libc::sched_getaffinity(0, size, &mut set), 0);
+                let first = (0..libc::CPU_SETSIZE as usize).find(|&cpu| libc::CPU_ISSET(cpu, &set)).unwrap();
+                libc::CPU_ZERO(&mut set);
+                libc::CPU_SET(first, &mut set);
+                assert_eq!(libc::sched_setaffinity(0, size, &set), 0);
+            }
+        };
+        if thread_queued_nanos().is_none() {
+            return;
+        }
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                pin();
+                while !stop.load(Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+            });
+            let (off, slept) = scope
+                .spawn(|| {
+                    pin();
+                    let (started, cpu, waits) = (Instant::now(), thread_nanos().unwrap(), Waits::now());
+                    let mut slept = Duration::ZERO;
+                    for _ in 0..5 {
+                        let before = Instant::now();
+                        std::thread::sleep(Duration::from_millis(1));
+                        slept += before.elapsed();
+                        let used = thread_nanos().unwrap();
+                        while thread_nanos().unwrap() - used < 10_000_000 {}
+                    }
+                    let off = started.elapsed().as_nanos() as u64 - (thread_nanos().unwrap() - cpu);
+                    let explained = waits.explain(off, 1);
+                    assert_eq!(explained.why, Off::Waited);
+                    ((off, explained.nanos), slept)
+                })
+                .join()
+                .unwrap();
+            stop.store(true, Ordering::Relaxed);
+            let (all, own) = off;
+            assert!(own >= 5_000_000, "slept {slept:?}, {own} ns said to be its own");
+            assert!(own < all / 2, "of {all} ns off the processor {own} ns said to be its own");
+        });
     }
 
     #[cfg(target_os = "macos")]

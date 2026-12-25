@@ -934,13 +934,13 @@ pub struct NodeScalePolicy {
     /// link is growing, as long as it runs fewer workers than the scaler wants
     /// for it and neither its output link nor the pipeline's output link is
     /// growing. Default 1.0. Flow scaling does not use it.
-    /// [`Piper::start`] refuses anything but a finite number above 0.
+    /// [`Piper::start`] refuses a negative number and one that is none.
     pub target_queue_seconds: f64,
     /// Anchor scaling: the node counts as under-used while its backlog is at
     /// or below this many seconds and its busy ratio is below
     /// `underutilized_busy_ratio`. Flow scaling: the time in which the node is
     /// sized to work its queue off. Default 0.25. [`Piper::start`] refuses
-    /// anything but a finite number of 0 or above.
+    /// a negative number and one that is none.
     pub low_queue_seconds: f64,
     /// How long the node must stay under-used (anchor scaling), or above its
     /// target worker count (flow scaling), before one worker is retired.
@@ -6395,11 +6395,11 @@ where
     };
     let (target, low, ratio) =
         (policy.target_queue_seconds, policy.low_queue_seconds, policy.underutilized_busy_ratio);
-    if !(target > 0.0 && target.is_finite()) {
-        return reject("target_queue_seconds", target, "a number above 0");
-    }
-    if !(low >= 0.0 && low.is_finite()) {
-        return reject("low_queue_seconds", low, "0 or a number above it");
+    // 0 and infinity work: any backlog is too much, and none is.
+    for (field, value) in [("target_queue_seconds", target), ("low_queue_seconds", low)] {
+        if !(value >= 0.0) {
+            return reject(field, value, "0 or a number above it");
+        }
     }
     if !(0.0..=1.0).contains(&ratio) {
         return reject("underutilized_busy_ratio", ratio, "from 0 to 1");
@@ -9715,8 +9715,6 @@ where
             );
             #[cfg(not(feature = "control"))]
             let forced = None;
-            // Limits are the user's, and hold as soon as they can.
-            let by_limit = forced.is_some();
             let operation = forced.or_else(|| if flow_scaling {
                 choose_flow_operation(
                     &active_by_node,
@@ -9809,13 +9807,14 @@ where
                     idle_first(&mut staying, |id| {
                         workers[id].stats.phase.load(Ordering::Relaxed) == PHASE_WORKING
                     });
-                    if !by_limit {
-                        let service_nanos = controls[node_index].service_time_ewma;
-                        keep_one_free(&mut staying, |id| {
-                            let in_item = workers[id].stats.in_item_nanos.load(Ordering::Relaxed);
-                            is_long_item(in_item, service_nanos)
-                        });
-                    }
+                    // Under a limit too: the one in a long item is over the
+                    // limit until that is done, as any worker is until its
+                    // item is.
+                    let service_nanos = controls[node_index].service_time_ewma;
+                    keep_one_free(&mut staying, |id| {
+                        let in_item = workers[id].stats.in_item_nanos.load(Ordering::Relaxed);
+                        is_long_item(in_item, service_nanos)
+                    });
                     for worker_id in staying.iter().take(count.min(staying.len().saturating_sub(1))) {
                         if let Some(retire) = workers[*worker_id].retire.as_ref() {
                             retire.request_cleanup();
@@ -10407,7 +10406,7 @@ struct WorkTiming<'a> {
     cpu_items: u64,
     /// Thread processor time at the start of the current run, when this run
     /// is the one being measured on both clocks.
-    sample_start: Option<(u64, Option<u64>)>,
+    sample_start: Option<(u64, cputime::Waits)>,
     /// Whether sends into the node's output can be held up by a full link.
     output_can_block: bool,
     /// Whether the worker can be held up on budgets and pools.
@@ -10489,14 +10488,7 @@ impl<'a> WorkTiming<'a> {
         if let Some((start, waits)) = self.sample_start.take()
             && let Some(cpu) = cputime::thread_nanos()
         {
-            let off = cputime::OffCpu {
-                nanos: nanos.saturating_sub(cpu.saturating_sub(start)) / self.items,
-                why: match (waits, cputime::thread_waits()) {
-                    (Some(before), Some(after)) if after == before => cputime::Off::Pushed,
-                    (Some(_), Some(_)) => cputime::Off::Waited,
-                    _ => cputime::Off::Unknown,
-                },
-            };
+            let off = waits.explain(nanos.saturating_sub(cpu.saturating_sub(start)), self.items);
             self.stats.off_cpu_sample.store(off.pack(), Ordering::Relaxed);
         }
         self.stats.process_nanos.fetch_add(nanos, Ordering::Relaxed);
@@ -10540,7 +10532,7 @@ impl<'a> WorkTiming<'a> {
             // collected: after a long item the short one behind it would
             // take its place, and long items would hardly ever be seen.
             self.sample_start = (self.stats.off_cpu_sample.load(Ordering::Relaxed) == 0)
-                .then(|| (cpu, cputime::thread_waits()));
+                .then(|| (cpu, cputime::Waits::now()));
         }
     }
 
@@ -13687,8 +13679,11 @@ mod tests {
         assert!(!refused(|_| {}));
         assert!(!refused(|policy| policy.low_queue_seconds = 0.0));
         assert!(!refused(|policy| policy.underutilized_busy_ratio = 0.0));
-        assert!(refused(|policy| policy.target_queue_seconds = 0.0));
-        assert!(refused(|policy| policy.target_queue_seconds = f64::INFINITY));
+        assert!(!refused(|policy| policy.target_queue_seconds = 0.0));
+        assert!(!refused(|policy| policy.target_queue_seconds = f64::INFINITY));
+        assert!(!refused(|policy| policy.low_queue_seconds = f64::INFINITY));
+        assert!(refused(|policy| policy.target_queue_seconds = -1.0));
+        assert!(refused(|policy| policy.target_queue_seconds = f64::NAN));
         assert!(refused(|policy| policy.low_queue_seconds = -0.1));
         assert!(refused(|policy| policy.low_queue_seconds = f64::NAN));
         assert!(refused(|policy| policy.underutilized_busy_ratio = f64::NAN));
