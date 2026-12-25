@@ -115,6 +115,13 @@ pub(crate) fn enter_owner(owner: usize, flag: Arc<AtomicU32>) -> OwnerGuard {
     OwnerGuard
 }
 
+/// Only lets `flag` count the waits the current thread is in, for a worker
+/// that has nothing to account for but can be held up by a full link.
+pub(crate) fn watch_waits(flag: Arc<AtomicU32>) -> OwnerGuard {
+    BLOCK_FLAG.with(|cell| *cell.borrow_mut() = Some(flag));
+    OwnerGuard
+}
+
 pub(crate) struct OwnerGuard;
 
 impl Drop for OwnerGuard {

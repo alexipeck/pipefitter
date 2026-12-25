@@ -6130,6 +6130,13 @@ struct WorkerStats {
     /// Items the worker finished in the supervisor's last sample. Written and
     /// read by the supervisor only.
     last_sample_items: AtomicU64,
+    /// Time the worker was seen held up (budget, pool, full link) in the item
+    /// it is still in, and which the scaler has therefore left out already.
+    /// Written and read by the supervisor only, as is the next.
+    held_up_nanos: AtomicU64,
+    /// How long the worker has been in the item it is in, less the time it
+    /// was held up, to the length of a sample.
+    in_item_nanos: AtomicU64,
     /// Bumped by the supervisor each time it collects these stats, so the
     /// worker publishes what it has before the next collection.
     collections: AtomicU64,
@@ -6192,6 +6199,8 @@ impl WorkerStats {
         self.cpu_items.store(0, Ordering::Relaxed);
         self.off_cpu_sample.store(0, Ordering::Relaxed);
         self.processed_items.store(0, Ordering::Relaxed);
+        self.held_up_nanos.store(0, Ordering::Relaxed);
+        self.in_item_nanos.store(0, Ordering::Relaxed);
     }
 }
 
@@ -9706,6 +9715,8 @@ where
             );
             #[cfg(not(feature = "control"))]
             let forced = None;
+            // Limits are the user's, and hold as soon as they can.
+            let by_limit = forced.is_some();
             let operation = forced.or_else(|| if flow_scaling {
                 choose_flow_operation(
                     &active_by_node,
@@ -9798,6 +9809,13 @@ where
                     idle_first(&mut staying, |id| {
                         workers[id].stats.phase.load(Ordering::Relaxed) == PHASE_WORKING
                     });
+                    if !by_limit {
+                        let service_nanos = controls[node_index].service_time_ewma;
+                        keep_one_free(&mut staying, |id| {
+                            let in_item = workers[id].stats.in_item_nanos.load(Ordering::Relaxed);
+                            is_long_item(in_item, service_nanos)
+                        });
+                    }
                     for worker_id in staying.iter().take(count.min(staying.len().saturating_sub(1))) {
                         if let Some(retire) = workers[*worker_id].retire.as_ref() {
                             retire.request_cleanup();
@@ -10607,9 +10625,14 @@ fn run_assignment<E, const SPECIAL: bool>(
     let _ = event_sender.send(WorkerEvent::Started { worker_id });
 
     let mut exit = WorkerExit::Graceful;
-    let _owner = assignment
-        .track_resources
-        .then(|| budget::enter_owner(node_index, Arc::clone(&assignment.stats.blocked_now)));
+    let waits = Arc::clone(&assignment.stats.blocked_now);
+    let _owner = if assignment.track_resources {
+        Some(budget::enter_owner(node_index, waits))
+    } else if assignment.output.can_block() {
+        Some(budget::watch_waits(waits))
+    } else {
+        None
+    };
     let _pipeline = budget::enter_pipeline(&assignment.abort);
     let mut key_inbox = assignment.key_handoff.clone().map(keyed::HandoffInbox::new);
     // Known when compiled: see the two calls in `worker_loop`.
@@ -11377,6 +11400,23 @@ fn idle_first(workers: &mut [usize], working: impl Fn(usize) -> bool) {
     workers.sort_by_cached_key(|&id| working(id));
 }
 
+/// Whether an item that has taken `in_item` nanoseconds so far is far beyond
+/// what the node's items take.
+fn is_long_item(in_item: u64, service_nanos: f64) -> bool {
+    const LEAST: f64 = 50e6;
+    in_item as f64 > (service_nanos * 4.0).max(LEAST)
+}
+
+/// Moves one worker that is not in a long item to the end of those that are
+/// to leave in order. Left with only workers in long items, a node would let
+/// its other items wait for as long as those take.
+fn keep_one_free(workers: &mut Vec<usize>, in_long_item: impl Fn(usize) -> bool) {
+    if let Some(free) = workers.iter().rposition(|&id| !in_long_item(id)) {
+        let id = workers.remove(free);
+        workers.push(id);
+    }
+}
+
 /// A worker asked to leave does so between two items. One that is held up in
 /// its item (waiting for a lock, a connection, a slow reply) can take any
 /// length of time over it while others of its node finish one item after
@@ -11639,18 +11679,36 @@ fn collect_node_samples<E>(
             sample.cpu_items += taken.cpu_items;
             sample.processed_items += taken.processed_items;
             // A worker inside an item was occupied for all of the sample
-            // that it did not wait. One that waits now has not said how long
-            // it has: the time of the items it finished is what counts, less
-            // what earlier samples counted of it.
+            // that it did not wait. One that waits now, for input or for
+            // room, has not said how long it has: the time of the items it
+            // finished is what counts.
+            let working = stats.phase.load(Ordering::Relaxed) == PHASE_WORKING;
+            let held_up = working && stats.blocked_now.load(Ordering::Relaxed) != 0;
+            // Time held up in an item is told when the item ends. What earlier
+            // samples have left out of it is not taken off again; what they
+            // counted is, so this can come out below zero.
+            let left_out = stats.held_up_nanos.load(Ordering::Relaxed);
+            let blocked = taken.blocked_nanos.saturating_sub(left_out);
             let worked = taken.process_nanos.min(window);
-            let occupied = if stats.phase.load(Ordering::Relaxed) == PHASE_WORKING {
+            let occupied = if working && !held_up {
                 window.saturating_sub(taken.wait_nanos).max(worked)
             } else {
-                worked.saturating_add(taken.blocked_nanos).min(window)
+                worked.saturating_add(blocked).min(window)
             };
-            // Time held up in an item is told when the item ends, so earlier
-            // samples may have counted some: this can come out below zero.
-            sample.occupied_nanos += occupied as f64 - taken.blocked_nanos as f64;
+            sample.occupied_nanos += occupied as f64 - blocked as f64;
+            let same_item = taken.processed_items == 0;
+            let mut left_out = if same_item { left_out.saturating_sub(taken.blocked_nanos) } else { 0 };
+            if held_up {
+                left_out += window - occupied;
+            }
+            stats.held_up_nanos.store(left_out, Ordering::Relaxed);
+            let in_item = if same_item { stats.in_item_nanos.load(Ordering::Relaxed) } else { 0 };
+            let in_item = match (working, held_up) {
+                (true, false) => in_item + window,
+                (true, true) => in_item,
+                (false, _) => 0,
+            };
+            stats.in_item_nanos.store(in_item, Ordering::Relaxed);
             stats.last_sample_items.store(taken.processed_items, Ordering::Relaxed);
             stats.collections.fetch_add(1, Ordering::Relaxed);
         }
@@ -11787,11 +11845,20 @@ fn update_desired_workers<E>(
             }
             ResolvedThreadPolicy::ImplicitSupport => {
                 if throughput > 0.0 {
+                    let mut required_rate = input.arrival_rate.max(0.0);
                     // The backlog counts also while it does not grow: with
                     // the workers for the arrivals alone it would stay, and
                     // a worker added when it grew would be taken away again.
-                    let mut required_rate = input.arrival_rate.max(0.0)
-                        + effective_backlog_len(input) / DEFAULT_BACKLOG_DRAIN_SECS;
+                    // But not where the workers have time to spare beside a
+                    // backlog: they wait for room behind them, and more of
+                    // them would wait there too. That a full link grows says
+                    // nothing: it does by one item each time one was taken.
+                    if controls[node_index].working_share >= WORKING_ALL_THE_TIME
+                        || (input.trend.is_growing() && !input.is_full())
+                    {
+                        required_rate +=
+                            effective_backlog_len(input) / DEFAULT_BACKLOG_DRAIN_SECS;
+                    }
                     if input.trend.is_growing() {
                         required_rate += input.net_rate.max(0.0);
                     }
@@ -11960,10 +12027,25 @@ fn update_flow_targets(
         // What an external node or the source sends cannot be set against
         // items, and those links are planned from what arrives.
         let producers = topology.producers(link);
-        if producers.is_empty() || producers.iter().any(|&producer| controls[producer].is_external) {
+        let external = producers.iter().filter(|&&node| controls[node].is_external).count();
+        if external == producers.len() {
             continue;
         }
-        let produced_from = producers.iter().map(|&node| controls[node].last_sample_processed).sum();
+        let produced_from: u64 = producers
+            .iter()
+            .filter(|&&node| !controls[node].is_external)
+            .map(|&node| controls[node].last_sample_processed)
+            .sum();
+        if external > 0 {
+            // The plan needs to know how much the nodes among the producers
+            // send for each item, a filter's one in a hundred say. What the
+            // external one sends is counted to them. What arrives while they
+            // finish nothing is its doing alone.
+            if produced_from > 0 {
+                state.observe_link(link, control.delta_arrivals, produced_from);
+            }
+            continue;
+        }
         state.observe_link(link, control.delta_arrivals, produced_from);
         let workers = producers.iter().map(|&node| active_by_node[node].len()).sum();
         outgrown[link] = state.outgrown(link, workers);
@@ -13440,7 +13522,13 @@ mod tests {
         let mut support = support_control();
         assert_eq!(desired(&mut support, 1, rates(0.0, 0)), 1);
         assert_eq!(desired(&mut support, 1, rates(2_500.0, 0)), 3);
+        support.working_share = 0.9;
         assert_eq!(desired(&mut support, 1, rates(1_900.0, 200)), 3, "backlog that does not grow");
+        support.working_share = 0.5;
+        assert_eq!(desired(&mut support, 1, rates(1_900.0, 200)), 2, "it waits for its reader");
+        let growing = LinkControl { trend: QueueTrend::Growing, ..rates(1_900.0, 200) };
+        assert_eq!(desired(&mut support, 1, growing.clone()), 3);
+        assert_eq!(desired(&mut support, 1, LinkControl { fill: 1.0, ..growing }), 2, "by one item");
         support.per_worker_throughput = 0.0;
         assert_eq!(desired(&mut support, 2, rates(2_500.0, 0)), 2, "nothing known");
         assert_eq!(desired(&mut support, 2, link(QueueTrend::Growing)), 3);
@@ -13568,6 +13656,18 @@ mod tests {
         let mut workers = vec![4, 3, 2, 1];
         idle_first(&mut workers, |id| id > 2);
         assert_eq!(workers, [2, 1, 4, 3]);
+    }
+
+    #[test]
+    fn a_worker_that_is_free_leaves_last() {
+        let mut workers = vec![1, 2, 3, 4, 5];
+        keep_one_free(&mut workers, |id| id > 3);
+        assert_eq!(workers, [1, 2, 4, 5, 3]);
+        keep_one_free(&mut workers, |_| true);
+        assert_eq!(workers, [1, 2, 4, 5, 3]);
+        assert!(!is_long_item(40_000_000, 1e3), "short in itself");
+        assert!(is_long_item(60_000_000, 5e6));
+        assert!(!is_long_item(3_000_000_000, 1e9), "as long as the others");
     }
 
     #[test]

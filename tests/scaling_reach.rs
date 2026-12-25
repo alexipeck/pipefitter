@@ -154,6 +154,141 @@ fn a_node_does_not_grow_against_a_full_output() {
     .unwrap();
 }
 
+/// The same where the full input holds a lot, which counts as a backlog, and
+/// the reader is so slow that each worker is held up for many samples.
+#[test]
+fn a_node_does_not_grow_for_a_backlog_its_reader_holds_up() {
+    let mut builder = PipelineGraphBuilder::<u64, String>::new();
+    let input = builder.input();
+    builder.bounded_link(input, 1_000);
+    let middle = builder.add_node(input, wait_for("work", Duration::from_millis(5)));
+    builder.bounded_link(middle, 8);
+    let output = builder.add_node(middle, wait_for("slow", Duration::from_millis(50)).fixed_threads(1));
+    let piper = Piper::start(config(), builder.finish(output)).unwrap();
+    while_fed(piper, |piper| {
+        let since = Instant::now();
+        let mut most = 0;
+        while since.elapsed() < Duration::from_secs(6) {
+            most = most.max(workers(piper, "work"));
+            thread::sleep(Duration::from_millis(5));
+        }
+        support::expect(most <= 6, || format!("{most} workers wait for one reader"))
+    })
+    .unwrap();
+}
+
+/// A filter that passes one item in a hundred writes to a link beside an
+/// external node. The filter has to get the workers its items need, though
+/// next to nothing comes out of it, and the stage behind no more than it needs
+/// for what does.
+#[test]
+fn a_filter_beside_an_external_node_is_planned_by_what_it_passes() {
+    support::load_sensitive("a filter beside an external node", || {
+        let mut builder = PipelineGraphBuilder::<u64, String>::new();
+        builder.flow_scaling();
+        let (input, joined) = (builder.input(), builder.link::<u64>());
+        let filter = inline_node(
+            "filter",
+            || -> Res<()> { Ok(()) },
+            |_: &mut (), x: u64, ctx: &mut NodeContext<u64, String>| {
+                thread::sleep(Duration::from_millis(1));
+                if x % 100 == 0 {
+                    ctx.emit(x);
+                }
+                Ok(())
+            },
+        )
+        .into_node_spec();
+        builder.add_node_to(input, filter, joined);
+        let token = builder.add_external_node_to::<u64, u64>(input, "external", joined);
+        let output = builder.add_node(joined, wait_for("after", Duration::from_millis(5)));
+        let mut piper = Piper::start(config(), builder.finish(output)).unwrap();
+        // It takes twenty of the inputs a second and passes them on.
+        let external = piper.take_external_node(token);
+        let external = thread::spawn(move || {
+            while let Ok(x) = external.recv() {
+                if external.send(x).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let (sender, receiver) = (piper.sender(), piper.receiver());
+        let reader = thread::spawn(move || while receiver.recv().is_ok() {});
+        for x in 0..200_000 {
+            sender.send(x).unwrap();
+        }
+        let since = Instant::now();
+        let (mut filters, mut after) = (0, 0);
+        while since.elapsed() < Duration::from_secs(4) {
+            filters = filters.max(workers(&piper, "filter"));
+            after = after.max(workers(&piper, "after"));
+            thread::sleep(Duration::from_millis(5));
+        }
+        piper.abort();
+        support::joined(piper.join());
+        external.join().unwrap();
+        reader.join().unwrap();
+        support::expect(filters >= 16 && after <= 12, || {
+            format!("the filter had at most {filters} workers, the stage after it {after}")
+        })
+    });
+}
+
+/// One item takes seconds while the node, grown for a burst, shrinks. The
+/// worker in it must not be the only one left: the others come every 50 ms and
+/// take 5.
+#[test]
+fn a_long_item_does_not_hold_up_the_rest_while_a_node_shrinks() {
+    const LONG: u64 = u64::MAX;
+    support::load_sensitive("a long item while a node shrinks", || {
+        let mut builder = PipelineGraphBuilder::<u64, String>::new();
+        builder.flow_scaling();
+        let input = builder.input();
+        let node = inline_node(
+            "work",
+            || -> Res<()> { Ok(()) },
+            |_: &mut (), x: u64, ctx: &mut NodeContext<u64, String>| {
+                thread::sleep(Duration::from_millis(if x == LONG { 6_000 } else { 5 }));
+                ctx.emit(x);
+                Ok(())
+            },
+        )
+        .into_node_spec();
+        let output = builder.add_node(input, node);
+        let piper = Piper::start(PiperConfig::default().global_worker_cap(16), builder.finish(output)).unwrap();
+        let (sender, receiver) = (piper.sender(), piper.receiver());
+        for x in 0..2_000 {
+            sender.send(x).unwrap();
+        }
+        for _ in 0..2_000 {
+            receiver.recv().unwrap();
+        }
+        let grown = workers(&piper, "work");
+        let since = Instant::now();
+        sender.send(LONG).unwrap();
+        let reader = thread::spawn(move || {
+            let mut worst = 0;
+            while let Ok(sent_at) = receiver.recv() {
+                if sent_at != LONG {
+                    worst = worst.max(since.elapsed().as_millis() as u64 - sent_at);
+                }
+            }
+            worst
+        });
+        for _ in 0..110 {
+            sender.send(since.elapsed().as_millis() as u64).unwrap();
+            thread::sleep(Duration::from_millis(50));
+        }
+        let left = workers(&piper, "work");
+        piper.shutdown();
+        support::joined(piper.join());
+        let worst = reader.join().unwrap();
+        support::expect(grown >= 8 && left <= 4, || format!("grown to {grown}, then {left} left"))?;
+        support::expect(worst < 500, || format!("an item of 5 ms came out after {worst} ms"))
+    });
+}
+
 #[cfg(feature = "feeder")]
 #[test]
 fn an_anchor_grows_behind_a_feeder_link() {

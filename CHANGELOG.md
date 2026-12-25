@@ -40,15 +40,20 @@ Fixed, scaling:
 - Under a full cap a worker could be moved from one node to another and back at each sample. A node now gives up a worker only when it has had more than it needs for a while, or has a fifth more than it needs.
 - Anchor scaling added and removed support workers many times a second (24 to 57 changes in 3 s, now 11 to 19). It takes one away only after half a second of not needing it.
 - A rate or a time per item that was truly zero was taken for "not measured yet" by the averages of anchor scaling and of weighted branches, and the next sample replaced it whole.
-- Between `00c538f` and `cd166bd` only: the supervisor could panic ("does not correctly implement a total order") when a node with more than twenty workers shrank under flow scaling. Scaling then stopped, and nothing said so until `join`.
+- Between `00c538f` and `cd166bd` only:
+  - The supervisor could panic ("does not correctly implement a total order") when a node with more than twenty workers shrank under flow scaling. Scaling then stopped, and nothing said so until `join`.
+  - Under flow scaling, a filter that wrote to a link beside an external node was planned as if it sent one output for each input. It could stay at one worker, or the stage after it get dozens it had no use for.
+  - Under anchor scaling, a support node with a full input that waited for room behind it was given more and more workers, for its backlog.
+  - Under flow scaling, a node that shrank could be left with only the worker that was inside a long item, and its other items waited until that was done.
+- A worker held up by a full link is seen to be while it waits there. The scalers learned of it when the item ended and took the worker for busy until then.
 - `processor_budget_factor` in the telemetry could be of another sample than the figures beside it.
 - `BacklogLimit::Auto` counted a message at the size it may have and not the size it has, which with batches of 1,024 on 32 cores let 131,072 inputs wait where about 8,192 are meant. It goes by the messages lately sent.
 - `set_worker_limits` could not raise an anchor above the maximum in its graph, and a `fixed_threads` node did not get its workers back after a cap or limit was lifted.
 - A device node waited on its oldest slot while others stood finished. It now refills those (feature `device`).
 
 Fixed, device nodes (feature `device`):
-- A panic in a device's factory, in `capacity`, in a weight function, in the text of an error or in a drop could leave work running on buffers that were already freed, or end the run without saying what had panicked. Every one of them now waits for the busy slots first, and the run fails with the panic's message.
-- The tuner's limit on probes stretched with a window that had spanned a lull, and probes then stopped for minutes. A window's length now comes from the time the device was busy with it.
+- A panic in a device's factory, in `capacity`, in a weight function, in the text of an error or in a drop could leave work running on buffers that were already freed, end the run without saying what had panicked, or, where several units panicked in their drops, end the process. Every one of them now waits for the busy slots first, and the run fails with the panic's message.
+- The tuner's limit on probes stretched with a window that had spanned a lull, and probes then stopped for minutes. A window now counts for at most four times the usual length in it.
 - A larger size at which submissions no longer kept the device full was dropped as unmeasured even when it was faster, and was tried again and again. It is now judged by its throughput, and a probe that could not be measured is followed by a longer pause.
 - `TuneConfig` values that switched the tuner off without a word are raised to the least that works: a `dwell` below 3, and a `dead_band` that is negative or not a number.
 
@@ -57,8 +62,8 @@ Fixed, `describe!`:
 
 Changed (breaking):
 - `parking_lot`, which Piper re-exports, moves from 0.12 to 0.13. The other dependencies move to their latest versions.
-- `PiperControl::set_worker_limits` on an external node or a weighted branch returns the new `ControlError::NotScaled`. It used to return `Ok` and do nothing.
-- `Piper::start` returns `PiperError::InvalidGraph` for a scaling policy with a figure that cannot work (not a number, negative, a ratio outside its range). It used to run with it.
+- `PiperControl::set_worker_limits` on an external node or a weighted branch returns the new `ControlError::NotScaled`. It used to return `Ok` and do nothing. `ControlError` is not `#[non_exhaustive]`, so a `match` that names every variant needs one more arm.
+- `Piper::start` returns `PiperError::InvalidGraph` for a scaling policy with a figure that cannot work (not a number, negative, a ratio outside its range). It used to run with it. That holds under every scaler, also for `target_queue_seconds` and `underutilized_busy_ratio` under flow scaling, which does not read them.
 - `END_EPOCH_SEQ_BASE`, where the seqs of what `end_epoch` emits start, is 2^48 and no longer 2^63.
 - `run_all` returns `PiperError::InvalidGraph` when an external node's handle has not been taken. It used to hang.
 - `Piper::start` refuses a link that a node writes, that nothing reads and that has a limit (a bound, a byte bound or a budget). The node would have stopped for ever once it was full.
