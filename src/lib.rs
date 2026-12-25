@@ -6262,6 +6262,11 @@ struct NodeControl {
     /// both zero while the node settles after a change of workers.
     last_sample_occupied_nanos: f64,
     last_sample_occupied_items: u64,
+    /// Whether the last sample was one of those a node is given to settle
+    /// after a change of its workers. Its items are known and its time is
+    /// not, so nothing is judged by it. `settling` itself ends with the last
+    /// such sample.
+    last_sample_settling: bool,
     /// What workers that have left the node measured between the last
     /// sample and leaving, not yet in the profile: time taken up, items,
     /// processor time and the items it was measured over.
@@ -6462,6 +6467,7 @@ where
             occupied_service_secs: 0.0,
             last_sample_occupied_nanos: 0.0,
             last_sample_occupied_items: 0,
+            last_sample_settling: false,
             left_for_profile: (0.0, 0, 0, 0),
             scaling_state: NodeScalingState::Eligible,
             settling: false,
@@ -11586,6 +11592,7 @@ fn collect_node_samples<E>(
         control.last_sample_process_nanos = sample.process_nanos;
         control.last_sample_occupied_nanos = 0.0;
         control.last_sample_occupied_items = 0;
+        control.last_sample_settling = control.settling;
         if !control.settling {
             control.last_sample_occupied_nanos = sample.occupied_nanos;
             control.last_sample_occupied_items = sample.processed_items;
@@ -11857,7 +11864,7 @@ fn update_flow_targets(
                 cpu_nanos: control.last_sample_cpu_nanos,
                 cpu_items: control.last_sample_cpu_items,
                 busy_secs: control.last_sample_occupied_nanos / 1e9,
-                settling: control.settling,
+                settling: control.last_sample_settling,
             },
             now,
         );
@@ -12758,6 +12765,7 @@ mod tests {
             occupied_service_secs: 0.0,
             last_sample_occupied_nanos: 0.0,
             last_sample_occupied_items: 0,
+            last_sample_settling: false,
             left_for_profile: (0.0, 0, 0, 0),
             scaling_state: NodeScalingState::Eligible,
             settling: false,
@@ -13024,6 +13032,53 @@ mod tests {
         assert_eq!(controls[0].drain_rate, 0.0);
         assert!(controls[0].trend.is_growing());
         assert_eq!(QueueTrend::Runaway.code(), 6);
+    }
+
+    /// A worker of node 0 that is in the middle of an item.
+    fn working_slot() -> WorkerSlot<TestError> {
+        let stats = WorkerStats::default();
+        stats.phase.store(PHASE_WORKING, Ordering::Relaxed);
+        WorkerSlot {
+            name: String::new(),
+            command: channel::unbounded().0,
+            handle: None,
+            active_node: Some(0),
+            retire: None,
+            merge_pending: None,
+            merge_sender: None,
+            stats: Arc::new(stats),
+            key_slot: None,
+        }
+    }
+
+    #[test]
+    fn a_step_is_not_judged_by_a_sample_of_the_settling_time() {
+        // Two workers taken up all the time, four items a sample between
+        // them: 5 ms an item. The last sample of the settling time used to
+        // count with its items and without its time.
+        let workers = vec![working_slot(), working_slot()];
+        let active = vec![vec![0, 1]];
+        let topology = flow::Topology::new(&[(0, vec![1])], 2, 1);
+        let mut state = flow::State::new(1, 2);
+        let mut controls = vec![support_control()];
+        let links = vec![LinkControl::default(), LinkControl::default()];
+        let nodes = linear_runtime_nodes(1);
+        mark_node_settling(&mut controls, 0);
+        for sample in 0..20 {
+            for worker in &workers {
+                worker.stats.processed_items.store(2, Ordering::Relaxed);
+                worker.stats.process_nanos.store(10_000_000, Ordering::Relaxed);
+            }
+            let elapsed = Duration::from_millis(10);
+            collect_node_samples(&workers, &active, &links, &nodes, &mut controls, elapsed);
+            let now = Instant::now();
+            update_flow_targets(
+                &topology, &mut state, &links, &active, &mut controls, 8.0, 64, now, None, elapsed, true, 0,
+            );
+            let measured = state.steady_service_secs(0);
+            assert!(measured == 0.0 || (measured - 0.005).abs() < 1e-9, "sample {sample}: {measured}");
+        }
+        assert!(state.steady_service_secs(0) > 0.0);
     }
 
     #[test]

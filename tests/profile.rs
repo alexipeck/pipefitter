@@ -231,7 +231,8 @@ fn a_seeded_node_takes_no_more_than_a_slow_source_needs() {
 }
 
 /// A stage that waits on something more workers cannot speed up: at most
-/// eight calls are in flight at once, two milliseconds each.
+/// `places` calls (eight, if not said otherwise) are in flight at once, two
+/// milliseconds each.
 ///
 /// Sticky, a place that comes free is kept 3 ms for the worker that had it,
 /// and a worker that has just finished is back for its place at once: the
@@ -277,10 +278,10 @@ impl Gate {
     }
 }
 
-fn start_gated(seed: Option<&Profile>, sticky: bool, cap: usize) -> Piper<u64, u64, String> {
+fn start_gated(seed: Option<&Profile>, sticky: bool, cap: usize, places: usize) -> Piper<u64, u64, String> {
     let gate = std::sync::Arc::new(Gate {
         sticky,
-        free: std::sync::Mutex::new(vec![None; 8]),
+        free: std::sync::Mutex::new(vec![None; places]),
         freed: std::sync::Condvar::new(),
     });
     let mut builder = chain(seed);
@@ -312,7 +313,7 @@ const CAPS: [usize; 2] = [160, 512];
 /// Feeds the gated chain flat out for `for_millis` and returns its profile
 /// and the workers the gated node held at the end.
 fn gated_workers(cap: usize, for_millis: u64) -> (Profile, usize) {
-    with_gated(None, false, cap, |_| std::thread::sleep(Duration::from_millis(for_millis)))
+    with_gated(None, false, cap, 8, |_| std::thread::sleep(Duration::from_millis(for_millis)))
 }
 
 /// Starts the gated chain from `seed` and waits until its gated node, having
@@ -327,7 +328,7 @@ fn shrinks_to(seed: &Profile, sticky: bool, cap: usize, most: usize) -> Result<(
     let may_exceed = most + 8 < cap;
     let mut peak = 0;
     let mut now = 0;
-    with_gated(Some(seed), sticky, cap, |piper| {
+    with_gated(Some(seed), sticky, cap, 8, |piper| {
         let since = Instant::now();
         while since.elapsed() < LIMIT
             && (now > most || if may_exceed { peak <= most } else { since.elapsed() < Duration::from_secs(1) })
@@ -349,9 +350,10 @@ fn with_gated(
     seed: Option<&Profile>,
     sticky: bool,
     cap: usize,
+    places: usize,
     body: impl FnOnce(&Piper<u64, u64, String>),
 ) -> (Profile, usize) {
-    let piper = start_gated(seed, sticky, cap);
+    let piper = start_gated(seed, sticky, cap, places);
     assert_eq!(piper.seeded(), seed.is_some());
     let (sender, receiver) = (piper.sender(), piper.receiver());
     // The items that came out; `u64::MAX` once the run is over.
@@ -424,6 +426,27 @@ fn workers_held_up_in_an_item_do_not_keep_a_node_from_shrinking() {
             shrinks_to(&profile, true, cap, gated_most(&profile).max(32))
         });
     }
+}
+
+#[test]
+fn a_node_behind_a_limit_stays_near_it() {
+    let _alone = support::alone();
+    // A hundred calls at once is all there is. Planned for some spare time
+    // that is 143 workers. Judged with
+    // the items of a sample whose time was not counted, every step passed,
+    // and the node was at the cap a second after the start.
+    support::load_sensitive("a node behind a limit stays near it", || {
+        let mut peak = 0;
+        with_gated(None, false, 512, 100, |piper| {
+            let since = Instant::now();
+            while since.elapsed() < Duration::from_millis(2_500) {
+                std::thread::sleep(Duration::from_millis(5));
+                peak = peak.max(piper.get_telemetry().node("call").unwrap().active_threads);
+            }
+        });
+        support::expect(peak >= 48, || format!("never grew: {peak} workers"))?;
+        support::expect(peak <= 160, || format!("{peak} workers for a hundred calls at once"))
+    });
 }
 
 #[test]

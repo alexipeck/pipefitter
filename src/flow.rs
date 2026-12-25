@@ -346,6 +346,20 @@ const OFF_CPU_TRIM: f64 = 0.25;
 /// catch is workers that bring nothing.
 const PROBE_MIN_GAIN: f64 = 0.10;
 const PROBE_MAX_AGE: Duration = Duration::from_secs(5);
+/// How far the measured effect of a step is off by chance (one standard
+/// deviation) when it is judged on `PROBE_SAMPLES` samples; it falls with
+/// the square root of their number. From a node of 120 workers up a step of
+/// 32 has to bring less than this. Judged on five samples, one such step in
+/// five passed though it brought nothing, and the node went on to the next.
+const STEP_NOISE: f64 = 0.03;
+/// A step whose effect is within this many deviations of what it has to
+/// bring is measured further.
+const STEP_SURE: f64 = 3.0;
+/// But no longer than this: then it is taken as measured.
+const STEP_LONGEST: Duration = Duration::from_secs(2);
+/// Share of the sums behind [`Steady::settled_secs`] kept over a sample:
+/// about the last hundred count.
+const SETTLED_KEEP: f64 = 0.99;
 const CEILING_FIRST_HOLD: Duration = Duration::from_secs(5);
 const CEILING_MAX_HOLD: Duration = Duration::from_secs(60);
 /// A suspected ceiling is checked by taking this share of the node's workers
@@ -582,6 +596,13 @@ struct Steady {
     items: f64,
     /// Seconds taken up since the last sample that finished an item.
     pending_secs: f64,
+    /// The same as `samples`, `rounds`, `busy_secs` and `items`, from the
+    /// end of the first round on and faded by [`SETTLED_KEEP`]: slower to
+    /// follow the work, and nearer the truth while the work stays the same.
+    settled_samples: f64,
+    settled_rounds: f64,
+    settled_busy_secs: f64,
+    settled_items: f64,
 }
 
 impl Steady {
@@ -596,10 +617,31 @@ impl Steady {
         }
         let round = (items as f64 / self.workers.max(1) as f64).min(1.0);
         let keep = STEADY_KEEP.powf(round);
+        let busy_secs = std::mem::take(&mut self.pending_secs);
+        if self.rounds >= 0.999 {
+            self.settled_samples = self.settled_samples * SETTLED_KEEP + 1.0;
+            self.settled_rounds = self.settled_rounds * SETTLED_KEEP + round;
+            self.settled_busy_secs = self.settled_busy_secs * SETTLED_KEEP + busy_secs;
+            self.settled_items = self.settled_items * SETTLED_KEEP + items as f64;
+        }
         self.samples = self.samples.saturating_add(1);
         self.rounds += round;
-        self.busy_secs = self.busy_secs * keep + std::mem::take(&mut self.pending_secs);
+        self.busy_secs = self.busy_secs * keep + busy_secs;
         self.items = self.items * keep + items as f64;
+    }
+
+    /// The best figure for the seconds a worker is taken up per item, and
+    /// how far an effect judged by it is off by chance.
+    fn measured(&self) -> (f64, f64) {
+        // Samples in which a node of long items finishes a few say as little
+        // as the rounds they make up.
+        let samples = self.settled_samples.min(self.settled_rounds * f64::from(PROBE_SAMPLES));
+        let over = samples / f64::from(PROBE_SAMPLES);
+        if over > 1.0 && self.settled_items > 0.0 && self.settled_busy_secs > 0.0 {
+            (self.settled_busy_secs / self.settled_items, STEP_NOISE / over.sqrt())
+        } else {
+            (self.service_secs(), STEP_NOISE)
+        }
     }
 
     /// Whether there is enough to judge a step by. Less than a round by a
@@ -707,6 +749,12 @@ impl State {
             ratios: vec![1.0; link_count],
             push: Push::new(),
         }
+    }
+
+    /// The time per item the node's last step is judged by.
+    #[cfg(test)]
+    pub(crate) fn steady_service_secs(&self, node: usize) -> f64 {
+        self.nodes[node].steady.service_secs()
     }
 
     /// Whether `node` is planned as one whose workers wait (on I/O, a lock,
@@ -981,20 +1029,29 @@ impl State {
         if !steady {
             return;
         }
-        state.probe = None;
         // Only a node that waits is judged. One that computes is planned from
         // its processor time and cannot outgrow the processor budget, and its
         // wall-clock time says more about how crowded the machine is (as when
         // another node has not yet given its workers back) than about it.
         if !Self::waiting(state) {
+            state.probe = None;
             return;
         }
+        let (service_secs, noise) = state.steady.measured();
         let capacity = sample.workers as f64 / service_secs;
         let gain = capacity / (probe.base_workers as f64 / probe.base_service);
         let added = (sample.workers - probe.base_workers) as f64;
         let needed = 1.0 + PROBE_MIN_GAIN * added / probe.base_workers as f64;
+        let sure = (gain - needed).abs() >= STEP_SURE * noise;
+        if !sure && now.duration_since(probe.started) < STEP_LONGEST {
+            return;
+        }
+        state.probe = None;
         if gain < needed {
-            let worth = probe.base_workers as f64 * gain;
+            // The workers that would bring what the step brought beyond what
+            // chance does: else each try of a ceiling would leave it a little
+            // higher.
+            let worth = probe.base_workers as f64 * (gain - 2.0 * noise);
             let workers = (worth.round() as usize).clamp(probe.base_workers, sample.workers - 1);
             let step = ((sample.workers as f64 * CHECK_STEP).ceil() as usize).max(1);
             state.ceiling = Some(Ceiling {
@@ -1023,9 +1080,13 @@ impl State {
             return;
         }
         if state.probe.is_none() && before > 0 && service_secs > 0.0 {
+            // What the node did at this count, if it was measured there for
+            // a while; `service_secs` holds the last few samples.
+            let (settled, noise) = state.steady.measured();
+            let known = state.steady.workers == before && noise < STEP_NOISE && settled > 0.0;
             state.probe = Some(Probe {
                 base_workers: before,
-                base_service: service_secs,
+                base_service: if known { settled } else { service_secs },
                 started: now,
             });
         }
@@ -1456,6 +1517,56 @@ mod tests {
         state.workers_added(0, 1, 1e-3, at);
         run_steady(&mut state, &mut at, 40, 40_000.0, PROBE_SAMPLES + 1);
         assert!(state.ceiling(0).is_some());
+    }
+
+    /// Steps of 32 workers from `base`, tried again and again as an expired
+    /// ceiling is, with a stage behind it that takes `places` items of 2 ms at
+    /// once. What each sample finishes is off by up to a tenth. Returns how
+    /// many of 200 steps were kept.
+    fn steps_kept(base: usize, places: usize) -> usize {
+        let mut state = State::new(1, 2);
+        let mut at = Instant::now();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut feed = |state: &mut State, at: &mut Instant, workers: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let off = (seed % 2_001) as f64 / 10_000.0 - 0.1;
+            *at += Duration::from_millis(10);
+            state.observe_off_cpu(0, &[2_000_000]);
+            let sample = NodeSampleInput {
+                items: (workers.min(places) as f64 * 5.0 * (1.0 + off)).round() as u64,
+                busy_secs: workers as f64 * 0.01,
+                ..steady(workers, 0.0)
+            };
+            state.observe_node(0, sample, *at);
+        };
+        let mut kept = 0;
+        for _ in 0..200 {
+            for _ in 0..60 {
+                feed(&mut state, &mut at, base);
+            }
+            let service_secs = state.nodes[0].steady.service_secs();
+            state.workers_added(0, base, service_secs, at);
+            // The hold is over: only this step's own outcome counts.
+            state.nodes[0].ceiling = None;
+            while state.growth_on_hold(0) {
+                feed(&mut state, &mut at, base + 32);
+            }
+            kept += usize::from(state.ceiling(0).is_none());
+        }
+        kept
+    }
+
+    #[test]
+    fn a_small_step_is_judged_beyond_the_noise() {
+        // From 120 workers a step of 32 has to bring 2.7 %.
+        let kept = steps_kept(120, 64);
+        assert!(kept <= 4, "{kept} of 200 steps that brought nothing were kept");
+        let kept = steps_kept(120, 1_000);
+        assert!(kept >= 196, "{kept} of 200 steps that brought all they could were kept");
+        let kept = steps_kept(480, 1_000);
+        assert!(kept >= 196, "{kept} of 200 small steps that brought all they could were kept");
     }
 
     /// A node seeded as waiting at 1 ms per item (a message of 16 inputs at
