@@ -295,22 +295,28 @@ fn gated_workers(cap: usize, for_millis: u64) -> (Profile, usize) {
 }
 
 /// Starts the gated chain from `seed` and waits until its gated node, having
-/// had more than `most` workers, is down to that many. They leave as they
+/// had more than `most` workers, is down to that many. Where late timers made
+/// the profile's items so long that `most` is near the cap, it only has to
+/// stay within it for a while after its step. Workers leave as they
 /// come to the end of an item, so how long it takes depends on how many calls
 /// the machine makes: a second and a half from 512 workers on a quiet one.
 fn shrinks_to(seed: &Profile, sticky: bool, cap: usize, most: usize) -> Result<(), String> {
     const LIMIT: Duration = Duration::from_secs(20);
+    // The cap counts the other two nodes' workers as well.
+    let may_exceed = most + 8 < cap;
     let mut peak = 0;
     let mut now = 0;
     with_gated(Some(seed), sticky, cap, |piper| {
         let since = Instant::now();
-        while since.elapsed() < LIMIT && (peak <= most || now > most) {
+        while since.elapsed() < LIMIT
+            && (now > most || if may_exceed { peak <= most } else { since.elapsed() < Duration::from_secs(1) })
+        {
             std::thread::sleep(Duration::from_millis(10));
             now = piper.get_telemetry().node("call").unwrap().active_threads;
             peak = peak.max(now);
         }
     });
-    support::expect(peak > most && now <= most, || {
+    support::expect(now <= most && (peak > most || !may_exceed), || {
         format!("cap {cap}, eight calls at once: from {peak} workers to {now} in {LIMIT:?}, not to {most}")
     })
 }
