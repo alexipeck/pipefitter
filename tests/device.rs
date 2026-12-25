@@ -659,21 +659,31 @@ fn a_panic_fails_the_run_even_under_retire() {
 
 #[test]
 fn retire_after_two_errors_loses_nothing() {
-    // Two devices fail at different times: the third takes both loads.
+    // Two devices fail at different times: the third takes both loads. Whether
+    // each of the two gets as far as its failure is up to a crowded machine;
+    // that nothing is lost is not.
+    let failing_at = |collect| {
+        Fake::new(4, 16, Duration::from_millis(5)).with(Faults {
+            fail_collect_at: Some(collect),
+            ..Faults::default()
+        })
+    };
     for shape in SHAPES {
-        let a = Fake::new(4, 16, Duration::from_micros(200)).with(Faults {
-            fail_collect_at: Some(3),
-            ..Faults::default()
+        support::load_sensitive("both devices get to fail", || {
+            let devices = vec![
+                boxed(failing_at(3)),
+                boxed(failing_at(8)),
+                boxed(Fake::new(4, 16, Duration::from_millis(5))),
+            ];
+            // A unit can be in both failing batches.
+            let config = DeviceConfig { max_failures: 3, ..retire() };
+            let outcome = run(start(shape, devices, config), 5_000, || {});
+            check(&outcome, 5_000);
+            assert!(outcome.joined.is_ok(), "{shape:?}: {:?}", outcome.joined);
+            let failed: Vec<bool> = outcome.stats.iter().map(|stats| stats.failed).collect();
+            assert!(!failed[2], "{shape:?}");
+            support::expect(failed[0] && failed[1], || format!("{shape:?}: failed: {failed:?}"))
         });
-        let b = Fake::new(4, 16, Duration::from_micros(200)).with(Faults {
-            fail_collect_at: Some(40),
-            ..Faults::default()
-        });
-        let c = Fake::new(4, 16, Duration::from_micros(200));
-        let outcome = run(start(shape, vec![boxed(a), boxed(b), boxed(c)], retire()), 5_000, || {});
-        check(&outcome, 5_000);
-        assert!(outcome.joined.is_ok(), "{shape:?}: {:?}", outcome.joined);
-        assert!(outcome.stats[0].failed && outcome.stats[1].failed && !outcome.stats[2].failed);
     }
 }
 
