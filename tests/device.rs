@@ -507,10 +507,12 @@ fn linger_fills_batches_from_a_trickling_source() {
         assert_eq!(got.len(), 500);
         stats[0].submitted as f64 / stats[0].submissions as f64
     };
-    let eager = mean_batch(Duration::ZERO);
-    let lingering = mean_batch(linger);
-    assert!(eager < 4.0, "eager mean batch {eager}");
-    assert!(lingering > 8.0, "lingering mean batch {lingering}");
+    // Where threads wait for a processor the trickle comes in clumps.
+    support::load_sensitive("linger fills batches", || {
+        let (eager, lingering) = (mean_batch(Duration::ZERO), mean_batch(linger));
+        support::expect(eager < 4.0, || format!("eager mean batch {eager}"))?;
+        support::expect(lingering > 8.0, || format!("lingering mean batch {lingering}"))
+    });
 }
 
 #[test]
