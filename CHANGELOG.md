@@ -34,10 +34,20 @@ Fixed, scaling:
 - Flow scaling judged a step up by a time per item that still held samples from before it. With many workers and few items finished in a sample (most of them queueing for a lock), a step that brought nothing could pass, and the node grew to the worker cap and stayed there. A step is now judged on what was measured since it.
 - The step was also judged by a sample whose time was not counted yet but whose items were, and by a difference that chance alone can make. A node at its limit then crept up by a little at each try. A step is now measured until its effect is beyond what chance does, up to two seconds.
 - Flow scaling planned a stage of which fewer than one item in four waits (a cache in front of something slow) as one that only computes, and gave it far too few workers. The longest waits were left out, as those of workers pushed off a processor by other programs. On Linux the two are now told apart by how often a thread gave its processor up. On macOS all waits count while the machine has idle processors; on other systems, and on a full Mac, the longest quarter is still left out.
+- What a producer sent from inside a long item was not counted until the item was done, so flow scaling took the node behind it for idle while its queue grew. An outgrown link is now planned from what arrives on it.
+- A node whose items take longer than the scaler had waited stayed at one worker until the first of them was done. After 250 ms with work queued and nothing finished, flow scaling now adds workers.
+- One worker asked to leave in the middle of a long item held up all other scaling in the pipeline until it was done, on every node and not only on its own. The request is now left with the node, idle workers take it first, and the other nodes are scaled meanwhile. Keyed nodes and nodes that merge state still wait for the worker that was named.
+- Under a full cap a worker could be moved from one node to another and back at each sample. A node now gives up a worker only when it has had more than it needs for a while, or has a fifth more than it needs.
+- Anchor scaling added and removed support workers many times a second (24 to 57 changes in 3 s, now 11 to 19). It takes one away only after half a second of not needing it.
+- A rate or a time per item that was truly zero was taken for "not measured yet" by the averages of anchor scaling and of weighted branches, and the next sample replaced it whole.
+- `processor_budget_factor` in the telemetry could be of another sample than the figures beside it.
+- `BacklogLimit::Auto` counted a message at the size it may have and not the size it has, which with batches of 1,024 on 32 cores let 131,072 inputs wait where about 8,192 are meant. It goes by the messages lately sent.
 - `set_worker_limits` could not raise an anchor above the maximum in its graph, and a `fixed_threads` node did not get its workers back after a cap or limit was lifted.
 - A device node waited on its oldest slot while others stood finished. It now refills those (feature `device`).
 
 Changed (breaking):
+- `PiperControl::set_worker_limits` on an external node or a weighted branch returns the new `ControlError::NotScaled`. It used to return `Ok` and do nothing.
+- `Piper::start` returns `PiperError::InvalidGraph` for a scaling policy with a figure that cannot work (not a number, negative, a ratio outside its range). It used to run with it.
 - `END_EPOCH_SEQ_BASE`, where the seqs of what `end_epoch` emits start, is 2^48 and no longer 2^63.
 - `run_all` returns `PiperError::InvalidGraph` when an external node's handle has not been taken. It used to hang.
 - `Piper::start` refuses a link that a node writes, that nothing reads and that has a limit (a bound, a byte bound or a budget). The node would have stopped for ever once it was full.

@@ -8,6 +8,8 @@
 mod support;
 
 use piper::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -261,6 +263,75 @@ fn a_stage_of_which_few_items_wait_keeps_up() {
             format!("at most {most} workers, never fewer than {queued} items queued")
         })
     });
+}
+
+/// A stage that turns one input into very many outputs says nothing about how
+/// many until the input is finished. The next stage has to grow for what
+/// arrives meanwhile.
+#[test]
+fn a_node_grows_while_its_producer_is_in_a_long_item() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut builder = PipelineGraphBuilder::<u64, String>::new();
+    builder.flow_scaling();
+    let input = builder.input();
+    let stopped = Arc::clone(&stop);
+    let files = inline_node(
+        "files",
+        || -> Res<()> { Ok(()) },
+        move |_: &mut (), _: u64, ctx: &mut NodeContext<u64, String>| {
+            while !stopped.load(Ordering::Relaxed) {
+                for record in 0..10 {
+                    ctx.emit(record);
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        },
+    )
+    .into_node_spec()
+    .fixed_threads(4);
+    let records = builder.add_node(input, files);
+    builder.bounded_link(records, 256);
+    let out = builder.add_node(records, wait_for("records", Duration::from_millis(1)));
+    let piper = Piper::start(config(), builder.finish(out)).unwrap();
+    // The files must end before the pipeline can.
+    let grown = |piper: &Piper<u64, u64, String>| {
+        let reached = reaches(piper, "records", 16);
+        stop.store(true, Ordering::Relaxed);
+        reached
+    };
+    while_fed(piper, grown).unwrap();
+}
+
+/// Until a node has finished an item nothing is known of its rate. It grows
+/// all the same when its workers stay in their first items and more wait.
+#[test]
+fn a_node_grows_before_its_first_item_is_done() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut builder = PipelineGraphBuilder::<u64, String>::new();
+    builder.flow_scaling();
+    let input = builder.input();
+    let stopped = Arc::clone(&stop);
+    let node = inline_node(
+        "long",
+        || -> Res<()> { Ok(()) },
+        move |_: &mut (), x: u64, ctx: &mut NodeContext<u64, String>| {
+            while !stopped.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            ctx.emit(x);
+            Ok(())
+        },
+    )
+    .into_node_spec();
+    let out = builder.add_node(input, node);
+    let piper = Piper::start(config(), builder.finish(out)).unwrap();
+    let grown = |piper: &Piper<u64, u64, String>| {
+        let reached = reaches(piper, "long", 2);
+        stop.store(true, Ordering::Relaxed);
+        reached
+    };
+    while_fed(piper, grown).unwrap();
 }
 
 /// The time an item takes is that of the work alone: not of the wait for the

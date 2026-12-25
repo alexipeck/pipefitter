@@ -52,6 +52,12 @@ pub enum ControlError {
     /// accepted.
     #[error("node `{0}` feeds a keyed node in epoch mode in order, so it keeps one worker")]
     OrderPinned(String),
+    /// [`PiperControl::set_worker_limits`] or
+    /// [`PiperControl::clear_worker_limits`] named an external node, whose
+    /// threads are the caller's own, or a weighted branch, which always has
+    /// one worker. There is nothing to limit.
+    #[error("node `{0}` has no workers that could be limited")]
+    NotScaled(String),
 }
 
 pub(crate) enum Command {
@@ -71,6 +77,8 @@ pub struct PiperControl {
     /// Nodes held to one worker so a keyed node downstream sees each key's
     /// items in the same order every run (epoch mode).
     pub(crate) single_worker: Arc<[bool]>,
+    /// External nodes and weighted branches.
+    pub(crate) unmanaged: Arc<[bool]>,
 }
 
 impl PiperControl {
@@ -79,6 +87,15 @@ impl PiperControl {
             .iter()
             .position(|name| name == node)
             .ok_or_else(|| ControlError::UnknownNode(node.to_string()))
+    }
+
+    /// The node called `node`, if its workers can be limited.
+    fn limited_node(&self, node: &str) -> std::result::Result<usize, ControlError> {
+        let index = self.node_index(node)?;
+        if self.unmanaged[index] {
+            return Err(ControlError::NotScaled(node.to_string()));
+        }
+        Ok(index)
     }
 
     fn send(&self, command: Command) -> std::result::Result<(), ControlError> {
@@ -101,7 +118,7 @@ impl PiperControl {
         if min == 0 || min > max {
             return Err(ControlError::InvalidLimits { min, max });
         }
-        let index = self.node_index(node)?;
+        let index = self.limited_node(node)?;
         if max > 1 && self.single_worker[index] {
             return Err(ControlError::OrderPinned(node.to_string()));
         }
@@ -113,7 +130,7 @@ impl PiperControl {
 
     /// Hands `node` back to its scaler and its own thread settings.
     pub fn clear_worker_limits(&self, node: &str) -> std::result::Result<(), ControlError> {
-        let node = self.node_index(node)?;
+        let node = self.limited_node(node)?;
         self.send(Command::Limits { node, limits: None })
     }
 
@@ -170,11 +187,14 @@ pub(crate) fn clamp_targets(controls: &mut [NodeControl]) {
 #[inline(never)]
 pub(crate) fn enforce(
     active_by_node: &[Vec<usize>],
+    leaving_by_node: &[usize],
     controls: &[NodeControl],
     global_worker_cap: usize,
     draining: bool,
 ) -> Option<ScaleOperation> {
     let managed = |node: usize| !controls[node].is_external && !controls[node].is_weighted_branch;
+    // Workers already asked to leave are not to be asked for again.
+    let staying = |node: usize| active_by_node[node].len() - leaving_by_node[node];
     let settling = |node: usize| {
         controls[node].scaling_state == NodeScalingState::Merging
     };
@@ -182,28 +202,26 @@ pub(crate) fn enforce(
         if let Some((_, max)) = control.limit_override
             && managed(node)
             && !settling(node)
-            && active_by_node[node].len() > max
+            && staying(node) > max
         {
             return Some(ScaleOperation::Remove {
                 node_index: node,
-                worker_id: None,
             });
         }
     }
     let total = active_worker_count(active_by_node);
-    if total > global_worker_cap {
+    if total - leaving_by_node.iter().sum::<usize>() > global_worker_cap {
         // From the node with the most workers above its floor.
         return (0..controls.len())
             .filter(|&node| managed(node) && !settling(node))
             .map(|node| {
                 let floor = controls[node].limit_override.map_or(1, |(min, _)| min);
-                (node, active_by_node[node].len().saturating_sub(floor.max(1)))
+                (node, staying(node).saturating_sub(floor.max(1)))
             })
             .filter(|&(_, spare)| spare > 0)
             .max_by_key(|&(_, spare)| spare)
             .map(|(node_index, _)| ScaleOperation::Remove {
                 node_index,
-                worker_id: None,
             });
     }
     let room = global_worker_cap.saturating_sub(total);

@@ -1025,6 +1025,20 @@ fn a_description_with_a_feeder_link_loses_nothing_at_the_end() {
     assert_eq!(outputs.len(), 30);
 }
 
+/// What `sent` comes to when the feed is held back: once it has not moved
+/// for a while, however slowly the machine gets there.
+fn held_at(sent: &AtomicU64) -> u64 {
+    let (mut taken, mut since, started) = (0, Instant::now(), Instant::now());
+    while since.elapsed() < Duration::from_millis(400) && started.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(10));
+        let now = sent.load(Ordering::Relaxed);
+        if now != taken || now == 0 {
+            (taken, since) = (now, Instant::now());
+        }
+    }
+    taken
+}
+
 /// How many of `total` inputs a batching run takes with nobody reading,
 /// fed in bursts of `burst` with `after` run after each, and how many come
 /// out once somebody reads.
@@ -1056,8 +1070,7 @@ fn taken_in_bursts(
             }
         })
     };
-    std::thread::sleep(Duration::from_millis(600));
-    let taken = sent.load(Ordering::Relaxed);
+    let taken = held_at(&sent);
     let came_out = outputs.count();
     feeder.join().unwrap();
     run.finish().unwrap();
@@ -1072,6 +1085,13 @@ fn the_backlog_limit_holds_for_batches_the_feed_does_not_fill() {
     let pause = |_: &mut piper::Feed<u64>| std::thread::sleep(Duration::from_millis(3));
     let (taken, came_out) = taken_in_bursts(Batching::auto(), BacklogLimit::Auto, 100_000, 20, flush);
     assert!((6_000..20_000).contains(&taken), "default limit, flushed bursts: {taken} taken");
+    assert_eq!(came_out, 100_000);
+    // The default is raised for large messages, and these could be large: a
+    // run that chooses the size itself gets there on a busy machine. What
+    // counts is what they hold, which is twenty.
+    let (taken, came_out) =
+        taken_in_bursts(Batching::fixed(1024), BacklogLimit::Auto, 100_000, 20, flush);
+    assert!((6_000..20_000).contains(&taken), "default limit, small messages of a large size: {taken} taken");
     assert_eq!(came_out, 100_000);
     let (taken, came_out) =
         taken_in_bursts(Batching::fixed(1024), BacklogLimit::Inputs(500), 30_000, 100, pause);
@@ -1211,8 +1231,7 @@ fn taken_in_bursts_behind_a_head(
             }
         })
     };
-    std::thread::sleep(Duration::from_millis(600));
-    let taken = sent.load(Ordering::Relaxed);
+    let taken = held_at(&sent);
     let came_out = outputs.count();
     feeder.join().unwrap();
     run.finish().unwrap();
@@ -1226,6 +1245,13 @@ fn the_backlog_limit_holds_behind_a_batched_head() {
     let (taken, came_out) =
         taken_in_bursts_behind_a_head(Batching::auto(), BacklogLimit::Auto, 100_000, 20, flush);
     assert!((6_000..20_000).contains(&taken), "default limit, flushed bursts: {taken} taken");
+    assert_eq!(came_out, 100_000);
+    // The default is raised for large messages, and these could be large: a
+    // run that chooses the size itself gets there on a busy machine. What
+    // counts is what they hold, which is twenty.
+    let (taken, came_out) =
+        taken_in_bursts_behind_a_head(Batching::fixed(1024), BacklogLimit::Auto, 100_000, 20, flush);
+    assert!((6_000..20_000).contains(&taken), "default limit, small messages of a large size: {taken} taken");
     assert_eq!(came_out, 100_000);
     let (taken, came_out) =
         taken_in_bursts_behind_a_head(Batching::fixed(1024), BacklogLimit::Inputs(500), 30_000, 100, pause);

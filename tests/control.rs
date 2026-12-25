@@ -6,6 +6,8 @@ use piper::{
     anchor, inline_node, keyed_node, node_with_state_merge, PiperWithState,
 };
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -412,5 +414,76 @@ fn a_node_that_orders_a_keyed_node_keeps_one_worker() {
     assert_eq!(control.set_worker_limits("up", 1, 1), Ok(()));
     assert_eq!(control.set_worker_limits("keyed", 1, 4), Ok(()), "the keyed node itself may scale");
     piper.shutdown();
+    piper.join().unwrap();
+}
+
+/// Long enough for a slow machine; only a failure takes this long.
+const LIMIT: Duration = Duration::from_secs(10);
+
+/// A worker asked to leave does so between two items. While it is still in a
+/// long one, the other nodes are scaled as ever.
+#[test]
+fn a_worker_in_a_long_item_does_not_hold_up_other_nodes() {
+    for flow in [true, false] {
+        let mut builder = PipelineGraphBuilder::<u64, String>::new();
+        if flow {
+            builder.flow_scaling();
+        }
+        let (started, stop) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let (inside, stopped) = (Arc::clone(&started), Arc::clone(&stop));
+        let input = builder.input();
+        let long = inline_node(
+            "long",
+            || -> Result<(), String> { Ok(()) },
+            move |_: &mut (), x: u64, ctx: &mut NodeContext<u64, String>| {
+                inside.fetch_add(1, Ordering::Relaxed);
+                while !stopped.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                ctx.emit(x);
+                Ok(())
+            },
+        )
+        .fixed_threads(4);
+        let a = builder.add_node(input, long);
+        let output = builder.add_node(a, busy_node("other"));
+        let piper = Piper::start(PiperConfig::default().global_worker_cap(64), builder.finish(output)).unwrap();
+        let (control, sender, receiver) = (piper.control(), piper.sender(), piper.receiver());
+        for x in 0..4 {
+            sender.send(x).unwrap();
+        }
+        assert!(eventually(LIMIT, || started.load(Ordering::Relaxed) == 4), "four long items");
+        control.set_worker_limits("long", 1, 2).unwrap();
+        control.set_worker_limits("other", 5, 8).unwrap();
+        assert!(eventually(LIMIT, || piper.get_telemetry().node("other").unwrap().active_threads >= 5), "the other node's workers");
+        assert_eq!(piper.get_telemetry().node("long").unwrap().active_threads, 4, "flow={flow}");
+        // The two leave once their items are done, and no more than two.
+        stop.store(true, Ordering::Relaxed);
+        assert!(eventually(LIMIT, || piper.get_telemetry().node("long").unwrap().active_threads == 2), "two workers to leave");
+        for _ in 0..4 {
+            receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        piper.shutdown();
+        piper.join().unwrap();
+    }
+}
+
+/// Limits for a node that has no workers of the pipeline's own are refused:
+/// they would do nothing.
+#[test]
+fn limits_for_an_external_node_are_refused() {
+    let mut builder = PipelineGraphBuilder::<u64, String>::new();
+    let input = builder.input();
+    let (output, token) = builder.add_external_node::<u64, u64>(input, "outside");
+    let output = builder.add_node(output, busy_node("inside"));
+    let mut piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
+    let node = piper.take_external_node(token);
+    let control = piper.control();
+    let refused = Err(ControlError::NotScaled("outside".into()));
+    assert_eq!(control.set_worker_limits("outside", 1, 4), refused);
+    assert_eq!(control.clear_worker_limits("outside"), refused);
+    assert_eq!(control.set_worker_limits("inside", 1, 4), Ok(()));
+    drop(node);
+    piper.abort();
     piper.join().unwrap();
 }

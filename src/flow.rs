@@ -86,6 +86,14 @@ impl Topology {
         &self.producers[link]
     }
 
+    pub(crate) fn input(&self, node: usize) -> usize {
+        self.inputs[node]
+    }
+
+    pub(crate) fn outputs(&self, node: usize) -> &[usize] {
+        &self.outputs[node]
+    }
+
     pub(crate) fn output_link(&self) -> usize {
         self.output_link
     }
@@ -121,6 +129,9 @@ pub(crate) struct LinkRates {
     pub(crate) arrival_rate: f64,
     /// Items arriving on the link per item its producers process.
     pub(crate) ratio: f64,
+    /// Whether more has arrived than `ratio` explains: a producer sends more
+    /// for the item it is on than for those before ([`State::outgrown`]).
+    pub(crate) outgrown: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -211,7 +222,7 @@ pub(crate) fn plan(
         }
         let mut offered = links[link].backlog / nodes[node].drain_secs.max(0.01);
         let planned = produced * links[link].ratio;
-        offered += if measured_source {
+        offered += if measured_source || links[link].outgrown {
             planned.max(links[link].arrival_rate)
         } else {
             planned
@@ -755,6 +766,8 @@ pub(crate) struct NodeSampleInput {
 pub(crate) struct State {
     nodes: Vec<NodeState>,
     ratios: Vec<f64>,
+    /// Arrivals on each link since a producer of it last finished an item.
+    unexplained: Vec<u64>,
     push: Push,
 }
 
@@ -781,6 +794,7 @@ impl State {
                 node_count
             ],
             ratios: vec![1.0; link_count],
+            unexplained: vec![0; link_count],
             push: Push::new(),
         }
     }
@@ -938,12 +952,23 @@ impl State {
     }
 
     /// Items that arrived on `link` against items its producers processed.
+    /// What a producer sends before its item is finished counts with that
+    /// item, however many samples that takes.
     pub(crate) fn observe_link(&mut self, link: usize, arrivals: u64, produced_from: u64) {
+        let arrivals = std::mem::take(&mut self.unexplained[link]).saturating_add(arrivals);
         if produced_from == 0 {
+            self.unexplained[link] = arrivals;
             return;
         }
         let sample = arrivals as f64 / produced_from as f64;
         self.ratios[link] = self.ratios[link] * (1.0 - RATIO_ALPHA) + sample * RATIO_ALPHA;
+    }
+
+    /// Whether more has arrived on `link` since its producers last finished an
+    /// item than `workers` of them send for the item each is on. The ratio
+    /// then says too little, and what arrives is the better figure.
+    pub(crate) fn outgrown(&self, link: usize, workers: usize) -> bool {
+        self.unexplained[link] as f64 > self.ratios[link] * workers.max(1) as f64
     }
 
     /// Takes this tick's per-run measurements of a node's time off the
@@ -1276,6 +1301,7 @@ mod tests {
                 backlog: 0.0,
                 arrival_rate: 0.0,
                 ratio: 1.0,
+                outgrown: false,
             };
             count
         ]
@@ -2028,5 +2054,43 @@ mod tests {
         // The clock running longer on a crowded machine does not move it.
         let planned = state.planning_service_secs(0, 700e-6);
         assert!((planned - 606e-6).abs() < 5e-6, "{planned}");
+    }
+
+    #[test]
+    fn what_a_producer_sends_within_an_item_counts_with_the_item() {
+        let mut state = State::new(1, 2);
+        // An item sends 1,000 over ten samples; each time it ends in the last.
+        for sample in 1..=50 {
+            state.observe_link(1, 100, u64::from(sample % 10 == 0));
+            // From the second sample of the first item on, more has come than
+            // the one per item the link starts with.
+            if sample == 5 {
+                assert!(state.outgrown(1, 1));
+                assert_eq!(state.ratio(1), 1.0);
+            }
+        }
+        assert!(state.ratio(1) > 800.0, "{}", state.ratio(1));
+        assert!(!state.outgrown(1, 1));
+        // The rest of an item like those before explains itself.
+        state.observe_link(1, 500, 0);
+        assert!(!state.outgrown(1, 1));
+        state.observe_link(1, 2_000, 0);
+        assert!(state.outgrown(1, 1));
+    }
+
+    #[test]
+    fn an_outgrown_link_is_planned_from_what_arrives() {
+        // One worker sends 50,000 a second within its first item; the next
+        // node does 10,000 a second each.
+        let topology = chain(2);
+        let nodes = rates(&[0.0, 100.0]);
+        let mut links = links(3);
+        links[1].arrival_rate = 50_000.0;
+        let plan_of = |links: &[LinkRates]| {
+            plan(&topology, &free(2), &nodes, links, &PARAMS).targets
+        };
+        assert_eq!(plan_of(&links), [1, 1]);
+        links[1].outgrown = true;
+        assert_eq!(plan_of(&links), [1, 5]);
     }
 }

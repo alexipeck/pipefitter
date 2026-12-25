@@ -127,6 +127,8 @@ const BACKLOG_BOUNDS: usize = 2;
 /// A feed that sends single items looks at what is waiting once in this
 /// many sends.
 const BACKLOG_LOOK_EVERY: u32 = 32;
+/// How much a message counts in what messages held lately.
+const MESSAGE_ALPHA: f64 = 0.125;
 
 /// A feed held back for what is waiting looks again this often.
 const BACKLOG_PAUSE: Duration = Duration::from_micros(200);
@@ -1488,6 +1490,7 @@ where
         head,
         inputs: AtomicU64::new(0),
         messages: AtomicU64::new(0),
+        lately: AtomicU64::new(1f64.to_bits()),
         backlog: backlog.clone(),
         stopped: AtomicBool::new(false),
         closing: AtomicBool::new(false),
@@ -1903,36 +1906,39 @@ impl Backlog {
         });
     }
 
-    /// Waits while the pipeline holds its most inputs, for a run that
-    /// counts them: before an input is taken, whoever sends it on later.
-    /// With large batches the most is never less than a few messages per
-    /// core, or workers would go without.
     /// Waits while the links hold the most inputs, for a run with a batched
     /// head: messages on the head's links count as the inputs a message has
-    /// held so far (`per_message`), items on the others singly. `size` is
-    /// what a full message holds now.
-    fn hold_queued(&self, per_message: f64, size: usize) {
-        let most = if self.given {
-            self.most
-        } else {
-            self.most.max(BACKLOG_BOUNDS * self.least_messages * size.max(1))
-        } as f64;
+    /// held lately (`per_message`), items on the others singly.
+    fn hold_queued(&self, per_message: f64) {
+        let most = self.most_held(per_message);
         self.wait_while(|| {
             let (_, messages, singles) = (self.waiting)(self.message_links);
             messages as f64 * per_message + singles as f64 >= most && !self.lifted.load(Ordering::Relaxed)
         });
     }
 
+    /// The most inputs that wait in all the links of a run that batches,
+    /// its messages holding `per_message` lately. With large batches the
+    /// default is never less than a few messages per core, or workers would
+    /// go without. What a message may hold does not count: one that is
+    /// flushed or sent on for its time holds far fewer, and a limit raised
+    /// for full ones would let a hundred thousand inputs in.
+    fn most_held(&self, per_message: f64) -> f64 {
+        if self.given {
+            self.most as f64
+        } else {
+            (self.most as f64).max((BACKLOG_BOUNDS * self.least_messages) as f64 * per_message.max(1.0))
+        }
+    }
+
+    /// Waits while the pipeline holds its most inputs, for a run that
+    /// counts them: before an input is taken, whoever sends it on later.
     #[inline]
-    fn hold_inputs(&self, per_message: usize) {
+    fn hold_inputs(&self, per_message: f64) {
         if !self.counts_inputs {
             return;
         }
-        let most = if self.given {
-            self.most as u64
-        } else {
-            (self.most as u64).max((BACKLOG_BOUNDS * self.least_messages * per_message.max(1)) as u64)
-        };
+        let most = self.most_held(per_message) as u64;
         let full = || {
             let held = self
                 .sent
@@ -2015,6 +2021,9 @@ struct Batcher<In> {
     head: usize,
     inputs: AtomicU64,
     messages: AtomicU64,
+    /// Inputs per message over the last few messages (an `f64`'s bits): what
+    /// those that wait in the links hold. Written under the lock.
+    lately: AtomicU64,
     /// The limit on what waits in the links, for a run with no gate.
     backlog: Option<Arc<Backlog>>,
     /// The run takes no more input. Not under the lock: a feed waiting at
@@ -2067,11 +2076,11 @@ where
         // holds whoever sends the message it ends up in.
         if let Some(backlog) = &self.backlog {
             if backlog.counts_inputs {
-                backlog.hold_inputs(self.size_now());
+                backlog.hold_inputs(self.lately());
             } else if backlog.looks.fetch_add(1, Ordering::Relaxed) % BACKLOG_LOOK_EVERY == 0 {
                 // A batched head: what the links hold, looked at every few
                 // inputs whatever becomes of them.
-                backlog.hold_queued(self.mean(), self.size_now());
+                backlog.hold_queued(self.lately());
             }
         }
         let mut state = self.state.lock();
@@ -2154,6 +2163,8 @@ where
         }
         self.inputs.fetch_add(count as u64, Ordering::Relaxed);
         self.messages.fetch_add(1, Ordering::Relaxed);
+        let lately = self.lately() + (count as f64 - self.lately()) * MESSAGE_ALPHA;
+        self.lately.store(lately.to_bits(), Ordering::Relaxed);
         let sent = match &mut state.link {
             BatchLink::Plain(sender) => sender.send(message),
             BatchLink::Epochs(sender) => {
@@ -2210,6 +2221,11 @@ where
             return;
         }
         self.stopped.store(true, Ordering::Release);
+    }
+
+    /// Inputs per message over the last few messages; 1 before the first.
+    fn lately(&self) -> f64 {
+        f64::from_bits(self.lately.load(Ordering::Relaxed))
     }
 
     /// Inputs per message over the run so far; 1 before the first message.

@@ -924,11 +924,13 @@ pub struct NodeScalePolicy {
     /// link is growing, as long as it runs fewer workers than the scaler wants
     /// for it and neither its output link nor the pipeline's output link is
     /// growing. Default 1.0. Flow scaling does not use it.
+    /// [`Piper::start`] refuses anything but a finite number above 0.
     pub target_queue_seconds: f64,
     /// Anchor scaling: the node counts as under-used while its backlog is at
     /// or below this many seconds and its busy ratio is below
     /// `underutilized_busy_ratio`. Flow scaling: the time in which the node is
-    /// sized to work its queue off. Default 0.25.
+    /// sized to work its queue off. Default 0.25. [`Piper::start`] refuses
+    /// anything but a finite number of 0 or above.
     pub low_queue_seconds: f64,
     /// How long the node must stay under-used (anchor scaling), or above its
     /// target worker count (flow scaling), before one worker is retired.
@@ -936,7 +938,8 @@ pub struct NodeScalePolicy {
     pub scale_down_after: Duration,
     /// Anchor scaling: the [`NodeSnapshot::busy_ratio`] below which a node
     /// with a short backlog counts as under-used. Default 0.35. Flow scaling
-    /// does not use it.
+    /// does not use it. [`Piper::start`] refuses anything but 0 to 1; with 0
+    /// anchor scaling never takes a worker from the node.
     pub underutilized_busy_ratio: f64,
 }
 
@@ -5824,6 +5827,8 @@ struct WeightedBranchArmState {
     drain_rate_ewma: f64,
     net_rate_ewma: f64,
     smoothed_len: f64,
+    /// Whether an item has arrived, so that the figures above are measured.
+    known: bool,
     ready: bool,
 }
 
@@ -5835,6 +5840,7 @@ impl Default for WeightedBranchArmState {
             drain_rate_ewma: 0.0,
             net_rate_ewma: 0.0,
             smoothed_len: 0.0,
+            known: false,
             ready: false,
         }
     }
@@ -5902,9 +5908,12 @@ impl WeightedBranchController {
         let drain_rate = delta_drains as f64 / elapsed_secs;
         let net_rate = arrival_rate - drain_rate;
 
-        arm.drain_rate_ewma = ewma_alpha(arm.drain_rate_ewma, drain_rate, alpha);
-        arm.net_rate_ewma = ewma_alpha(arm.net_rate_ewma, net_rate, alpha);
-        arm.smoothed_len = ewma_alpha(arm.smoothed_len, queue_len as f64, alpha);
+        let known = arm.known;
+        arm.known = arrivals > 0;
+        let smooth = |previous: f64, sample: f64| ewma(known.then_some(previous), sample, alpha);
+        arm.drain_rate_ewma = smooth(arm.drain_rate_ewma, drain_rate);
+        arm.net_rate_ewma = smooth(arm.net_rate_ewma, net_rate);
+        arm.smoothed_len = smooth(arm.smoothed_len, queue_len as f64);
 
         if arm.smoothed_len >= 1.0 || arm.net_rate_ewma > 0.0 {
             arm.ready = true;
@@ -5968,14 +5977,6 @@ impl WeightedBranchController {
 
     fn virtual_capacity(drain_rate_ewma: f64, target_queue_seconds: f64) -> usize {
         (drain_rate_ewma * target_queue_seconds).ceil().max(1.0) as usize
-    }
-}
-
-fn ewma_alpha(previous: f64, sample: f64, alpha: f64) -> f64 {
-    if previous == 0.0 {
-        sample
-    } else {
-        (previous * (1.0 - alpha)) + (sample * alpha)
     }
 }
 
@@ -6225,6 +6226,7 @@ impl NodeControl {
     }
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct NodeControl {
     is_external: bool,
     is_weighted_branch: bool,
@@ -6276,6 +6278,11 @@ struct NodeControl {
     settle_samples: u32,
     settle_observed_work: bool,
     scale_down_eligible_since: Option<Instant>,
+    /// Anchor scaling, a node without thread settings: since when it has had
+    /// more workers than are wanted for it.
+    over_desired_since: Option<Instant>,
+    /// Workers that were asked to leave and have not yet.
+    leaving: usize,
     last_anchor_pressure_reason: Option<AnchorPressureReason>,
     last_operation: Option<(ScaleDirection, Instant)>,
     times: NodeTimes,
@@ -6312,6 +6319,9 @@ struct LinkControl {
     /// How full a bounded link is, smoothed: 1 at its bound. 0 for a link
     /// without one.
     fill: f64,
+    /// Whether an item has ever arrived, so that the figures above are
+    /// measured.
+    known: bool,
 }
 
 impl LinkControl {
@@ -6337,11 +6347,12 @@ impl Default for LinkControl {
             net_rate: 0.0,
             trend: QueueTrend::Starved,
             fill: 0.0,
+            known: false,
         }
     }
 }
 
-fn resolve_scale_policy<E>(mut policy: NodeScalePolicy) -> Result<ResolvedScalePolicy, E>
+fn resolve_scale_policy<E>(node: &str, mut policy: NodeScalePolicy) -> Result<ResolvedScalePolicy, E>
 where
     E: Debug + Display + Send + 'static,
 {
@@ -6357,6 +6368,22 @@ where
     }
     if policy.max_threads == 0 || policy.initial_threads == 0 {
         return Err(PiperError::InvalidThreadCount);
+    }
+    let reject = |field: &str, value: f64, wants: &str| {
+        Err(PiperError::InvalidGraph {
+            message: format!("node `{node}`: NodeScalePolicy::{field} is {value}, it has to be {wants}"),
+        })
+    };
+    let (target, low, ratio) =
+        (policy.target_queue_seconds, policy.low_queue_seconds, policy.underutilized_busy_ratio);
+    if !(target > 0.0 && target.is_finite()) {
+        return reject("target_queue_seconds", target, "a number above 0");
+    }
+    if !(low >= 0.0 && low.is_finite()) {
+        return reject("low_queue_seconds", low, "0 or a number above it");
+    }
+    if !(0.0..=1.0).contains(&ratio) {
+        return reject("underutilized_busy_ratio", ratio, "from 0 to 1");
     }
     Ok(ResolvedScalePolicy {
         max_threads: policy.max_threads,
@@ -6406,6 +6433,7 @@ where
 }
 
 fn resolve_thread_policy<E>(
+    node: &str,
     is_anchor: bool,
     hints: ThreadPolicyHints,
 ) -> Result<ResolvedThreadPolicy, E>
@@ -6432,7 +6460,7 @@ where
         if let Some(initial_threads) = hints.initial_threads {
             policy.initial_threads = initial_threads;
         }
-        return Ok(ResolvedThreadPolicy::Scalable(resolve_scale_policy(policy)?));
+        return Ok(ResolvedThreadPolicy::Scalable(resolve_scale_policy(node, policy)?));
     }
 
     Ok(ResolvedThreadPolicy::ImplicitSupport)
@@ -6474,6 +6502,8 @@ where
             settle_samples: 0,
             settle_observed_work: false,
             scale_down_eligible_since: None,
+            over_desired_since: None,
+            leaving: 0,
             last_anchor_pressure_reason: None,
             last_operation: None,
             times: NodeTimes::default(),
@@ -7236,6 +7266,7 @@ where
                 // nothing: the node scales like any other. Explicit thread
                 // hints on it still apply.
                 let thread_policy = resolve_thread_policy(
+                    &stage.name,
                     stage.is_anchor && !(extras.flow_scaling && !extras.fixed_mode),
                     stage.thread_hints,
                 )?;
@@ -7483,6 +7514,10 @@ where
                     names: runtime_stages.iter().map(|stage| stage.name.clone()).collect(),
                     fixed_mode: extras.fixed_mode,
                     single_worker: single_worker_for_order.into(),
+                    unmanaged: runtime_stages
+                        .iter()
+                        .map(|stage| stage.is_external || stage.weighted_branch_config.is_some())
+                        .collect(),
                 },
                 receiver,
             )
@@ -9380,6 +9415,7 @@ where
         shutdown.load(Ordering::Acquire),
         abort.load(Ordering::Acquire),
         pending_scale.is_some(),
+        1.0,
         &resources,
         host.sample(true),
     );
@@ -9398,6 +9434,7 @@ where
             &mut parked,
             &mut controls,
             &mut pending_scale,
+            &mut leaving,
             &shutdown,
             &abort,
             &internal_failure_receiver,
@@ -9542,7 +9579,6 @@ where
                     source_held.swap(0, Ordering::Relaxed),
                     spare.sample(),
                 );
-                snapshot.write().processor_budget_factor = flow_state.push_level();
             }
             #[cfg(feature = "control")]
             control::clamp_targets(&mut controls);
@@ -9634,7 +9670,6 @@ where
                 &links,
                 &workers,
                 &mut leaving,
-                &mut pending_scale,
                 &mut finishing_most,
             );
         }
@@ -9644,15 +9679,23 @@ where
             && stored_failure.is_none()
             && pending_scale.is_none()
         {
-            #[cfg(feature = "control")]
-            let forced = control::enforce(&active_by_node, &controls, global_worker_cap, draining);
-            #[cfg(not(feature = "control"))]
-            let forced = None;
-            leaving.retain(|worker_id| workers[*worker_id].active_node.is_some());
             let leaving_by_node: Vec<usize> = active_by_node
                 .iter()
                 .map(|active| active.iter().filter(|id| leaving.contains(id)).count())
                 .collect();
+            for (control, count) in controls.iter_mut().zip(&leaving_by_node) {
+                control.leaving = *count;
+            }
+            #[cfg(feature = "control")]
+            let forced = control::enforce(
+                &active_by_node,
+                &leaving_by_node,
+                &controls,
+                global_worker_cap,
+                draining,
+            );
+            #[cfg(not(feature = "control"))]
+            let forced = None;
             let operation = forced.or_else(|| if flow_scaling {
                 choose_flow_operation(
                     &active_by_node,
@@ -9718,33 +9761,43 @@ where
                 }
                 (operation, _) => operation,
             };
-            // Several removals at once: all but one are asked to leave here
-            // and park on their own; the last goes the usual way, which is
-            // also the only way for a keyed node or one that merges state.
+            // Workers of a plain node are asked to leave here and park on
+            // their own, between two items; meanwhile the other nodes are
+            // scaled as ever. Never the last one that is staying: a node
+            // keeps a worker, also for the epoch it has open. A keyed node
+            // or one that merges state gives workers up one at a time below,
+            // and nothing else is scaled until that is through.
             let operation = match operation {
-                Some(ScaleOperation::RemoveMany { node_index, count }) => {
-                    let plain = links[stages[node_index].input_link].router.is_none()
-                        && !node_has_merge_state(&stages[node_index]);
-                    let staying: Vec<usize> = active_by_node[node_index]
+                Some(
+                    ScaleOperation::RemoveMany { node_index, .. }
+                    | ScaleOperation::Remove { node_index },
+                ) if links[stages[node_index].input_link].router.is_none()
+                    && !node_has_merge_state(&stages[node_index]) =>
+                {
+                    let count = match operation {
+                        Some(ScaleOperation::RemoveMany { count, .. }) => count,
+                        _ => 1,
+                    };
+                    let mut staying: Vec<usize> = active_by_node[node_index]
                         .iter()
+                        .rev()
                         .copied()
                         .filter(|id| !leaving.contains(id))
                         .collect();
-                    if plain {
-                        let extra = count.saturating_sub(1).min(staying.len().saturating_sub(2));
-                        for worker_id in staying.iter().rev().take(extra) {
-                            if let Some(retire) = workers[*worker_id].retire.as_ref() {
-                                retire.request_cleanup();
-                                leaving.push(*worker_id);
-                            }
+                    // Those with nothing to do go at once.
+                    staying.sort_by_key(|id| {
+                        workers[*id].stats.phase.load(Ordering::Relaxed) == PHASE_WORKING
+                    });
+                    for worker_id in staying.iter().take(count.min(staying.len().saturating_sub(1))) {
+                        if let Some(retire) = workers[*worker_id].retire.as_ref() {
+                            retire.request_cleanup();
+                            leaving.push(*worker_id);
                         }
                     }
-                    // The last one goes the tracked way; never the node's
-                    // only worker that is staying.
-                    (staying.len() > 1).then(|| ScaleOperation::Remove {
-                        node_index,
-                        worker_id: staying.first().copied(),
-                    })
+                    None
+                }
+                Some(ScaleOperation::RemoveMany { node_index, .. }) => {
+                    Some(ScaleOperation::Remove { node_index })
                 }
                 operation => operation,
             };
@@ -9825,22 +9878,10 @@ where
                     }
                     // Scaling floor: never retire a node's last worker. A node
                     // with an open epoch must keep a worker to finish it.
-                    ScaleOperation::Remove { node_index, .. }
-                        if active_by_node[node_index]
-                            .iter()
-                            .filter(|id| !leaving.contains(id))
-                            .count()
-                            <= 1 => {}
-                    ScaleOperation::Remove {
-                        node_index,
-                        worker_id,
-                    } => {
-                        if let Some(worker_id) = worker_id.or_else(|| {
-                            active_by_node[node_index]
-                                .iter()
-                                .copied()
-                                .find(|id| !leaving.contains(id))
-                        }) {
+                    ScaleOperation::Remove { node_index }
+                        if active_by_node[node_index].len() <= 1 => {}
+                    ScaleOperation::Remove { node_index } => {
+                        if let Some(&worker_id) = active_by_node[node_index].first() {
                             if let Some(router) = &links[stages[node_index].input_link].router {
                                 // A keyed node's worker leaves through its
                                 // queue: it hands its keys on, then retires.
@@ -9874,12 +9915,6 @@ where
                                         controls[node_index].scaling_state =
                                             NodeScalingState::Merging;
                                     }
-                            } else if let Some(retire) = workers[worker_id].retire.as_ref() {
-                                retire.request_cleanup();
-                                pending_scale = Some(PendingScale::Remove {
-                                    worker_id,
-                                    node_index,
-                                });
                             }
                         }
                     }
@@ -9899,8 +9934,9 @@ where
             global_worker_cap,
             shutdown.load(Ordering::Acquire),
             abort.load(Ordering::Acquire),
-            pending_scale.is_some(),
-            &resources,
+            pending_scale.is_some() || !leaving.is_empty(),
+            flow_state.push_level(),
+        &resources,
             host.sample(true),
         );
 
@@ -9983,6 +10019,7 @@ where
         shutdown.load(Ordering::Acquire),
         abort.load(Ordering::Acquire),
         false,
+        flow_state.push_level(),
         &resources,
         host.sample(true),
     );
@@ -11105,6 +11142,7 @@ fn drain_worker_events<E>(
     parked: &mut Vec<usize>,
     controls: &mut [NodeControl],
     pending_scale: &mut Option<PendingScale>,
+    leaving: &mut Vec<usize>,
     shutdown: &Arc<AtomicBool>,
     abort: &Arc<AtomicBool>,
     internal_failures: &channel::Receiver<InternalFailure>,
@@ -11161,6 +11199,12 @@ fn drain_worker_events<E>(
                 parked.push(worker_id);
                 if let Some(state) = returned_state {
                     returned_states.push(state);
+                }
+
+                if let Some(position) = leaving.iter().position(|id| *id == worker_id) {
+                    leaving.swap_remove(position);
+                    record_node_operation(controls, node_index, ScaleDirection::Remove);
+                    mark_node_settling(controls, node_index);
                 }
 
                 match pending_scale {
@@ -11290,6 +11334,7 @@ fn drain_worker_events<E>(
                 if !parked.contains(&worker_id) {
                     parked.push(worker_id);
                 }
+                leaving.retain(|id| *id != worker_id);
                 if pending_scale_involves_worker(pending_scale.as_ref(), worker_id) {
                     *pending_scale = None;
                 }
@@ -11336,12 +11381,11 @@ fn hand_on_retirements<E>(
     links: &[Link],
     workers: &[WorkerSlot<E>],
     leaving: &mut [usize],
-    pending_scale: &mut Option<PendingScale>,
     finishing_most: &mut [usize],
 ) where
     E: Debug + Display + Send + 'static,
 {
-    if leaving.is_empty() && !matches!(pending_scale, Some(PendingScale::Remove { .. })) {
+    if leaving.is_empty() {
         finishing_most.fill(0);
         return;
     }
@@ -11353,11 +11397,7 @@ fn hand_on_retirements<E>(
         {
             continue;
         }
-        let pending = match pending_scale {
-            Some(PendingScale::Remove { worker_id, .. }) => Some(*worker_id),
-            _ => None,
-        };
-        let asked = |id: &usize| pending == Some(*id) || leaving.contains(id);
+        let asked = |id: &usize| leaving.contains(id);
         let held_up: Vec<usize> =
             active.iter().copied().filter(|id| asked(id) && finished_none(*id)).collect();
         if held_up.is_empty() {
@@ -11379,15 +11419,8 @@ fn hand_on_retirements<E>(
                 continue;
             }
             to_retire.request_cleanup();
-            match pending_scale {
-                Some(PendingScale::Remove { worker_id, .. }) if *worker_id == from => {
-                    *worker_id = to;
-                }
-                _ => {
-                    if let Some(entry) = leaving.iter_mut().find(|id| **id == from) {
-                        *entry = to;
-                    }
-                }
+            if let Some(entry) = leaving.iter_mut().find(|id| **id == from) {
+                *entry = to;
             }
         }
     }
@@ -11456,6 +11489,10 @@ const WORKING_ALL_THE_TIME: f64 = 0.8;
 const FULL_LINK: f64 = 0.75;
 const SETTLE_IDLE_SAMPLES: u32 = 20;
 const DEFAULT_BACKLOG_DRAIN_SECS: f64 = 1.0;
+/// How long a node without thread settings must have more workers than are
+/// wanted for it before anchor scaling takes one away. As the default of
+/// `NodeScalePolicy::scale_down_after`.
+const SUPPORT_SCALE_DOWN_AFTER: Duration = Duration::from_millis(500);
 
 fn sample_links(links: &[Link], elapsed: Duration, controls: &mut [LinkControl]) {
     let seconds = elapsed.as_secs_f64().max(0.000_001);
@@ -11479,12 +11516,20 @@ fn sample_links(links: &[Link], elapsed: Duration, controls: &mut [LinkControl])
         controls[index].delta_arrivals = delta_arrivals;
         controls[index].previous_len = previous_len;
         controls[index].len = len;
+        // The first sample with an arrival counts in full, from then on a
+        // rate of zero is a rate like any other.
+        let known = controls[index].known;
+        controls[index].known = arrivals > 0;
+        let smooth = |previous: f64, sample: f64, alpha: f64| {
+            ewma(known.then_some(previous), sample, alpha)
+        };
         controls[index].arrival_rate =
-            ewma(controls[index].arrival_rate, arrival_rate, RATE_EWMA_ALPHA);
-        controls[index].drain_rate = ewma(controls[index].drain_rate, drain_rate, RATE_EWMA_ALPHA);
-        controls[index].net_rate = ewma(controls[index].net_rate, net_rate, RATE_EWMA_ALPHA);
-        controls[index].smoothed_len = ewma(controls[index].smoothed_len, len as f64, 0.25);
-        controls[index].fill = ewma(controls[index].fill, link.fill(len), 0.25);
+            smooth(controls[index].arrival_rate, arrival_rate, RATE_EWMA_ALPHA);
+        controls[index].drain_rate =
+            smooth(controls[index].drain_rate, drain_rate, RATE_EWMA_ALPHA);
+        controls[index].net_rate = smooth(controls[index].net_rate, net_rate, RATE_EWMA_ALPHA);
+        controls[index].smoothed_len = smooth(controls[index].smoothed_len, len as f64, 0.25);
+        controls[index].fill = smooth(controls[index].fill, link.fill(len), 0.25);
         controls[index].trend = classify_queue_trend(
             len,
             previous_len,
@@ -11495,11 +11540,11 @@ fn sample_links(links: &[Link], elapsed: Duration, controls: &mut [LinkControl])
     }
 }
 
-fn ewma(previous: f64, sample: f64, alpha: f64) -> f64 {
-    if previous == 0.0 {
-        sample
-    } else {
-        (previous * (1.0 - alpha)) + (sample * alpha)
+/// The next value of a smoothed figure; `None` when there is none yet.
+fn ewma(previous: Option<f64>, sample: f64, alpha: f64) -> f64 {
+    match previous {
+        Some(previous) => (previous * (1.0 - alpha)) + (sample * alpha),
+        None => sample,
     }
 }
 
@@ -11637,7 +11682,7 @@ fn collect_node_samples<E>(
         if sample.processed_items > 0 && sample.process_nanos > 0 {
             let service_time = sample.process_nanos as f64 / sample.processed_items as f64;
             control.service_time_ewma =
-                ewma(control.service_time_ewma, service_time, SERVICE_EWMA_ALPHA);
+                ewma((control.service_time_ewma > 0.0).then_some(control.service_time_ewma), service_time, SERVICE_EWMA_ALPHA);
             control.per_worker_throughput = 1_000_000_000.0 / control.service_time_ewma.max(1.0);
         }
 
@@ -11681,6 +11726,7 @@ fn update_desired_workers<E>(
 ) where
     E: Debug + Display + Send + 'static,
 {
+    let now = Instant::now();
     for node_index in 0..controls.len() {
         if controls[node_index].is_external {
             controls[node_index].desired_workers = 0;
@@ -11724,11 +11770,13 @@ fn update_desired_workers<E>(
             }
             ResolvedThreadPolicy::ImplicitSupport => {
                 if throughput > 0.0 {
-                    let mut required_rate = input.arrival_rate.max(0.0);
+                    // The backlog counts also while it does not grow: with
+                    // the workers for the arrivals alone it would stay, and
+                    // a worker added when it grew would be taken away again.
+                    let mut required_rate = input.arrival_rate.max(0.0)
+                        + effective_backlog_len(input) / DEFAULT_BACKLOG_DRAIN_SECS;
                     if input.trend.is_growing() {
                         required_rate += input.net_rate.max(0.0);
-                        required_rate +=
-                            effective_backlog_len(input) / DEFAULT_BACKLOG_DRAIN_SECS;
                     }
                     (required_rate / throughput).ceil().max(1.0) as usize
                 } else if input.trend.is_growing() {
@@ -11739,11 +11787,17 @@ fn update_desired_workers<E>(
                 .max(1)
             }
         };
-        controls[node_index].desired_workers = if falls_behind {
+        let desired = if falls_behind {
             desired.max(active.saturating_add(1).min(most))
         } else {
             desired
         };
+        controls[node_index].desired_workers = desired;
+        if active > desired {
+            controls[node_index].over_desired_since.get_or_insert(now);
+        } else {
+            controls[node_index].over_desired_since = None;
+        }
     }
 }
 
@@ -11765,7 +11819,6 @@ enum ScaleOperation {
     },
     Remove {
         node_index: usize,
-        worker_id: Option<usize>,
     },
 }
 
@@ -11831,6 +11884,10 @@ const FLOW_TARGET_UTILIZATION: f64 = 0.7;
 /// second worker (a four-node chain of them ran 8% faster at two workers
 /// each), and the processor budget already keeps their counts low.
 const FLOW_MIN_SCALE_SERVICE: Duration = Duration::ZERO;
+/// How long a node's workers are in their first items, on average, before
+/// flow scaling adds to them without knowing how long an item takes. A cold
+/// first item (a connection, a model to load) is often over by then.
+const UNMEASURED_AFTER: Duration = Duration::from_millis(250);
 /// Most workers flow scaling adds to one node in one tick.
 const FLOW_MAX_ADD: usize = 32;
 const FLOW_SCALE_DOWN_AFTER: Duration = Duration::from_millis(500);
@@ -11881,14 +11938,18 @@ fn update_flow_targets(
         );
         state.observe_off_cpu(node, &control.off_cpu_samples, spare);
     }
+    let mut outgrown = vec![false; links.len()];
     for (link, control) in links.iter().enumerate() {
-        let produced_from: u64 = topology
-            .producers(link)
-            .iter()
-            .filter(|producer| !controls[**producer].is_external)
-            .map(|producer| controls[*producer].last_sample_processed)
-            .sum();
+        // What an external node or the source sends cannot be set against
+        // items, and those links are planned from what arrives.
+        let producers = topology.producers(link);
+        if producers.is_empty() || producers.iter().any(|&producer| controls[producer].is_external) {
+            continue;
+        }
+        let produced_from = producers.iter().map(|&node| controls[node].last_sample_processed).sum();
         state.observe_link(link, control.delta_arrivals, produced_from);
+        let workers = producers.iter().map(|&node| active_by_node[node].len()).sum();
+        outgrown[link] = state.outgrown(link, workers);
     }
     // Beside other work the pipeline's threads get only their share of the
     // cores. Unless told to keep to that share, the budget grows while more
@@ -11969,7 +12030,11 @@ fn update_flow_targets(
         .map(|(node, control)| flow::NodeRates {
             service_secs: state.planning_service_secs(node, occupied_service_secs(control)),
             cpu_secs: state.cpu_secs(node, occupied_service_secs(control)),
-            active: active_by_node[node].len(),
+            active: if state.planning_service_secs(node, occupied_service_secs(control)) > 0.0 {
+                active_by_node[node].len()
+            } else {
+                unmeasured_target(topology, node, links, control, active_by_node[node].len(), cpu_budget)
+            },
             drain_secs: match control.thread_policy {
                 ResolvedThreadPolicy::Scalable(policy) => policy.low_queue_seconds,
                 _ => FLOW_DRAIN_SECS,
@@ -12001,6 +12066,7 @@ fn update_flow_targets(
                 control.arrival_rate.max(0.0)
             },
             ratio: state.ratio(link),
+            outgrown: outgrown[link],
         })
         .collect();
     let plan = flow::plan(
@@ -12051,6 +12117,29 @@ fn seed_flow_state(seed: &profile::Profile, state: &mut flow::State, controls: &
     }
 }
 
+/// Flow scaling, a node that has not finished an item yet, so that nothing
+/// is known of its rate: twice its workers each time they have been in their
+/// items for a while and more items wait. No more than the processors the
+/// pipeline may use, as the work may be computing, and none against a full
+/// output, where the time may be spent waiting for room.
+fn unmeasured_target(
+    topology: &flow::Topology,
+    node: usize,
+    links: &[LinkControl],
+    control: &NodeControl,
+    active: usize,
+    cpu_budget: f64,
+) -> usize {
+    let each_nanos = control.occupied_pending / active.max(1) as f64;
+    if each_nanos < UNMEASURED_AFTER.as_nanos() as f64
+        || topology.outputs(node).iter().any(|&link| links[link].is_full())
+    {
+        return active;
+    }
+    let queued = links[topology.input(node)].len;
+    (active * 2).min(active + queued).min(cpu_budget as usize).max(active)
+}
+
 /// Seconds a worker of the node is taken up per item, zero while unknown.
 fn occupied_service_secs(control: &NodeControl) -> f64 {
     control.occupied_service_secs
@@ -12069,6 +12158,10 @@ fn choose_flow_operation(
     // The node furthest above its target, and whether it has been above it
     // long enough to shrink without being asked to make room.
     let mut most_over: Option<(usize, usize, bool)> = None;
+    // The same among the nodes that may make room: above their target for
+    // long enough, or by a good part of their workers. Two nodes whose
+    // targets move by one and back would else hand a worker to and fro.
+    let mut most_spare: Option<(usize, usize)> = None;
     for (node, control) in controls.iter().enumerate() {
         // Workers already asked to leave are not surplus again.
         let active = active_by_node[node].len().saturating_sub(leaving_by_node[node]);
@@ -12082,6 +12175,10 @@ fn choose_flow_operation(
             let excess = active - control.desired_workers.max(1);
             if most_over.is_none_or(|(_, most, _)| excess > most) {
                 most_over = Some((node, excess, ripe));
+            }
+            let clear = ripe || excess * 5 >= active;
+            if clear && most_spare.is_none_or(|(_, most)| excess > most) {
+                most_spare = Some((node, excess));
             }
         }
     }
@@ -12113,11 +12210,15 @@ fn choose_flow_operation(
         let gap = controls[node].desired_workers - active_by_node[node].len();
         if room == 0 {
             // Make room first, without waiting out the hold: as many as the
-            // node below its target is short of, from the node furthest over.
-            return most_over.map(|(node_index, excess, _)| ScaleOperation::RemoveMany {
-                node_index,
-                count: excess.min(gap).max(1),
-            });
+            // node below its target is short of and are not leaving already,
+            // from the node furthest over.
+            let wanted = gap.saturating_sub(leaving_by_node.iter().sum());
+            return most_spare
+                .filter(|_| wanted > 0)
+                .map(|(node_index, excess)| ScaleOperation::RemoveMany {
+                    node_index,
+                    count: excess.min(wanted),
+                });
         }
         // A node still on a profile's figures takes its whole gap: the
         // profile has seen it at that size.
@@ -12152,10 +12253,12 @@ fn choose_flow_operation(
                 count: excess,
             })
         }
-        Some((node_index, _, true)) => Some(ScaleOperation::Remove {
-            node_index,
-            worker_id: None,
-        }),
+        // One at a time: the next when this one has gone.
+        Some((node_index, _, true)) if leaving_by_node[node_index] == 0 => {
+            Some(ScaleOperation::Remove {
+                node_index,
+            })
+        }
         _ => None,
     }
 }
@@ -12192,7 +12295,7 @@ where
         let ResolvedThreadPolicy::Scalable(policy) = controls[node_index].thread_policy else {
             continue;
         };
-        if !node_can_scale(&controls[node_index]) {
+        if !node_can_step(&controls[node_index]) {
             continue;
         }
         if downstream_blocks_scale_up(links, nodes, node_index, output_link) {
@@ -12246,7 +12349,7 @@ where
                 continue;
             }
             if active_by_node[consumer_index].len() < controls[consumer_index].desired_workers
-                && node_can_scale(&controls[consumer_index])
+                && node_can_step(&controls[consumer_index])
                 && !downstream_blocks_scale_up(links, nodes, consumer_index, output_link)
             {
                 return add_or_rebalance_for_node(
@@ -12304,7 +12407,7 @@ where
             if links[nodes[producer_index].input_link].trend == QueueTrend::Starved {
                 continue;
             }
-            if !node_can_scale(&controls[producer_index])
+            if !node_can_step(&controls[producer_index])
                 || downstream_blocks_scale_up(links, nodes, producer_index, output_link)
             {
                 continue;
@@ -12338,7 +12441,7 @@ where
     let now = Instant::now();
     for node_index in 0..controls.len() {
         if active_by_node[node_index].len() <= controls[node_index].worker_limits().0
-            || !node_can_scale(&controls[node_index])
+            || !node_can_step(&controls[node_index])
         {
             continue;
         }
@@ -12359,7 +12462,6 @@ where
                 }
                 return Some(ScaleOperation::Remove {
                     node_index,
-                    worker_id: None,
                 });
             }
             ResolvedThreadPolicy::ImplicitSupport => {
@@ -12371,9 +12473,16 @@ where
                 if links[nodes[node_index].input_link].trend.is_growing() {
                     continue;
                 }
+                // Held a while, or a node whose load is just under what some
+                // workers can do gains and loses one all the time.
+                if controls[node_index]
+                    .over_desired_since
+                    .is_none_or(|since| now.duration_since(since) < SUPPORT_SCALE_DOWN_AFTER)
+                {
+                    continue;
+                }
                 return Some(ScaleOperation::Remove {
                     node_index,
-                    worker_id: None,
                 });
             }
             ResolvedThreadPolicy::Fixed(_) => {}
@@ -12410,6 +12519,11 @@ fn node_can_scale(control: &NodeControl) -> bool {
         && control.scaling_state != NodeScalingState::Merging
 }
 
+/// As [`node_can_scale`], for anchor scaling: one change of a node at a time.
+fn node_can_step(control: &NodeControl) -> bool {
+    node_can_scale(control) && control.leaving == 0
+}
+
 fn node_has_merge_state<E>(node: &RuntimeNode<E>) -> bool
 where
     E: Debug + Display + Send + 'static,
@@ -12431,6 +12545,10 @@ fn add_or_rebalance_for_node(
         });
     }
 
+    // One worker is making room already.
+    if controls.iter().any(|control| control.leaving > 0) {
+        return None;
+    }
     for anchor_index in anchor_node_indices(controls).collect::<Vec<_>>() {
         if node_index != anchor_index
             && matches!(
@@ -12438,13 +12556,12 @@ fn add_or_rebalance_for_node(
                 ResolvedThreadPolicy::Scalable(_)
             )
             && active_by_node[anchor_index].len() > 1
-            && node_can_scale(&controls[anchor_index])
+            && node_can_step(&controls[anchor_index])
         {
             controls[anchor_index].last_anchor_pressure_reason =
                 Some(AnchorPressureReason::BudgetPressure);
             return Some(ScaleOperation::Remove {
                 node_index: anchor_index,
-                worker_id: None,
             });
         }
     }
@@ -12506,6 +12623,7 @@ fn update_snapshot<E>(
     shutdown_requested: bool,
     abort_requested: bool,
     pending_scale_operation: bool,
+    processor_budget_factor: f64,
     resources: &resources::ResourceSet,
     host: (Option<u64>, Option<u64>),
 ) where
@@ -12630,6 +12748,7 @@ fn update_snapshot<E>(
     snapshot.shutdown_requested = shutdown_requested;
     snapshot.abort_requested = abort_requested;
     snapshot.pending_scale_operation = pending_scale_operation;
+    snapshot.processor_budget_factor = processor_budget_factor;
 }
 
 fn node_time_split(
@@ -12783,6 +12902,8 @@ mod tests {
             settle_samples: 0,
             settle_observed_work: false,
             scale_down_eligible_since: None,
+            over_desired_since: None,
+            leaving: 0,
             last_anchor_pressure_reason: None,
             last_operation: None,
             times: NodeTimes::default(),
@@ -13163,12 +13284,279 @@ mod tests {
             link(QueueTrend::Stable),
             link(QueueTrend::Growing),
         ];
-        let mut controls = vec![scalable_control(4)];
+        let mut controls = vec![scalable_control(4), support_control()];
         controls[0].backlog_seconds = 2.0;
         controls[0].desired_workers = 3;
+        controls[1].desired_workers = 3;
         let nodes = linear_runtime_nodes(active.len());
 
+        // Neither the scalable node nor the one that writes the output, nor
+        // that one when its own input is full.
         assert!(choose_scale_operation(&links, &active, &mut controls, &nodes, 2, 8).is_none());
+        let mut full = links.clone();
+        full[1].fill = 1.0;
+        assert!(choose_scale_operation(&full, &active, &mut controls, &nodes, 2, 8).is_none());
+        // With an output that is read, both of them.
+        let mut read = links.clone();
+        read[2] = link(QueueTrend::Stable);
+        assert!(matches!(
+            choose_scale_operation(&read, &active, &mut controls, &nodes, 2, 8),
+            Some(ScaleOperation::Add { node_index: 0 })
+        ));
+        controls[0].desired_workers = 1;
+        read[1].fill = 1.0;
+        assert!(matches!(
+            choose_scale_operation(&read, &active, &mut controls, &nodes, 2, 8),
+            Some(ScaleOperation::Add { node_index: 1 })
+        ));
+    }
+
+    #[test]
+    fn a_smoothed_rate_of_zero_is_a_rate() {
+        assert_eq!(ewma(None, 500.0, 0.35), 500.0);
+        assert_eq!(ewma(Some(0.0), 500.0, 0.35), 175.0);
+        assert_eq!(ewma(Some(100.0), 200.0, 0.25), 125.0);
+    }
+
+    #[test]
+    fn a_link_in_balance_does_not_take_one_sample_for_a_trend() {
+        let (sender, receiver) = channel::unbounded::<Message>();
+        let links = vec![Link {
+            capacity: None,
+            stats: Arc::new(LinkStats::default()),
+            kind: LinkKind::Standard { sender: Some(sender.clone()), receiver: receiver.clone() },
+            policy: None,
+            router: None,
+            router_lease: None,
+        }];
+        let mut controls = vec![LinkControl::default()];
+        let counters = links[0].stats.counters();
+        let mut second = |arrivals: usize, drains: usize| {
+            for _ in 0..arrivals {
+                sender.send(Message::new(1_u8)).unwrap();
+                counters.arrival();
+            }
+            for _ in 0..drains {
+                receiver.recv().unwrap();
+                counters.drain();
+            }
+            sample_links(&links, Duration::from_secs(1), &mut controls);
+            controls[0].clone()
+        };
+        // Nothing has arrived yet: that is no measurement of a rate, and the
+        // first sample with items counts in full.
+        assert_eq!(second(0, 0).arrival_rate, 0.0);
+        assert_eq!(second(100, 100).arrival_rate, 100.0);
+        assert_eq!(second(100, 100).net_rate, 0.0);
+        let after = second(110, 90);
+        assert!((after.net_rate - 7.0).abs() < 1e-9, "{after:?}");
+        assert_eq!(after.smoothed_len, 5.0);
+    }
+
+    #[test]
+    fn trends_change_at_their_bounds() {
+        // Net rates of a link with 1,000 arrivals a second, its length steady.
+        for (net, trend) in [
+            (0.0, QueueTrend::Stable),
+            (119.0, QueueTrend::Stable),
+            (121.0, QueueTrend::Growing),
+            (449.0, QueueTrend::Growing),
+            (451.0, QueueTrend::FastGrowing),
+            (-119.0, QueueTrend::Stable),
+            (-121.0, QueueTrend::Draining),
+            (-451.0, QueueTrend::FastDraining),
+        ] {
+            assert_eq!(classify_queue_trend(10, 10, 1_000.0, 1_000.0, net), trend, "net {net}");
+        }
+        // Three more items in a sample are growth whatever the rates say, two are not.
+        assert_eq!(classify_queue_trend(13, 10, 1_000.0, 1_000.0, 0.0), QueueTrend::Growing);
+        assert_eq!(classify_queue_trend(12, 10, 1_000.0, 1_000.0, 0.0), QueueTrend::Stable);
+        // Runaway only while the queue really gets longer.
+        assert_eq!(classify_queue_trend(11, 10, 1_000.0, 100.0, 900.0), QueueTrend::Runaway);
+        assert_eq!(classify_queue_trend(10, 10, 1_000.0, 100.0, 900.0), QueueTrend::FastGrowing);
+    }
+
+    #[test]
+    fn a_backlog_is_the_longer_of_now_and_lately() {
+        let lengths = |len, smoothed_len| {
+            effective_backlog_len(&LinkControl { len, smoothed_len, ..LinkControl::default() })
+        };
+        assert_eq!(lengths(0, 50.0), 0.0);
+        assert_eq!(lengths(10, 3.2), 10.0);
+        assert_eq!(lengths(1, 3.2), 4.0);
+        assert_eq!(lengths(5, f64::NAN), 5.0);
+    }
+
+    #[test]
+    fn a_link_underfeeds_its_node_only_when_it_is_short() {
+        let with = |trend, len| LinkControl { trend, len, ..LinkControl::default() };
+        // Two workers; a second of work is what the queue should hold.
+        assert!(link_underfeeds_node(&with(QueueTrend::Starved, 0), 2, 0.0, 1.0));
+        assert!(link_underfeeds_node(&with(QueueTrend::Draining, 4), 2, 0.5, 1.0));
+        assert!(link_underfeeds_node(&with(QueueTrend::FastDraining, 4), 2, 0.5, 1.0));
+        assert!(!link_underfeeds_node(&with(QueueTrend::Draining, 5), 2, 0.5, 1.0));
+        assert!(!link_underfeeds_node(&with(QueueTrend::FastDraining, 4), 2, 1.5, 1.0));
+        assert!(!link_underfeeds_node(&with(QueueTrend::Stable, 0), 2, 0.0, 1.0));
+        assert!(!link_underfeeds_node(&with(QueueTrend::Growing, 1), 2, 0.0, 1.0));
+    }
+
+    /// `update_desired_workers` for one node with `workers` workers.
+    fn desired(control: &mut NodeControl, workers: usize, input: LinkControl) -> usize {
+        let links = [input, LinkControl::default()];
+        let mut controls = [control.clone()];
+        let active = [(0..workers).collect::<Vec<usize>>()];
+        update_desired_workers(&links, &active, &linear_runtime_nodes(1), &mut controls);
+        *control = controls[0].clone();
+        control.desired_workers
+    }
+
+    #[test]
+    fn anchor_scaling_wants_workers_for_arrivals_and_backlog() {
+        let rates = |arrival_rate, len| LinkControl {
+            arrival_rate,
+            drain_rate: arrival_rate,
+            len,
+            trend: QueueTrend::Stable,
+            ..LinkControl::default()
+        };
+        // A worker does 1,000 items a second.
+        let mut support = support_control();
+        assert_eq!(desired(&mut support, 1, rates(0.0, 0)), 1);
+        assert_eq!(desired(&mut support, 1, rates(2_500.0, 0)), 3);
+        assert_eq!(desired(&mut support, 1, rates(1_900.0, 200)), 3, "backlog that does not grow");
+        support.per_worker_throughput = 0.0;
+        assert_eq!(desired(&mut support, 2, rates(2_500.0, 0)), 2, "nothing known");
+        assert_eq!(desired(&mut support, 2, link(QueueTrend::Growing)), 3);
+
+        let mut scalable = scalable_control(4);
+        assert_eq!(desired(&mut scalable, 1, rates(2_500.0, 0)), 3);
+        assert_eq!(desired(&mut scalable, 1, rates(9_000.0, 0)), 4);
+        assert_eq!(desired(&mut scalable, 1, rates(0.0, 2_000)), 2);
+        // Behind a full link the rates say nothing.
+        let full = LinkControl { fill: 1.0, ..rates(1_000.0, 8) };
+        scalable.working_share = 0.9;
+        assert_eq!(desired(&mut scalable, 2, full.clone()), 3);
+        scalable.working_share = 0.5;
+        assert_eq!(desired(&mut scalable, 2, full), 1);
+    }
+
+    #[test]
+    fn a_support_node_is_over_for_a_while_before_it_shrinks() {
+        let nodes = linear_runtime_nodes(1);
+        let active = vec![vec![0, 1, 2]];
+        let input = |arrival_rate| LinkControl {
+            arrival_rate,
+            drain_rate: arrival_rate,
+            trend: QueueTrend::Stable,
+            ..LinkControl::default()
+        };
+        let mut controls = vec![support_control()];
+        let mut choose = |arrival_rate: f64, back: Duration| {
+            let links = [input(arrival_rate), LinkControl::default()];
+            update_desired_workers(&links, &active, &nodes, &mut controls);
+            if let Some(since) = controls[0].over_desired_since.as_mut() {
+                *since -= back;
+            }
+            choose_scale_down_operation(&links, &active, &mut controls, &nodes, 1).is_some()
+        };
+        let hold = SUPPORT_SCALE_DOWN_AFTER;
+        assert!(!choose(1_900.0, Duration::ZERO));
+        assert!(!choose(1_900.0, hold / 2));
+        // Needed once in between: from the start again.
+        assert!(!choose(2_100.0, Duration::ZERO));
+        assert!(!choose(1_900.0, hold / 2));
+        assert!(choose(1_900.0, hold));
+    }
+
+    #[test]
+    fn a_node_that_gives_a_worker_up_gives_no_second_one() {
+        let nodes = linear_runtime_nodes(2);
+        let active = vec![vec![0, 1, 2], vec![3]];
+        let links = [link(QueueTrend::Stable), link(QueueTrend::Growing), link(QueueTrend::Stable)];
+        let mut controls = vec![support_control(), support_control()];
+        controls[0].over_desired_since = Some(Instant::now() - SUPPORT_SCALE_DOWN_AFTER * 2);
+        controls[0].leaving = 1;
+        assert!(choose_scale_down_operation(&links, &active, &mut controls, &nodes, 2).is_none());
+        // The other node grows meanwhile.
+        controls[1].desired_workers = 2;
+        assert!(matches!(
+            choose_scale_operation(&links, &active, &mut controls, &nodes, 2, 8),
+            Some(ScaleOperation::Add { node_index: 1 })
+        ));
+        controls[0].leaving = 0;
+        controls[1].desired_workers = 1;
+        let mut links = links;
+        links[1] = link(QueueTrend::Stable);
+        assert!(choose_scale_down_operation(&links, &active, &mut controls, &nodes, 2).is_some());
+    }
+
+    #[test]
+    fn flow_scaling_at_a_full_cap_does_not_hand_a_worker_to_and_fro() {
+        let mut active = vec![(0..8).collect::<Vec<usize>>(), (8..16).collect()];
+        let mut state = flow::State::new(2, 3);
+        let started = Instant::now();
+        let mut moves = 0;
+        // Two targets that change by one, every 50 ms, for five seconds.
+        for sample in 0..500u32 {
+            let desired = if sample / 5 % 2 == 0 { [9, 7] } else { [7, 9] };
+            let controls = flow_controls(&desired);
+            let now = started + Duration::from_millis(10) * sample;
+            let operation =
+                choose_flow_operation(&active, &[0, 0], &controls, &mut state, 16, now, false);
+            match operation {
+                Some(ScaleOperation::RemoveMany { node_index, count }) => {
+                    moves += 1;
+                    let kept = active[node_index].len() - count;
+                    active[node_index].truncate(kept);
+                }
+                Some(ScaleOperation::AddMany { node_index, count }) => {
+                    active[node_index].extend(100..100 + count);
+                }
+                Some(_) => panic!("neither a move nor an addition"),
+                None => {}
+            }
+        }
+        assert_eq!(moves, 0);
+        // One that lasts is made after the hold, a large one at once.
+        let mut lasting = |desired: [usize; 2], after: Duration| {
+            let controls = flow_controls(&desired);
+            let now = started + Duration::from_secs(6) + after;
+            choose_flow_operation(&active, &[0, 0], &controls, &mut state, 16, now, false)
+        };
+        assert!(lasting([9, 7], Duration::ZERO).is_none());
+        assert!(matches!(
+            lasting([9, 7], FLOW_SCALE_DOWN_AFTER),
+            Some(ScaleOperation::RemoveMany { node_index: 1, count: 1 })
+        ));
+        assert!(matches!(
+            lasting([4, 12], FLOW_SCALE_DOWN_AFTER),
+            Some(ScaleOperation::RemoveMany { node_index: 0, count: 4 })
+        ));
+    }
+
+    #[test]
+    fn a_scale_policy_with_a_figure_that_is_none_is_refused() {
+        let refused = |change: fn(&mut NodeScalePolicy)| {
+            let mut policy = NodeScalePolicy::default();
+            change(&mut policy);
+            match resolve_scale_policy::<TestError>("odd", policy) {
+                Err(PiperError::InvalidGraph { message }) => {
+                    assert!(message.contains("`odd`"), "{message}");
+                    true
+                }
+                Err(other) => panic!("{other}"),
+                Ok(_) => false,
+            }
+        };
+        assert!(!refused(|_| {}));
+        assert!(!refused(|policy| policy.low_queue_seconds = 0.0));
+        assert!(!refused(|policy| policy.underutilized_busy_ratio = 0.0));
+        assert!(refused(|policy| policy.target_queue_seconds = 0.0));
+        assert!(refused(|policy| policy.target_queue_seconds = f64::INFINITY));
+        assert!(refused(|policy| policy.low_queue_seconds = -0.1));
+        assert!(refused(|policy| policy.low_queue_seconds = f64::NAN));
+        assert!(refused(|policy| policy.underutilized_busy_ratio = f64::NAN));
+        assert!(refused(|policy| policy.underutilized_busy_ratio = 1.5));
     }
 
     #[test]
