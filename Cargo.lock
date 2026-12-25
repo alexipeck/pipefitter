@@ -64,7 +64,7 @@ checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 [[package]]
 name = "feeder"
 version = "0.1.0"
-source = "git+https://github.com/alexipeck/feeder.git#6ccd2ec72fc8f9a4bd92add63b619633f3eaedcd"
+source = "git+https://github.com/alexipeck/feeder.git#01509d931d294e8ecbaa5af77a21e5a05ac3e4b1"
 dependencies = [
  "crossbeam-channel",
  "thiserror",

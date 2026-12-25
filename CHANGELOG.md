@@ -20,6 +20,7 @@ Fixed, runs that never ended:
 - Workers that had paid ahead on a full budget could wait for each other for ever, as could an item larger than the budget after a smaller one, and any stage with its input and output links on one budget: they ended in `BudgetDeadlock`. A worker that already holds room in the budget is now let in past the limit when nothing its node has sent is still charged. The budget is then exceeded by up to one output per node, and `peak()` shows it.
 - A consumer that paused for longer than `budget_deadlock_timeout` was taken for a deadlock.
 - An external node on the pipeline's input link did not see an abort or, during a long `recv_timeout`, a shutdown.
+- A graceful shutdown with a feeder link, when two workers left together while an item waited. `Cargo.lock` moves to `feeder` `01509d9`, which fixes it; a project of its own has to run `cargo update -p feeder`.
 - `Piper::errors()` never ended while the pipeline was kept.
 - `join` waited out the interval of the CSV telemetry log.
 - An abort did not end a wait on a pool the pipeline had not been told of, nor stop an ordered node before the end of its queue.
