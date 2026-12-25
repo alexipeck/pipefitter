@@ -1,9 +1,9 @@
-//! `PiperSender::try_send` and `send_timeout`: a source that must not stall.
+//! `PipefitterSender::try_send` and `send_timeout`: a source that must not stall.
 
 mod support;
 
-use piper::{
-    Budget, NodeContext, PipelineGraphBuilder, Piper, PiperConfig, TrySendInputError, inline_node,
+use pipefitter::{
+    Budget, NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig, TrySendInputError, inline_node,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,7 +22,7 @@ struct Hold {
 fn held_pipeline<T: Send + Clone + 'static>(
     bound: impl FnOnce(&mut PipelineGraphBuilder<T, String>),
     hold: Arc<Hold>,
-) -> Piper<T, T, String> {
+) -> Pipefitter<T, T, String> {
     let mut builder = PipelineGraphBuilder::<T, String>::new();
     bound(&mut builder);
     let input = builder.input();
@@ -40,16 +40,16 @@ fn held_pipeline<T: Send + Clone + 'static>(
     )
     .fixed_threads(1);
     let output = builder.add_node(input, node);
-    Piper::start(PiperConfig::default(), builder.finish(output)).unwrap()
+    Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap()
 }
 
 /// Fills the input with `try_send` until it refuses; returns how many went in.
 fn fill<T: Clone + PartialEq + std::fmt::Debug + Send + 'static>(
-    piper: &Piper<T, T, String>,
+    pipefitter: &Pipefitter<T, T, String>,
     hold: &Hold,
     item: impl Fn(u64) -> T,
 ) -> u64 {
-    let sender = piper.sender();
+    let sender = pipefitter.sender();
     for i in 0..1_000 {
         match sender.try_send(item(i)) {
             Ok(()) => {}
@@ -69,31 +69,31 @@ fn fill<T: Clone + PartialEq + std::fmt::Debug + Send + 'static>(
     panic!("a bounded input never refused");
 }
 
-fn drain_and_join<T: Send + 'static>(piper: Piper<T, T, String>, hold: &Hold, sent: u64) {
+fn drain_and_join<T: Send + 'static>(pipefitter: Pipefitter<T, T, String>, hold: &Hold, sent: u64) {
     hold.open.store(true, Ordering::Release);
-    let receiver = piper.receiver();
+    let receiver = pipefitter.receiver();
     for _ in 0..sent {
         receiver.recv_timeout(Duration::from_secs(20)).unwrap();
     }
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
 }
 
 #[test]
 fn bounded_input_refuses_when_full_and_gives_the_item_back() {
     let hold = Arc::new(Hold::default());
-    let piper = held_pipeline::<u64>(
+    let pipefitter = held_pipeline::<u64>(
         |b| {
             let input = b.input();
             b.bounded_link(input, 4);
         },
         Arc::clone(&hold),
     );
-    let accepted = fill(&piper, &hold, |i| i);
+    let accepted = fill(&pipefitter, &hold, |i| i);
     // 4 queued plus the one the worker holds.
     assert_eq!(accepted, 5);
 
-    let sender = piper.sender();
+    let sender = pipefitter.sender();
     let started = Instant::now();
     let refused = sender.send_timeout(99, Duration::from_millis(60));
     assert_eq!(refused, Err(TrySendInputError::Full(99)));
@@ -112,26 +112,26 @@ fn bounded_input_refuses_when_full_and_gives_the_item_back() {
         .expect("room appears before the timeout");
     opener.join().unwrap();
 
-    let receiver = piper.receiver();
+    let receiver = pipefitter.receiver();
     let mut got: Vec<u64> = (0..accepted + 1)
         .map(|_| receiver.recv_timeout(Duration::from_secs(20)).unwrap())
         .collect();
     got.sort();
     assert_eq!(got, vec![0, 1, 2, 3, 4, 100]);
 
-    piper.shutdown();
+    pipefitter.shutdown();
     assert_eq!(sender.try_send(7), Err(TrySendInputError::Closed(7)));
     assert_eq!(
         sender.send_timeout(8, Duration::from_millis(10)),
         Err(TrySendInputError::Closed(8))
     );
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
 }
 
 #[test]
 fn byte_bounded_input_refuses_by_bytes() {
     let hold = Arc::new(Hold::default());
-    let piper = held_pipeline::<Vec<u8>>(
+    let pipefitter = held_pipeline::<Vec<u8>>(
         |b| {
             let input = b.input();
             b.weigh_link(input.clone(), |v: &Vec<u8>| v.len() as u64);
@@ -140,16 +140,16 @@ fn byte_bounded_input_refuses_by_bytes() {
         Arc::clone(&hold),
     );
     // 4 KB items: two fit in 10 KB while the worker holds a third.
-    let accepted = fill(&piper, &hold, |i| vec![i as u8; 4_000]);
+    let accepted = fill(&pipefitter, &hold, |i| vec![i as u8; 4_000]);
     assert_eq!(accepted, 3);
-    drain_and_join(piper, &hold, accepted);
+    drain_and_join(pipefitter, &hold, accepted);
 }
 
 #[test]
 fn budget_charged_input_refuses_when_the_budget_is_full() {
     let hold = Arc::new(Hold::default());
     let budget = Budget::new("input", 10_000);
-    let piper = held_pipeline::<Vec<u8>>(
+    let pipefitter = held_pipeline::<Vec<u8>>(
         |b| {
             let input = b.input();
             b.weigh_link(input.clone(), |v: &Vec<u8>| v.len() as u64);
@@ -160,22 +160,22 @@ fn budget_charged_input_refuses_when_the_budget_is_full() {
     );
     // The charge is held until the node has processed the item, so the
     // held item counts too: two 4 KB items fit in 10 KB.
-    let accepted = fill(&piper, &hold, |i| vec![i as u8; 4_000]);
+    let accepted = fill(&pipefitter, &hold, |i| vec![i as u8; 4_000]);
     assert_eq!(accepted, 2);
     assert!(budget.charged() <= 10_000);
-    drain_and_join(piper, &hold, accepted);
+    drain_and_join(pipefitter, &hold, accepted);
     assert_eq!(budget.charged(), 0, "a refused send holds no charge");
 }
 
 #[test]
 fn unbounded_input_never_refuses() {
     let open = Arc::new(Hold { open: AtomicBool::new(true), ..Hold::default() });
-    let piper = held_pipeline::<u64>(|_| {}, open);
-    let sender = piper.sender();
+    let pipefitter = held_pipeline::<u64>(|_| {}, open);
+    let sender = pipefitter.sender();
     for i in 0..10_000 {
         sender.try_send(i).unwrap();
     }
-    assert_eq!(piper.run_all(std::iter::empty()).unwrap().len(), 10_000);
+    assert_eq!(pipefitter.run_all(std::iter::empty()).unwrap().len(), 10_000);
 }
 
 /// What `try_send` is for: a source with a fixed rate (a sensor) feeding a
@@ -199,8 +199,8 @@ fn a_fixed_rate_source_keeps_its_schedule() {
         )
         .fixed_threads(1);
         let output = builder.add_node(input, slow);
-        let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-        let receiver = piper.receiver();
+        let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+        let receiver = pipefitter.receiver();
         let collector = thread::spawn(move || {
             let mut n = 0u64;
             while receiver.recv().is_ok() {
@@ -208,7 +208,7 @@ fn a_fixed_rate_source_keeps_its_schedule() {
             }
             n
         });
-        let sender = piper.sender();
+        let sender = pipefitter.sender();
         let started = Instant::now();
         let mut dropped = 0;
         for i in 0..READINGS {
@@ -225,8 +225,8 @@ fn a_fixed_rate_source_keeps_its_schedule() {
             }
         }
         let source_time = started.elapsed();
-        piper.shutdown();
-        piper.join().unwrap();
+        pipefitter.shutdown();
+        pipefitter.join().unwrap();
         (source_time, dropped, collector.join().unwrap())
     }
 

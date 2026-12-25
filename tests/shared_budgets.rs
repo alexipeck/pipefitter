@@ -2,7 +2,7 @@
 //! several links or pipelines, a budget cancelled under a running pipeline,
 //! and what is and is not a deadlock.
 
-use piper::*;
+use pipefitter::*;
 use std::result::Result;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
@@ -11,11 +11,11 @@ use std::time::{Duration, Instant};
 
 const PATIENCE: Duration = Duration::from_secs(20);
 
-fn config() -> PiperConfig {
-    PiperConfig {
+fn config() -> PipefitterConfig {
+    PipefitterConfig {
         sample_interval: Duration::from_millis(2),
         poll_interval: Duration::from_millis(1),
-        ..PiperConfig::default()
+        ..PipefitterConfig::default()
     }
 }
 
@@ -43,7 +43,7 @@ fn pass(name: &str, sleep: Duration) -> NodeSpec<u64, u64, String> {
     .into_node_spec()
 }
 
-fn count(receiver: &PiperReceiver<u64>) -> usize {
+fn count(receiver: &PipefitterReceiver<u64>) -> usize {
     let mut n = 0;
     while receiver.recv_timeout(PATIENCE).is_ok() {
         n += 1;
@@ -63,14 +63,14 @@ fn weigh_and_take(items: &[u64], makers: usize, capacity: u64) -> (usize, u64) {
     builder.weigh_link(mid, |w: &u64| *w);
     builder.charge_link(mid, &budget);
     let output = builder.add_node(mid, pass("take", Duration::ZERO).fixed_threads(1));
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let (sender, receiver) = (piper.sender(), piper.receiver());
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let (sender, receiver) = (pipefitter.sender(), pipefitter.receiver());
     for &item in items {
         sender.send(item).unwrap();
     }
-    piper.shutdown();
+    pipefitter.shutdown();
     let got = count(&receiver);
-    piper.join().unwrap_or_else(|error| panic!("{got} of {} items, then {error}", items.len()));
+    pipefitter.join().unwrap_or_else(|error| panic!("{got} of {} items, then {error}", items.len()));
     assert_eq!(budget.charged(), 0);
     (got, budget.peak())
 }
@@ -124,14 +124,14 @@ fn one_budget_over_the_links_around_a_stage_keeps_moving() {
             builder.weigh_link(link, move |_: &u64| weight);
             builder.charge_link(link, &budget);
         }
-        let piper = Piper::start(config(), builder.finish(c)).unwrap();
-        let (sender, receiver) = (piper.sender(), piper.receiver());
+        let pipefitter = Pipefitter::start(config(), builder.finish(c)).unwrap();
+        let (sender, receiver) = (pipefitter.sender(), pipefitter.receiver());
         for item in 0..60 {
             sender.send(item).unwrap();
         }
-        piper.shutdown();
+        pipefitter.shutdown();
         let got = count(&receiver);
-        let joined = piper.join();
+        let joined = pipefitter.join();
         assert!(
             got == 60 && joined.is_ok(),
             "{weight_in} in, {weight_out} out, {workers} workers: {got} of 60, {joined:?}"
@@ -168,14 +168,14 @@ fn a_forwarded_charge_can_grow_in_a_full_budget() {
     builder.charge_link(a, &budget);
     builder.weigh_link(b, |_: &u64| 40);
     builder.charge_link(b, &budget);
-    let piper = Piper::start(config(), builder.finish(b)).unwrap();
-    let (sender, receiver) = (piper.sender(), piper.receiver());
+    let pipefitter = Pipefitter::start(config(), builder.finish(b)).unwrap();
+    let (sender, receiver) = (pipefitter.sender(), pipefitter.receiver());
     for item in 0..60 {
         sender.send(item).unwrap();
     }
-    piper.shutdown();
+    pipefitter.shutdown();
     let got = count(&receiver);
-    let joined = piper.join();
+    let joined = pipefitter.join();
     assert!(got == 60 && joined.is_ok(), "{got} of 60, {joined:?}");
     assert_eq!(budget.charged(), 0);
 }
@@ -208,7 +208,7 @@ fn an_abort_does_not_touch_another_pipeline_on_the_same_budget_or_pool() {
         .into_node_spec()
         .fixed_threads(2);
         let output = builder.add_node(mid, take);
-        Piper::start(config(), builder.finish(output)).unwrap()
+        Pipefitter::start(config(), builder.finish(output)).unwrap()
     };
     let first = build(Duration::ZERO);
     let second = build(Duration::from_millis(1));
@@ -235,7 +235,7 @@ fn an_abort_ends_waits_on_what_another_pipeline_holds() {
         builder.track_budget(&budget);
         let input = builder.input();
         let output = builder.add_node(input, pass("idle", Duration::ZERO));
-        Piper::start(config(), builder.finish(output)).unwrap()
+        Pipefitter::start(config(), builder.finish(output)).unwrap()
     };
     let mut builder = PipelineGraphBuilder::<u64, String>::new();
     let input = builder.input();
@@ -254,13 +254,13 @@ fn an_abort_ends_waits_on_what_another_pipeline_holds() {
         .fixed_threads(1)
     };
     let output = builder.add_node(input, wait);
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    piper.sender().send(1).unwrap();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    pipefitter.sender().send(1).unwrap();
     while budget.snapshot().waiters == 0 {
         thread::sleep(Duration::from_millis(1));
     }
-    piper.abort();
-    assert!(within(move || piper.join()).is_some(), "join did not return after abort");
+    pipefitter.abort();
+    assert!(within(move || pipefitter.join()).is_some(), "join did not return after abort");
     drop(held);
     idle.join().unwrap();
 }
@@ -276,8 +276,8 @@ fn a_cancelled_budget_fails_the_run() {
     builder.weigh_link(mid, |_: &u64| 1);
     builder.charge_link(mid, &budget);
     let output = builder.add_node(mid, pass("take", Duration::from_millis(5)).fixed_threads(1));
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let sender = piper.sender();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let sender = pipefitter.sender();
     for item in 0..100 {
         sender.send(item).unwrap();
     }
@@ -285,7 +285,7 @@ fn a_cancelled_budget_fails_the_run() {
         thread::sleep(Duration::from_millis(1));
     }
     budget.cancel();
-    let joined = within(move || piper.join()).expect("join returns");
+    let joined = within(move || pipefitter.join()).expect("join returns");
     let error = joined.expect_err("items were lost").to_string();
     assert!(error.contains("budget `b` was cancelled"), "{error}");
 }
@@ -301,12 +301,12 @@ fn a_pause_of_the_consumer_is_not_a_deadlock() {
     let output = builder.add_node(input, pass("make", Duration::ZERO).fixed_threads(1));
     builder.weigh_link(output, |_: &u64| 1);
     builder.charge_link(output, &budget);
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let (sender, receiver) = (piper.sender(), piper.receiver());
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let (sender, receiver) = (pipefitter.sender(), pipefitter.receiver());
     for item in 0..10 {
         sender.send(item).unwrap();
     }
-    piper.shutdown();
+    pipefitter.shutdown();
     let mut got = 0;
     while receiver.recv_timeout(PATIENCE).is_ok() {
         got += 1;
@@ -314,7 +314,7 @@ fn a_pause_of_the_consumer_is_not_a_deadlock() {
             thread::sleep(Duration::from_secs(1));
         }
     }
-    let joined = piper.join();
+    let joined = pipefitter.join();
     assert!(got == 10 && joined.is_ok(), "{got} of 10, {joined:?}");
 }
 
@@ -328,12 +328,12 @@ fn results_that_nobody_reads_are_a_deadlock() {
     let output = builder.add_node(input, pass("make", Duration::ZERO).fixed_threads(1));
     builder.weigh_link(output, |_: &u64| 1);
     builder.charge_link(output, &budget);
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
     for item in 0..10 {
-        piper.sender().send(item).unwrap();
+        pipefitter.sender().send(item).unwrap();
     }
-    let joined = within(move || piper.join()).expect("join returns");
-    assert!(matches!(joined, Err(PiperError::BudgetDeadlock { .. })), "{joined:?}");
+    let joined = within(move || pipefitter.join()).expect("join returns");
+    assert!(matches!(joined, Err(PipefitterError::BudgetDeadlock { .. })), "{joined:?}");
 }
 
 #[test]
@@ -389,13 +389,13 @@ fn an_abort_ends_a_wait_on_an_untracked_pool() {
     let mut builder = PipelineGraphBuilder::<u64, String>::new();
     let input = builder.input();
     let output = builder.add_node(input, node);
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    piper.sender().send(1).unwrap();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    pipefitter.sender().send(1).unwrap();
     while waiting.load(Ordering::SeqCst) == 0 {
         thread::sleep(Duration::from_millis(1));
     }
-    piper.abort();
-    let joined = within(move || piper.join().map_err(|error| error.to_string()));
+    pipefitter.abort();
+    let joined = within(move || pipefitter.join().map_err(|error| error.to_string()));
     assert!(joined.is_some(), "join waits for a buffer that never comes");
     drop(held);
 }

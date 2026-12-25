@@ -24,7 +24,7 @@
 //! `run` prints one tab-separated line of `key=value` pairs. `--unbounded`
 //! builds the same graph with no budgets, weights or reservations at all.
 //! `--check` exits with status 1 if a budget's peak passed its capacity, or
-//! the live heap (counted by `piper::testing::CountingAllocator`) passed the
+//! the live heap (counted by `pipefitter::testing::CountingAllocator`) passed the
 //! budgets' sum by more than 15%. Resident memory is checked the same way
 //! everywhere except with glibc on Linux, whose allocator keeps freed memory
 //! resident: there the live heap peaked at 149–189 MiB under 256 MiB of
@@ -34,18 +34,18 @@
 //! cargo run --release --example large_items -- run --blobs-mib 256 --work-mib 256 --check
 //! ```
 
-use piper::{
+use pipefitter::{
     Budget, BudgetError, Cache, Charge, KeyStep, KeyedNode, NodeContext, NodeScalingState,
-    PipelineGraphBuilder, Piper, PiperConfig, PiperError, inline_node, keyed_node,
+    PipelineGraphBuilder, Pipefitter, PipefitterConfig, PipefitterError, inline_node, keyed_node,
 };
-use piper::IntoNodeSpec;
-use piper::testing::{CountingAllocator, HeapWatch};
+use pipefitter::IntoNodeSpec;
+use pipefitter::testing::{CountingAllocator, HeapWatch};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-// Counts live heap bytes, so the run can report what Piper and the nodes
+// Counts live heap bytes, so the run can report what Pipefitter and the nodes
 // actually hold next to resident memory, which also includes memory the
 // allocator has been given back but keeps (glibc does this on Linux).
 #[global_allocator]
@@ -386,9 +386,9 @@ fn run(options: Options) {
         },
     );
 
-    let piper = Arc::new(
-        Piper::start(
-            PiperConfig {
+    let pipefitter = Arc::new(
+        Pipefitter::start(
+            PipefitterConfig {
                 sample_interval: Duration::from_millis(5),
                 poll_interval: Duration::from_millis(2),
                 global_worker_cap: Some(4 * cores),
@@ -402,7 +402,7 @@ fn run(options: Options) {
     // Watches worker counts and the scaling state while the pipeline runs.
     let stop = Arc::new(AtomicBool::new(false));
     let watch = {
-        let piper = Arc::clone(&piper);
+        let pipefitter = Arc::clone(&pipefitter);
         let stop = Arc::clone(&stop);
         let series = options.series;
         thread::spawn(move || {
@@ -413,7 +413,7 @@ fn run(options: Options) {
             let mut peak_rss = 0u64;
             let mut worker_sum = vec![0u64; 4];
             while !stop.load(Ordering::Acquire) {
-                let snapshot = piper.get_telemetry();
+                let snapshot = pipefitter.get_telemetry();
                 samples += 1;
                 for node in &snapshot.nodes {
                     peak[node.index] = peak[node.index].max(node.active_threads);
@@ -444,8 +444,8 @@ fn run(options: Options) {
 
     let heap = HeapWatch::start();
     let started = Instant::now();
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     let groups = options.groups;
     let feeder = thread::spawn(move || {
         for group in 0..groups {
@@ -474,11 +474,11 @@ fn run(options: Options) {
     let _ = feeder.join();
     // The snapshot is refreshed every sample interval.
     thread::sleep(Duration::from_millis(30));
-    let snapshot = piper.get_telemetry();
+    let snapshot = pipefitter.get_telemetry();
     stop.store(true, Ordering::Release);
     let (peak, bound_samples, samples, peak_rss, worker_sum) = watch.join().unwrap();
-    piper.shutdown();
-    let joined = Arc::try_unwrap(piper)
+    pipefitter.shutdown();
+    let joined = Arc::try_unwrap(pipefitter)
         .ok()
         .expect("pipeline handle is not shared any more")
         .join();
@@ -630,11 +630,11 @@ fn deadlock() {
     let input = builder.input();
     let mid = builder.add_node(input, cycle("a", blobs.clone(), work.clone(), true));
     let output = builder.add_node(mid, cycle("b", work, blobs, false));
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    piper.sender().send(1).unwrap();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    pipefitter.sender().send(1).unwrap();
     let started = Instant::now();
-    match piper.join() {
-        Err(PiperError::BudgetDeadlock { report }) => {
+    match pipefitter.join() {
+        Err(PipefitterError::BudgetDeadlock { report }) => {
             println!(
                 "deadlock diagnosed after {:.2} s (timeout 2 s)\n{report}",
                 started.elapsed().as_secs_f64()
@@ -667,24 +667,24 @@ fn abort() {
     };
     let input = builder.input();
     let output = builder.add_node(input, work);
-    let piper = Piper::start(
-        PiperConfig {
+    let pipefitter = Pipefitter::start(
+        PipefitterConfig {
             global_worker_cap: Some(128),
-            ..PiperConfig::default()
+            ..PipefitterConfig::default()
         },
         builder.finish(output),
     )
     .unwrap();
     for item in 0..100 {
-        piper.sender().send(item).unwrap();
+        pipefitter.sender().send(item).unwrap();
     }
     while budget.snapshot().waiters < 100 {
         thread::sleep(Duration::from_millis(1));
     }
     blocked.store(budget.snapshot().waiters as u64, Ordering::Relaxed);
     let started = Instant::now();
-    piper.abort();
-    let _ = piper.join();
+    pipefitter.abort();
+    let _ = pipefitter.join();
     let elapsed = started.elapsed();
     drop(held);
     println!(

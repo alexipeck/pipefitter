@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compares Piper's per-item overhead between a base revision and the working
+# Compares Pipefitter's per-item overhead between a base revision and the working
 # tree, with the two builds run alternately so drift in machine load hits both.
 #
 #   scripts/ab_overhead.sh [base-ref] [rounds] [-- cargo feature flags for the candidate]
@@ -16,7 +16,7 @@ shift $(( $# >= 2 ? 2 : $# )) || true
 cand_features=("$@")
 
 root=$(git rev-parse --show-toplevel)
-work=${AB_WORK:-${TMPDIR:-/tmp}/piper-ab}
+work=${AB_WORK:-${TMPDIR:-/tmp}/pipefitter-ab}
 mkdir -p "$work"
 rm -rf "$work/base"
 git -C "$root" worktree remove --force "$work/base" 2>/dev/null || true

@@ -2,13 +2,13 @@
 
 mod support;
 
-use piper::{BacklogLimit, Batching, NodeContext, PiperConfig, PiperError, Profile, describe, inline_node, map_stage};
+use pipefitter::{BacklogLimit, Batching, NodeContext, PipefitterConfig, PipefitterError, Profile, describe, inline_node, map_stage};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 fn temp_file(tag: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("piper-describe-{tag}-{}.json", std::process::id()))
+    std::env::temp_dir().join(format!("pipefitter-describe-{tag}-{}.json", std::process::id()))
 }
 
 #[test]
@@ -284,7 +284,7 @@ fn abort_ends_feed_and_outputs() {
 }
 
 /// A chain whose middle stage waits, with the profile kept in `path`.
-fn waiting_chain(path: &std::path::Path) -> piper::Description<u64, u64, String> {
+fn waiting_chain(path: &std::path::Path) -> pipefitter::Description<u64, u64, String> {
     describe::<u64, String>()
         .map("first", |x: u64| Ok(x))
         .map("wait", |x: u64| {
@@ -351,7 +351,7 @@ fn a_training_run_writes_the_profile_the_next_run_starts_from() {
 
 #[test]
 fn a_profile_file_that_cannot_be_written_does_not_fail_the_run() {
-    let path = std::env::temp_dir().join("piper-no-such-directory").join("profile.json");
+    let path = std::env::temp_dir().join("pipefitter-no-such-directory").join("profile.json");
     let (mut feed, outputs, run) = waiting_chain(&path).start().unwrap();
     let feeder = std::thread::spawn(move || {
         for x in 0..500u64 {
@@ -379,7 +379,7 @@ fn a_short_batch_still_spreads_over_workers() {
                 Ok(x)
             })
             .ordered()
-            .config(PiperConfig::default())
+            .config(PipefitterConfig::default())
             .run(0..300u64)
             .unwrap();
         assert_eq!(outputs, (0..300u64).collect::<Vec<_>>());
@@ -434,7 +434,7 @@ fn a_consumer_that_reads_in_bursts_does_not_inflate_the_limit() {
 #[cfg(feature = "error-policy")]
 #[test]
 fn a_skipped_input_gives_its_place_back() {
-    use piper::OnError;
+    use pipefitter::OnError;
     // One place: an input that is skipped and never gave its place back
     // would stop the run at the first one.
     let outputs = describe::<u64, String>()
@@ -753,7 +753,7 @@ fn a_chain_with_no_leading_function_batches_nothing() {
         .batching(Batching::fixed(8))
         .start();
     match refused {
-        Err(PiperError::InvalidGraph { message }) => assert!(message.contains("`other`"), "{message}"),
+        Err(PipefitterError::InvalidGraph { message }) => assert!(message.contains("`other`"), "{message}"),
         _ => panic!("a fixed batch on a pipeline that cannot batch was not refused"),
     }
 
@@ -1005,11 +1005,11 @@ fn an_unbounded_backlog_takes_everything_with_nobody_reading() {
 }
 
 /// The description shuts its pipeline down by itself once its input has
-/// ended, and must lose nothing on a feeder link by it: neither what is
+/// ended, and must lose nothing on a flowline link by it: neither what is
 /// queued nor what a worker still has in hand, however long that takes.
-#[cfg(feature = "feeder")]
+#[cfg(feature = "flowline")]
 #[test]
-fn a_description_with_a_feeder_link_loses_nothing_at_the_end() {
+fn a_description_with_a_flowline_link_loses_nothing_at_the_end() {
     let nz = |n: usize| std::num::NonZeroUsize::new(n).unwrap();
     for _ in 0..5 {
         let mut description = describe::<u64, String>().map("slow", |x: u64| {
@@ -1017,7 +1017,7 @@ fn a_description_with_a_feeder_link_loses_nothing_at_the_end() {
             Ok(x)
         });
         let link = description.link();
-        description.builder().feeder_link(link, piper::FeederLinkConfig::new(nz(8), nz(64)));
+        description.builder().flowline_link(link, pipefitter::FlowlineLinkConfig::new(nz(8), nz(64)));
         let outputs = description.map("pass", |x: u64| Ok(x)).run(0..3_000u64).unwrap();
         assert_eq!(outputs.len(), 3_000);
     }
@@ -1027,7 +1027,7 @@ fn a_description_with_a_feeder_link_loses_nothing_at_the_end() {
         Ok(x)
     });
     let link = description.link();
-    description.builder().feeder_link(link, piper::FeederLinkConfig::new(nz(8), nz(64)));
+    description.builder().flowline_link(link, pipefitter::FlowlineLinkConfig::new(nz(8), nz(64)));
     let outputs = description.map("pass", |x: u64| Ok(x)).run(0..30u64).unwrap();
     assert_eq!(outputs.len(), 30);
 }
@@ -1054,7 +1054,7 @@ fn taken_in_bursts(
     limit: BacklogLimit,
     total: u64,
     burst: u64,
-    after: fn(&mut piper::Feed<u64>),
+    after: fn(&mut pipefitter::Feed<u64>),
 ) -> (u64, usize) {
     let (mut feed, outputs, run) = describe::<u64, String>()
         .map("pass", |x: u64| Ok(x))
@@ -1088,8 +1088,8 @@ fn taken_in_bursts(
 fn the_backlog_limit_holds_for_batches_the_feed_does_not_fill() {
     // Each of these sends part-filled batches: by `flush`, or by the hold
     // running out. Nobody reads, so only the limit stops the feed.
-    let flush = |feed: &mut piper::Feed<u64>| feed.flush().unwrap();
-    let pause = |_: &mut piper::Feed<u64>| std::thread::sleep(Duration::from_millis(3));
+    let flush = |feed: &mut pipefitter::Feed<u64>| feed.flush().unwrap();
+    let pause = |_: &mut pipefitter::Feed<u64>| std::thread::sleep(Duration::from_millis(3));
     let (taken, came_out) = taken_in_bursts(Batching::auto(), BacklogLimit::Auto, 100_000, 20, flush);
     assert!((6_000..20_000).contains(&taken), "default limit, flushed bursts: {taken} taken");
     assert_eq!(came_out, 100_000);
@@ -1206,7 +1206,7 @@ fn taken_in_bursts_behind_a_head(
     limit: BacklogLimit,
     total: u64,
     burst: u64,
-    after: fn(&mut piper::Feed<u64>),
+    after: fn(&mut pipefitter::Feed<u64>),
 ) -> (u64, usize) {
     let (mut feed, outputs, run) = describe::<u64, String>()
         .map("pass", |x: u64| Ok(x))
@@ -1247,8 +1247,8 @@ fn taken_in_bursts_behind_a_head(
 
 #[test]
 fn the_backlog_limit_holds_behind_a_batched_head() {
-    let flush = |feed: &mut piper::Feed<u64>| feed.flush().unwrap();
-    let pause = |_: &mut piper::Feed<u64>| std::thread::sleep(Duration::from_millis(3));
+    let flush = |feed: &mut pipefitter::Feed<u64>| feed.flush().unwrap();
+    let pause = |_: &mut pipefitter::Feed<u64>| std::thread::sleep(Duration::from_millis(3));
     let (taken, came_out) =
         taken_in_bursts_behind_a_head(Batching::auto(), BacklogLimit::Auto, 100_000, 20, flush);
     assert!((6_000..20_000).contains(&taken), "default limit, flushed bursts: {taken} taken");

@@ -6,7 +6,7 @@
 //! waiter on `a` hold `total` against `b` while it cannot proceed anyway
 //! (`a` is full), or nothing moves.
 
-use piper::{Budget, BudgetError};
+use pipefitter::{Budget, BudgetError};
 use std::thread;
 use std::time::{Duration, Instant};
 

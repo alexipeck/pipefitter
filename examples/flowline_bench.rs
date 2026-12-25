@@ -1,4 +1,4 @@
-//! A feeder link against a standard (crossbeam or kanal) link, in the same
+//! A flowline link against a standard (crossbeam or kanal) link, in the same
 //! graph: `input -> produce -> middle -> consume -> output`, where `middle`
 //! is the link under test. Both nodes have fixed worker counts, so the only
 //! difference between rows is the middle link.
@@ -7,7 +7,7 @@
 //! item. Compare the two columns of a row; other rows and runs differ by more.
 //!
 //! ```text
-//! topology work   standard   feeder
+//! topology work   standard   flowline
 //! 1x1      0µs       365.9    271.6   (0.74x)
 //! 1x1      2µs      2764.9   2452.3   (0.89x)
 //! 1x1     20µs     21301.7  21041.3   (0.99x)
@@ -20,11 +20,11 @@
 //! ```
 //!
 //! ```bash
-//! cargo run --release --features feeder --example feeder_bench
+//! cargo run --release --features flowline --example flowline_bench
 //! ```
 
-use piper::{
-    FeederLinkConfig, IntoNodeSpec, NodeContext, PipelineGraphBuilder, Piper, PiperConfig,
+use pipefitter::{
+    FlowlineLinkConfig, IntoNodeSpec, NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig,
     inline_node,
 };
 use std::time::{Duration, Instant};
@@ -39,7 +39,7 @@ fn spin(nanos: u64) {
     }
 }
 
-fn run(feeder: bool, producers: usize, consumers: usize, work_ns: u64, items: u64) -> f64 {
+fn run(flowline: bool, producers: usize, consumers: usize, work_ns: u64, items: u64) -> f64 {
     let mut builder = PipelineGraphBuilder::<u64, String>::new();
     let input = builder.input();
     let middle = builder.link();
@@ -66,35 +66,35 @@ fn run(feeder: bool, producers: usize, consumers: usize, work_ns: u64, items: u6
     .fixed_threads(consumers);
     builder.add_node_to(input, produce, middle);
     let output = builder.add_node(middle, consume);
-    if feeder {
-        builder.feeder_link(middle, FeederLinkConfig::default());
+    if flowline {
+        builder.flowline_link(middle, FlowlineLinkConfig::default());
     }
     builder.fixed_mode();
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
     let started = Instant::now();
-    let outputs = piper.run_all(0..items).unwrap();
+    let outputs = pipefitter.run_all(0..items).unwrap();
     let elapsed = started.elapsed();
     assert_eq!(outputs.len() as u64, items);
     elapsed.as_nanos() as f64 / items as f64
 }
 
 fn main() {
-    let runs: usize = std::env::var("FEEDER_BENCH_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
-    println!("{:<8} {:>6} {:>8} {:>12} {:>12} {:>8}", "topology", "work", "items", "standard ns", "feeder ns", "ratio");
+    let runs: usize = std::env::var("FLOWLINE_BENCH_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+    println!("{:<8} {:>6} {:>8} {:>12} {:>12} {:>8}", "topology", "work", "items", "standard ns", "flowline ns", "ratio");
     for (producers, consumers) in [(1, 1), (1, 4), (4, 4)] {
         for (work_ns, items) in [(0u64, 1_000_000u64), (2_000, 200_000), (20_000, 40_000)] {
             let mut standard = Vec::new();
-            let mut feeder = Vec::new();
+            let mut flowline = Vec::new();
             // Alternate so drift in the machine's state hits both alike.
             for _ in 0..runs {
                 standard.push(run(false, producers, consumers, work_ns, items));
-                feeder.push(run(true, producers, consumers, work_ns, items));
+                flowline.push(run(true, producers, consumers, work_ns, items));
             }
             let median = |v: &mut Vec<f64>| {
                 v.sort_by(|a, b| a.partial_cmp(b).unwrap());
                 v[v.len() / 2]
             };
-            let (s, f) = (median(&mut standard), median(&mut feeder));
+            let (s, f) = (median(&mut standard), median(&mut flowline));
             println!(
                 "{:<8} {:>5}µs {:>8} {:>12.1} {:>12.1} {:>7.2}x",
                 format!("{producers}x{consumers}"),

@@ -5,7 +5,7 @@
 
 mod support;
 
-use piper::{Batching, Description, IntoNodeSpec, Node, NodeContext, NodeSpec, PiperError, describe, inline_node, ordered_node};
+use pipefitter::{Batching, Description, IntoNodeSpec, Node, NodeContext, NodeSpec, PipefitterError, describe, inline_node, ordered_node};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -134,7 +134,7 @@ fn a_run_says_how_far_it_batches_and_what_ended_it() {
     // (it declares several outputs per input): one stage is batched.
     let (feed, outputs, run) = describe::<u64, String>()
         .map("first", |x: u64| Ok(x))
-        .stage(piper::map_stage(|x: u64| -> Result<u64, String> { Ok(x) }).named("second").max_outputs_per_item(2))
+        .stage(pipefitter::map_stage(|x: u64| -> Result<u64, String> { Ok(x) }).named("second").max_outputs_per_item(2))
         .batching(Batching::fixed(8))
         .start()
         .unwrap();
@@ -429,7 +429,7 @@ fn a_stage_that_works_by_epochs_keeps_its_epochs() {
 
     // A fixed size is refused for the same reason.
     match summed(Batching::fixed(8)).start() {
-        Err(PiperError::InvalidGraph { message }) => assert!(message.contains("`sum`"), "{message}"),
+        Err(PipefitterError::InvalidGraph { message }) => assert!(message.contains("`sum`"), "{message}"),
         _ => panic!("a fixed batch before a stage that works by epochs was not refused"),
     }
 }

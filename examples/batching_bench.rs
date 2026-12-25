@@ -9,7 +9,7 @@
 //! cargo run --release --example batching_bench
 //! ```
 
-use piper::{IntoNodeSpec, NodeContext, NodeSpec, PipelineGraphBuilder, Piper, PiperConfig, inline_node};
+use pipefitter::{IntoNodeSpec, NodeContext, NodeSpec, PipelineGraphBuilder, Pipefitter, PipefitterConfig, inline_node};
 use std::thread;
 use std::time::Instant;
 
@@ -53,8 +53,8 @@ fn items(fused: bool, workers: usize) -> f64 {
             link = builder.add_node(link, one_step(format!("step{i}")).fixed_threads(workers));
         }
     }
-    let piper = Piper::start(PiperConfig::default(), builder.finish(link)).unwrap();
-    let (sender, receiver) = (piper.sender(), piper.receiver());
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(link)).unwrap();
+    let (sender, receiver) = (pipefitter.sender(), pipefitter.receiver());
     let started = Instant::now();
     let feeder = thread::spawn(move || {
         for x in 0..ITEMS {
@@ -66,8 +66,8 @@ fn items(fused: bool, workers: usize) -> f64 {
     }
     let seconds = started.elapsed().as_secs_f64();
     feeder.join().unwrap();
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
     seconds * 1e9 / ITEMS as f64
 }
 
@@ -92,8 +92,8 @@ fn batches(batch: u64, workers: usize) -> f64 {
             .fixed_threads(workers),
         );
     }
-    let piper = Piper::start(PiperConfig::default(), builder.finish(link)).unwrap();
-    let (sender, receiver) = (piper.sender(), piper.receiver());
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(link)).unwrap();
+    let (sender, receiver) = (pipefitter.sender(), pipefitter.receiver());
     let count = ITEMS / batch;
     let started = Instant::now();
     let feeder = thread::spawn(move || {
@@ -106,8 +106,8 @@ fn batches(batch: u64, workers: usize) -> f64 {
     }
     let seconds = started.elapsed().as_secs_f64();
     feeder.join().unwrap();
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
     seconds * 1e9 / ITEMS as f64
 }
 

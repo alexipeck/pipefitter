@@ -4,17 +4,17 @@
 
 mod support;
 
-use piper::{
-    KeyStep, KeyedNode, Node, NodeContext, NodeSpec, PipelineGraphBuilder, Piper, PiperConfig,
-    PiperWithState, inline_node, keyed_node, node, node_with_state_merge,
+use pipefitter::{
+    KeyStep, KeyedNode, Node, NodeContext, NodeSpec, PipelineGraphBuilder, Pipefitter, PipefitterConfig,
+    PipefitterWithState, inline_node, keyed_node, node, node_with_state_merge,
 };
 use std::time::{Duration, Instant};
 
 const CAP: usize = 16;
 const ITEMS: u64 = 12_000;
 
-fn config() -> PiperConfig {
-    PiperConfig::default().global_worker_cap(CAP)
+fn config() -> PipefitterConfig {
+    PipefitterConfig::default().global_worker_cap(CAP)
 }
 
 /// Sleeps a millisecond per item: worth every thread it can get.
@@ -90,7 +90,7 @@ fn expected() -> Vec<u64> {
 
 /// The first node starts with all but two of the cap's threads and needs
 /// about one; the waiting node starts with one and wants them all.
-fn graph(first: NodeSpec<u64, u64, String>) -> (PipelineGraphBuilder<u64, String>, piper::GraphLink<u64>) {
+fn graph(first: NodeSpec<u64, u64, String>) -> (PipelineGraphBuilder<u64, String>, pipefitter::GraphLink<u64>) {
     let mut builder = PipelineGraphBuilder::<u64, String>::new();
     builder.flow_scaling();
     let input = builder.input();
@@ -103,8 +103,8 @@ fn graph(first: NodeSpec<u64, u64, String>) -> (PipelineGraphBuilder<u64, String
 /// Runs all items through and returns the outputs. The node called `wait` can only have more than the two
 /// threads left over at the start if the other one gave some up.
 fn run_and_watch(
-    sender: piper::PiperSender<u64>,
-    receiver: &piper::PiperReceiver<u64>,
+    sender: pipefitter::PipefitterSender<u64>,
+    receiver: &pipefitter::PipefitterReceiver<u64>,
     waiting_workers: impl Fn() -> usize,
 ) -> Vec<u64> {
     let feeder = std::thread::spawn(move || {
@@ -126,7 +126,7 @@ fn run_and_watch(
 }
 
 /// Checks the outputs of a run that has been joined: every item once.
-fn check(mut outputs: Vec<u64>, receiver: &piper::PiperReceiver<u64>) {
+fn check(mut outputs: Vec<u64>, receiver: &pipefitter::PipefitterReceiver<u64>) {
     while let Ok(x) = receiver.recv() {
         outputs.push(x);
     }
@@ -139,8 +139,8 @@ fn a_full_cap_moves_threads_to_the_node_that_needs_them() {
     let _alone = support::alone();
     support::load_sensitive("threads move under a full cap", || {
         let (builder, out) = graph(node("pass", Pass { slow_every: 0 }));
-        let piper = Piper::start(config(), builder.finish(out)).unwrap();
-        let (sender, receiver) = (piper.sender(), piper.receiver());
+        let pipefitter = Pipefitter::start(config(), builder.finish(out)).unwrap();
+        let (sender, receiver) = (pipefitter.sender(), pipefitter.receiver());
         let feeder = std::thread::spawn(move || {
             for x in 0..ITEMS {
                 sender.send(x).unwrap();
@@ -157,7 +157,7 @@ fn a_full_cap_moves_threads_to_the_node_that_needs_them() {
         let mut moved = None;
         let mut most = 0;
         while started.elapsed() < Duration::from_secs(2) {
-            let snapshot = piper.get_telemetry();
+            let snapshot = pipefitter.get_telemetry();
             assert!(snapshot.total_active_workers <= CAP, "{} workers over a cap of {CAP}", snapshot.total_active_workers);
             let wait = snapshot.node("wait").unwrap().active_threads;
             most = most.max(wait);
@@ -167,9 +167,9 @@ fn a_full_cap_moves_threads_to_the_node_that_needs_them() {
             std::thread::sleep(Duration::from_millis(2));
         }
         feeder.join().unwrap();
-        piper.shutdown();
+        pipefitter.shutdown();
         let mut outputs = collector.join().unwrap();
-        piper.join().unwrap();
+        pipefitter.join().unwrap();
         outputs.sort_unstable();
         assert_eq!(outputs, expected());
         let limit = Duration::from_millis(500).mul_f64(support::timer_stretch());
@@ -184,24 +184,24 @@ fn a_full_cap_moves_threads_to_the_node_that_needs_them() {
 #[test]
 fn workers_in_the_middle_of_an_item_leave_without_loss() {
     let (builder, out) = graph(node("pass", Pass { slow_every: 40 }));
-    let piper = Piper::start(config(), builder.finish(out)).unwrap();
-    let receiver = piper.receiver();
+    let pipefitter = Pipefitter::start(config(), builder.finish(out)).unwrap();
+    let receiver = pipefitter.receiver();
     let outputs =
-        run_and_watch(piper.sender(), &receiver, || piper.get_telemetry().node("wait").unwrap().active_threads);
-    piper.shutdown();
-    piper.join().unwrap();
+        run_and_watch(pipefitter.sender(), &receiver, || pipefitter.get_telemetry().node("wait").unwrap().active_threads);
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
     check(outputs, &receiver);
 }
 
 #[test]
 fn a_keyed_node_gives_threads_up_under_a_full_cap() {
     let (builder, out) = graph(keyed_node("pass", PassByKey));
-    let piper = Piper::start(config(), builder.finish(out)).unwrap();
-    let receiver = piper.receiver();
+    let pipefitter = Pipefitter::start(config(), builder.finish(out)).unwrap();
+    let receiver = pipefitter.receiver();
     let outputs =
-        run_and_watch(piper.sender(), &receiver, || piper.get_telemetry().node("wait").unwrap().active_threads);
-    piper.shutdown();
-    piper.join().unwrap();
+        run_and_watch(pipefitter.sender(), &receiver, || pipefitter.get_telemetry().node("wait").unwrap().active_threads);
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
     check(outputs, &receiver);
 }
 
@@ -222,13 +222,13 @@ fn merged_state_survives_shedding_under_a_full_cap() {
         })
         .scalable_threads(CAP - 2, CAP),
     );
-    let piper =
-        PiperWithState::start(config(), builder.finish_with_merged_state::<u64, u64>(out)).unwrap();
-    let receiver = piper.receiver();
+    let pipefitter =
+        PipefitterWithState::start(config(), builder.finish_with_merged_state::<u64, u64>(out)).unwrap();
+    let receiver = pipefitter.receiver();
     let outputs =
-        run_and_watch(piper.sender(), &receiver, || piper.get_telemetry().node("wait").unwrap().active_threads);
-    piper.shutdown();
-    let seen = piper.join_merged().unwrap();
+        run_and_watch(pipefitter.sender(), &receiver, || pipefitter.get_telemetry().node("wait").unwrap().active_threads);
+    pipefitter.shutdown();
+    let seen = pipefitter.join_merged().unwrap();
     check(outputs, &receiver);
     assert_eq!(seen, ITEMS);
 }

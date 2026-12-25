@@ -1,11 +1,11 @@
-//! A Piper device node on Metal compute, for Apple silicon.
+//! A Pipefitter device node on Metal compute, for Apple silicon.
 //!
 //! ```bash
 //! cargo run --release -- raw secs=5
 //! cargo run --release -- pipe secs=5
 //! ```
 //!
-//! How Metal maps onto [`piper::device::Device`]:
+//! How Metal maps onto [`pipefitter::device::Device`]:
 //!
 //! - **Slot:** an input and an output `MTLBuffer` in shared storage, made
 //!   once at full capacity, and the command buffer of the submission in
@@ -33,7 +33,7 @@ use objc2_metal::{
     MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary,
     MTLResourceOptions, MTLSize,
 };
-use piper::device::{Device, Emit, Units};
+use pipefitter::device::{Device, Emit, Units};
 use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};

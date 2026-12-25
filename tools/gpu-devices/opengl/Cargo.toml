@@ -3,14 +3,14 @@ name = "gpu-opengl"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "A Piper device node on OpenGL compute shaders in a headless EGL context, run by the gpu-harness crate"
+description = "A Pipefitter device node on OpenGL compute shaders in a headless EGL context, run by the gpu-harness crate"
 
-# Not part of Piper's build: Piper has no GPU dependency (see the workspace
+# Not part of Pipefitter's build: Pipefitter has no GPU dependency (see the workspace
 # `exclude` in the repository's Cargo.toml).
 
 [dependencies]
 gpu-harness = { path = "../harness" }
-piper = { path = "../../..", features = ["device"] }
+pipefitter = { path = "../../..", features = ["device"] }
 # Both load their library at run time, so the build needs no OpenGL or EGL
 # headers and no library to link (it builds on a machine that has neither).
 # Exact versions: glow renames and re-types calls between minor versions.

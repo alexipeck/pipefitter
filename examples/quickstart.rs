@@ -1,4 +1,4 @@
-//! The shortest useful Piper programs.
+//! The shortest useful Pipefitter programs.
 //!
 //! 1. `parallel_map`: a function over many items, in parallel, results in
 //!    input order.
@@ -10,7 +10,7 @@
 //! cargo run --release --example quickstart
 //! ```
 
-use piper::{IntoNodeSpec, NodeContext, PipelineGraphBuilder, Piper, PiperConfig, inline_node};
+use pipefitter::{IntoNodeSpec, NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig, inline_node};
 use std::time::{Duration, Instant};
 
 /// Something that takes a while: here, spinning for `micros`.
@@ -26,7 +26,7 @@ fn busy(micros: u64) -> u64 {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. A parallel map. Up to 8 threads; results come back in input order.
     let started = Instant::now();
-    let lengths = piper::parallel_map(0..2_000u64, 8, |n| {
+    let lengths = pipefitter::parallel_map(0..2_000u64, 8, |n| {
         busy(200);
         Ok::<_, String>(n * n)
     })?;
@@ -69,11 +69,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let parsed = builder.add_node(input, parse);
     let output = builder.add_node(parsed, score);
 
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output))?;
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output))?;
     let lines = (0..4_000).map(|n| format!("{n}\n"));
     let started = Instant::now();
     // Sends every line, waits for the pipeline to drain, returns every output.
-    let scored = piper.run_all(lines)?;
+    let scored = pipefitter.run_all(lines)?;
     println!(
         "pipeline: {} items scored in {:.2} s",
         scored.len(),
@@ -96,9 +96,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     .scalable_threads(1, 16);
     let input = builder.input();
     let output = builder.add_node(input, score);
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output))?;
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output))?;
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     let feeder = std::thread::spawn(move || {
         for n in 0..6_000u64 {
             sender.send(n).ok();
@@ -110,7 +110,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         receiver.recv()?;
         received += 1;
         if received % 500 == 0 {
-            let snapshot = piper.get_telemetry();
+            let snapshot = pipefitter.get_telemetry();
             if let Some(node) = snapshot.node("score") {
                 most_workers = most_workers.max(node.active_threads);
                 println!(
@@ -123,8 +123,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     feeder.join().unwrap();
-    piper.shutdown();
-    piper.join()?;
+    pipefitter.shutdown();
+    pipefitter.join()?;
     println!("score grew to {most_workers} workers while there was work queued");
     Ok(())
 }

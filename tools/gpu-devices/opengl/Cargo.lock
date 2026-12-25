@@ -76,7 +76,7 @@ name = "gpu-harness"
 version = "0.1.0"
 dependencies = [
  "libc",
- "piper",
+ "pipefitter",
 ]
 
 [[package]]
@@ -86,7 +86,7 @@ dependencies = [
  "glow",
  "gpu-harness",
  "khronos-egl",
- "piper",
+ "pipefitter",
 ]
 
 [[package]]
@@ -176,20 +176,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
-name = "piper"
+name = "pipefitter"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
  "libc",
  "parking_lot",
- "piper-macros",
+ "pipefitter-macros",
  "serde",
  "serde_json",
  "thiserror",
 ]
 
 [[package]]
-name = "piper-macros"
+name = "pipefitter-macros"
 version = "0.1.0"
 dependencies = [
  "proc-macro2",

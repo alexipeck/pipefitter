@@ -1,9 +1,9 @@
-//! Synthetic CUDA jobs that drive Piper device nodes on a real GPU.
+//! Synthetic CUDA jobs that drive Pipefitter device nodes on a real GPU.
 //!
-//!   piper-gpu-bench calibrate job=cliff [secs=2]
-//!   piper-gpu-bench run job=compute sizing=tune supply=sat secs=60
-//!   piper-gpu-bench sweep job=cliff secs=20 tune_secs=120
-//!   piper-gpu-bench burn secs=30            (raw, no Piper: a load source)
+//!   pipefitter-gpu-bench calibrate job=cliff [secs=2]
+//!   pipefitter-gpu-bench run job=compute sizing=tune supply=sat secs=60
+//!   pipefitter-gpu-bench sweep job=cliff secs=20 tune_secs=120
+//!   pipefitter-gpu-bench burn secs=30            (raw, no Pipefitter: a load source)
 //!
 //! Settings are `key=value`; see `Args` for the list.
 
@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use piper::device::Device;
+use pipefitter::device::Device;
 
 use crate::gpu::{Checks, GpuDevice, Options, payload_prefix, start_checker};
 use crate::jobs::{Job, Kind};
@@ -68,7 +68,7 @@ pub fn ladder(capacity: usize) -> Vec<usize> {
     steps
 }
 
-/// Times batches of each ladder size straight on the device (no Piper),
+/// Times batches of each ladder size straight on the device (no Pipefitter),
 /// with 1 and with `slots` in flight: the ground truth a run is judged by.
 fn calibrate(args: &Args) {
     let job = Arc::new(args.job());
@@ -176,7 +176,7 @@ fn calibrate(args: &Args) {
     );
 }
 
-/// A raw load source with no Piper: burn kernels back to back on 4 streams.
+/// A raw load source with no Pipefitter: burn kernels back to back on 4 streams.
 fn burn(args: &Args) {
     let mut a = args.0.clone();
     a.insert("job".into(), "burn".into());
@@ -224,6 +224,6 @@ fn main() {
         "run" => run::run_and_print(&args),
         "sweep" => run::sweep(&args),
         "burn" => burn(&args),
-        _ => eprintln!("usage: piper-gpu-bench calibrate|run|sweep|burn key=value ..."),
+        _ => eprintln!("usage: pipefitter-gpu-bench calibrate|run|sweep|burn key=value ..."),
     }
 }

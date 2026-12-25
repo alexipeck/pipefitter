@@ -1,12 +1,12 @@
-# piper-gpu-bench
+# pipefitter-gpu-bench
 
-Synthetic CUDA jobs that drive Piper device nodes on a real GPU. Not part of Piper's build (its own workspace): Piper itself has no GPU dependency.
+Synthetic CUDA jobs that drive Pipefitter device nodes on a real GPU. Not part of Pipefitter's build (its own workspace): Pipefitter itself has no GPU dependency.
 
 Needs an NVIDIA GPU, the CUDA driver, and NVRTC (CUDA toolkit 13). Kernels are compiled at run time, so no `nvcc` is needed at build time.
 
 ```bash
 cargo build --release
-./target/release/piper-gpu-bench calibrate job=cliff
+./target/release/pipefitter-gpu-bench calibrate job=cliff
 ```
 
 ## The jobs
@@ -29,7 +29,7 @@ Results on an RTX 4080 SUPER: [RESULTS.md](RESULTS.md).
 - `calibrate job=..`: times batches of every ladder size straight on the device, with 1 and 3 in flight. The ground truth.
 - `run job=.. sizing=fixed|tune|spread supply=..`: one run through a device node, with a progress line every few seconds and a summary.
 - `sweep job=..`: `Fixed` at every ladder step, then `Tune` from capacity, and how close it came to the best.
-- `burn secs=..`: a raw load source with no Piper, used for interference.
+- `burn secs=..`: a raw load source with no Pipefitter, used for interference.
 
 Supply is segments joined by `+`: `sat@30` (as fast as the node takes it), `rate:60000@90` (a steady trickle), `bursts:2400:20@150` (2,400 units every 20 ms). Other settings: `slots`, `devices`, `lease`, `consumer=<units/s>`, `fail_at=<n>` (Retire), `deadline_ms`, `interfere=<start>:<secs>`, `window_ms`, `dead_band`, `capacity`, `iters`, `hops`, `words`, `max_kib`; see `src/run.rs` and `src/main.rs`.
 

@@ -15,7 +15,7 @@
 //! Checks that must hold whatever the load (every item exactly once, no
 //! error, a limit never exceeded) stay as plain assertions and fail at once.
 //!
-//! `PIPER_TEST_ATTEMPTS=1` turns the retries off, for a quiet machine where
+//! `PIPEFITTER_TEST_ATTEMPTS=1` turns the retries off, for a quiet machine where
 //! a single failure should be looked at.
 #![allow(dead_code)]
 
@@ -30,9 +30,9 @@ pub fn alone() -> MutexGuard<'static, ()> {
     ALONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// How many times [`load_sensitive`] tries: `PIPER_TEST_ATTEMPTS`, default 3.
+/// How many times [`load_sensitive`] tries: `PIPEFITTER_TEST_ATTEMPTS`, default 3.
 pub fn attempts() -> usize {
-    std::env::var("PIPER_TEST_ATTEMPTS")
+    std::env::var("PIPEFITTER_TEST_ATTEMPTS")
         .ok()
         .and_then(|value| value.parse().ok())
         .filter(|&n| n >= 1)
@@ -105,7 +105,7 @@ impl Sleeper {
 }
 
 /// How many times longer than asked a sleep of 10 ms takes here, now: about
-/// 1 on most machines. Piper's supervisor sleeps that long between samples,
+/// 1 on most machines. Pipefitter's supervisor sleeps that long between samples,
 /// so a limit on how soon it acts is a number of samples, and is stretched
 /// by this.
 pub fn timer_stretch() -> f64 {

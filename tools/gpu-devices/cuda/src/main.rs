@@ -1,4 +1,4 @@
-//! A Piper device node for CUDA, through the driver API (the `cudarc`
+//! A Pipefitter device node for CUDA, through the driver API (the `cudarc`
 //! bindings).
 //!
 //! ```bash
@@ -74,7 +74,7 @@ use cudarc::driver::result::{self, DriverError};
 use cudarc::driver::sys;
 use cudarc::nvrtc::compile_ptx;
 use gpu_harness::{Backend, Out, Spec, Unit, pack};
-use piper::device::{Device, Emit, Units};
+use pipefitter::device::{Device, Emit, Units};
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -168,7 +168,7 @@ impl Host {
 impl Drop for Host {
     fn drop(&mut self) {
         if self.plain.is_none() {
-            // SAFETY: from `cuMemHostAlloc`, freed once. Piper drops a slot
+            // SAFETY: from `cuMemHostAlloc`, freed once. Pipefitter drops a slot
             // only after `wait` said its work had finished (one that never
             // finishes is leaked), so no copy is using the memory. There is
             // nobody to give an error to.

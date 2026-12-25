@@ -5,7 +5,7 @@
 //! cares about: the heap of the whole process does not rise past the budget
 //! (plus a small, stated slack) while large items flow through a graph.
 //!
-//! The heap is counted exactly by `piper::testing::CountingAllocator`, so the
+//! The heap is counted exactly by `pipefitter::testing::CountingAllocator`, so the
 //! result does not depend on the operating system or the page cache. Each
 //! mechanism is run under the default scaler, flow scaling and fixed mode at
 //! two budgets. An unbounded control of each graph must rise far past the
@@ -13,10 +13,10 @@
 //!
 //! Runs are serial: the counters are process-wide.
 
-use piper::testing::{CountingAllocator, HeapReport, HeapWatch};
-use piper::{
+use pipefitter::testing::{CountingAllocator, HeapReport, HeapWatch};
+use pipefitter::{
     Budget, Cache, Charge, IntoNodeSpec, KeyStep, KeyedNode, NodeContext, NodeSpec,
-    PipelineGraph, PipelineGraphBuilder, Piper, PiperConfig, Pool, PoolLimits, anchor,
+    PipelineGraph, PipelineGraphBuilder, Pipefitter, PipefitterConfig, Pool, PoolLimits, anchor,
     inline_node, keyed_node,
 };
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -89,8 +89,8 @@ fn consumer_threads<In: Send + 'static, Out: Send + 'static>(
     }
 }
 
-fn config() -> PiperConfig {
-    PiperConfig {
+fn config() -> PipefitterConfig {
+    PipefitterConfig {
         sample_interval: Duration::from_millis(5),
         poll_interval: Duration::from_millis(2),
         global_worker_cap: Some(32),
@@ -120,8 +120,8 @@ fn consume(data: &[u8]) -> u64 {
 /// item came out.
 fn run(graph: PipelineGraph<u64, u64, String>, items: u64) -> HeapReport {
     let watch = HeapWatch::start();
-    let piper = Piper::start(config(), graph).expect("pipeline starts");
-    let sender = piper.sender();
+    let pipefitter = Pipefitter::start(config(), graph).expect("pipeline starts");
+    let sender = pipefitter.sender();
     let feeder = thread::spawn(move || {
         for seed in 0..items {
             if sender.send(seed).is_err() {
@@ -129,7 +129,7 @@ fn run(graph: PipelineGraph<u64, u64, String>, items: u64) -> HeapReport {
             }
         }
     });
-    let receiver = piper.receiver();
+    let receiver = pipefitter.receiver();
     let mut received = 0;
     while received < items {
         receiver.recv().expect("every item comes out");
@@ -137,8 +137,8 @@ fn run(graph: PipelineGraph<u64, u64, String>, items: u64) -> HeapReport {
     }
     feeder.join().unwrap();
     drop(receiver);
-    piper.shutdown();
-    piper.join().expect("pipeline ends cleanly");
+    pipefitter.shutdown();
+    pipefitter.join().expect("pipeline ends cleanly");
     watch.finish()
 }
 
@@ -341,7 +341,7 @@ fn pool_graph(scaler: Scaler, budget: Option<u64>) -> PipelineGraph<u64, u64, St
     let make = inline_node(
         "make",
         || -> Result<(), String> { Ok(()) },
-        move |_: &mut (), seed: u64, ctx: &mut NodeContext<piper::PoolLease<Vec<u8>>, String>| {
+        move |_: &mut (), seed: u64, ctx: &mut NodeContext<pipefitter::PoolLease<Vec<u8>>, String>| {
             let mut buffer = pool.acquire().map_err(|e| e.to_string())?;
             buffer.fill((seed % 251) as u8 + 1);
             ctx.emit(buffer);
@@ -352,7 +352,7 @@ fn pool_graph(scaler: Scaler, budget: Option<u64>) -> PipelineGraph<u64, u64, St
     let take = inline_node(
         "take",
         || -> Result<(), String> { Ok(()) },
-        |_: &mut (), buffer: piper::PoolLease<Vec<u8>>, ctx: &mut NodeContext<u64, String>| {
+        |_: &mut (), buffer: pipefitter::PoolLease<Vec<u8>>, ctx: &mut NodeContext<u64, String>| {
             ctx.emit(consume(&buffer));
             Ok(())
         },
@@ -401,7 +401,7 @@ fn cache_graph(scaler: Scaler, budget: Option<u64>) -> PipelineGraph<u64, u64, S
             let key = seed / 2;
             let item = match &cache {
                 Some(cache) => cache
-                    .get_or_make(&key, ITEM as u64, || -> Result<_, piper::BudgetError> {
+                    .get_or_make(&key, ITEM as u64, || -> Result<_, pipefitter::BudgetError> {
                         Ok(make_item(key, ITEM))
                     })
                     .map_err(|e| e.to_string())?,

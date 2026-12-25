@@ -10,7 +10,7 @@
 //! then wrap the run being checked in a [`HeapWatch`]:
 //!
 //! ```no_run
-//! use piper::testing::{CountingAllocator, HeapWatch};
+//! use pipefitter::testing::{CountingAllocator, HeapWatch};
 //!
 //! #[global_allocator]
 //! static HEAP: CountingAllocator = CountingAllocator::new();
@@ -127,7 +127,7 @@ impl HeapWatch {
         drop(std::hint::black_box(Box::new(0u8)));
         assert!(
             installed(),
-            "HeapWatch needs `#[global_allocator] static A: piper::testing::CountingAllocator`"
+            "HeapWatch needs `#[global_allocator] static A: pipefitter::testing::CountingAllocator`"
         );
         let baseline = live_bytes();
         PEAK.store(baseline, Ordering::Relaxed);

@@ -5,7 +5,7 @@
 //! rows is that piece's cost. The last row is the real thing as it is now.
 //!
 //! - `raw`      crossbeam-channel itself, `u64` payload (needs `channel-crossbeam`)
-//! - `wrapper`  `piper::channel` with the selected backend, `u64` payload
+//! - `wrapper`  `pipefitter::channel` with the selected backend, `u64` payload
 //! - `raw64`, `wrapper64`  the same two with a 64-byte payload, the size of a
 //!              link message
 //! - `boxed`    payload is a `Box<dyn Any + Send>`, downcast on receipt
@@ -15,7 +15,7 @@
 //!              (each endpoint now has its own, on its own cache line)
 //! - `worker`   plus two clock reads per item on each side of the receive
 //!              (workers now read the clock once per run of queued items)
-//! - `piper`    a real one-stage Piper graph (two links, so two hops per item)
+//! - `pipefitter`    a real one-stage Pipefitter graph (two links, so two hops per item)
 //!
 //! Topologies are producers x consumers. `saturated` streams items as fast as
 //! possible; `ping-pong` sends one item and waits for it to come back, so the
@@ -26,7 +26,7 @@
 //! CHANNEL_BENCH_ITEMS=4000000 CHANNEL_BENCH_RUNS=7 cargo run --release --example channel_bench
 //! ```
 
-use piper::{Node, NodeContext, PipelineGraphBuilder, Piper, PiperConfig, channel, node};
+use pipefitter::{Node, NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig, channel, node};
 use std::any::Any;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -231,13 +231,13 @@ impl Node for Forward {
     }
 }
 
-fn start_piper(workers: usize) -> Piper<u64, u64, String> {
+fn start_pipefitter(workers: usize) -> Pipefitter<u64, u64, String> {
     let mut builder = PipelineGraphBuilder::<u64, String>::new();
     builder.fixed_mode();
     let input = builder.input();
     let stage = builder.add_node(input, node("forward", Forward).fixed_threads(workers));
-    Piper::start(
-        PiperConfig {
+    Pipefitter::start(
+        PipefitterConfig {
             sample_interval: POLL,
             poll_interval: POLL,
             global_worker_cap: Some(64),
@@ -249,15 +249,15 @@ fn start_piper(workers: usize) -> Piper<u64, u64, String> {
 }
 
 /// `p` sender threads, `c` stage workers, one drain thread. Seconds elapsed.
-fn run_piper(items: u64, p: usize, c: usize) -> f64 {
-    let piper = start_piper(c);
-    let receiver = piper.receiver();
+fn run_pipefitter(items: u64, p: usize, c: usize) -> f64 {
+    let pipefitter = start_pipefitter(c);
+    let receiver = pipefitter.receiver();
     let per_producer = items / p as u64;
     let expected = per_producer * p as u64;
     let started = Instant::now();
     let handles: Vec<_> = (0..p)
         .map(|_| {
-            let sender = piper.sender();
+            let sender = pipefitter.sender();
             thread::spawn(move || {
                 for i in 0..per_producer {
                     sender.send(i).unwrap();
@@ -272,7 +272,7 @@ fn run_piper(items: u64, p: usize, c: usize) -> f64 {
     for handle in handles {
         handle.join().unwrap();
     }
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
     elapsed
 }
 
@@ -331,10 +331,10 @@ fn wrapper_pair() -> (impl Fn([u64; 8]) + Send, impl Fn() -> Option<[u64; 8]> + 
     (move |m| tx.send(m).unwrap(), move || rx.recv().ok())
 }
 
-fn ping_pong_piper(round_trips: usize) -> (f64, f64) {
-    let piper = start_piper(1);
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+fn ping_pong_pipefitter(round_trips: usize) -> (f64, f64) {
+    let pipefitter = start_pipefitter(1);
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     let mut samples = Vec::with_capacity(round_trips);
     for i in 0..round_trips as u64 {
         let started = Instant::now();
@@ -343,7 +343,7 @@ fn ping_pong_piper(round_trips: usize) -> (f64, f64) {
         samples.push(started.elapsed());
     }
     drop(sender);
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
     (percentile(&mut samples, 0.5), percentile(&mut samples, 0.99))
 }
 
@@ -359,7 +359,7 @@ fn main() {
 
     println!("backend: {backend}; saturated: {items} items, {runs} runs, wall ns per item");
     println!(
-        "{:<9} {:<6} {:>9} {:>9} {:>9} {:>10}",
+        "{:<10} {:<6} {:>9} {:>9} {:>9} {:>10}",
         "layer", "PxC", "median", "min", "max", "M items/s"
     );
     for (p, c) in [(1, 1), (4, 1), (1, 4), (4, 4)] {
@@ -429,23 +429,23 @@ fn main() {
             );
         }
         report(
-            "piper",
+            "pipefitter",
             &topology,
             items,
-            (0..runs).map(|_| run_piper(items, p, c)).collect(),
+            (0..runs).map(|_| run_pipefitter(items, p, c)).collect(),
         );
         println!();
     }
 
     println!("ping-pong: {round_trips} round trips, ns per round trip (two hops)");
-    println!("{:<9} {:>10} {:>10}", "layer", "p50", "p99");
+    println!("{:<10} {:>10} {:>10}", "layer", "p50", "p99");
     #[cfg(feature = "channel-crossbeam")]
     {
         let (p50, p99) = ping_pong(round_trips, raw_pair);
-        println!("{:<9} {p50:>10.0} {p99:>10.0}", "raw64");
+        println!("{:<10} {p50:>10.0} {p99:>10.0}", "raw64");
     }
     let (p50, p99) = ping_pong(round_trips, wrapper_pair);
-    println!("{:<9} {p50:>10.0} {p99:>10.0}", "wrapper64");
-    let (p50, p99) = ping_pong_piper(round_trips);
-    println!("{:<9} {p50:>10.0} {p99:>10.0}", "piper");
+    println!("{:<10} {p50:>10.0} {p99:>10.0}", "wrapper64");
+    let (p50, p99) = ping_pong_pipefitter(round_trips);
+    println!("{:<10} {p50:>10.0} {p99:>10.0}", "pipefitter");
 }

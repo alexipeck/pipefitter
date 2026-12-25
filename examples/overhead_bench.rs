@@ -1,4 +1,4 @@
-//! Per-item cost of Piper itself, on graphs whose nodes do no work.
+//! Per-item cost of Pipefitter itself, on graphs whose nodes do no work.
 //!
 //! This is the regression check for the hot path: run it on two builds (see
 //! `scripts/ab_overhead.sh`) to see whether a change, or a feature that is
@@ -28,12 +28,12 @@
 //! only compiling them in:
 //!
 //! - `errors`  every node gets `on_error(OnError::Skip)` (no item fails)
-//! - `control` `scaled` gets worker limits 1..4 through `piper.control()`
+//! - `control` `scaled` gets worker limits 1..4 through `pipefitter.control()`
 //! - `data`    `epoch1` attaches a value to every epoch and the node reads it
 //!   for every item with `epoch_data_ref`
 
-use piper::{
-    EpochEvent, KeyStep, KeyedNode, Node, NodeContext, PipelineGraphBuilder, Piper, PiperConfig,
+use pipefitter::{
+    EpochEvent, KeyStep, KeyedNode, Node, NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig,
     keyed_node, node,
 };
 use std::thread;
@@ -47,11 +47,11 @@ fn uses(feature: &str) -> bool {
 
 /// A node spec with the features in use applied.
 fn spec<In: Send + 'static, Out: Send + 'static>(
-    spec: piper::NodeSpec<In, Out, String>,
-) -> piper::NodeSpec<In, Out, String> {
+    spec: pipefitter::NodeSpec<In, Out, String>,
+) -> pipefitter::NodeSpec<In, Out, String> {
     #[cfg(feature = "error-policy")]
     if uses("errors") {
-        return spec.on_error(piper::OnError::Skip);
+        return spec.on_error(pipefitter::OnError::Skip);
     }
     spec
 }
@@ -126,25 +126,25 @@ impl KeyedNode for PassKeyed {
     }
 }
 
-fn keyed(workers: usize) -> Piper<u64, u64, String> {
+fn keyed(workers: usize) -> Pipefitter<u64, u64, String> {
     let mut builder = PipelineGraphBuilder::<u64, String>::new();
     builder.fixed_mode();
     let input = builder.input();
     let output = builder.add_node(input, spec(keyed_node("keyed", PassKeyed).fixed_threads(workers)));
-    Piper::start(PiperConfig::default(), builder.finish(output)).unwrap()
+    Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap()
 }
 
-fn weighed() -> Piper<u64, u64, String> {
+fn weighed() -> Pipefitter<u64, u64, String> {
     let mut builder = PipelineGraphBuilder::<u64, String>::new();
     builder.fixed_mode();
     let input = builder.input();
     let output = builder.add_node(input, spec(node("pass", Pass).fixed_threads(1)));
     builder.weigh_link(output, |_: &u64| 8);
     builder.byte_bounded_link(output, 1 << 20);
-    Piper::start(PiperConfig::default(), builder.finish(output)).unwrap()
+    Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap()
 }
 
-fn charged() -> Piper<u64, u64, String> {
+fn charged() -> Pipefitter<u64, u64, String> {
     let mut builder = PipelineGraphBuilder::<u64, String>::new();
     builder.fixed_mode();
     let budget = builder.budget("items", 1 << 20);
@@ -152,7 +152,7 @@ fn charged() -> Piper<u64, u64, String> {
     let output = builder.add_node(input, spec(node("pass", Pass).fixed_threads(1)));
     builder.weigh_link(output, |_: &u64| 8);
     builder.charge_link(output, &budget);
-    Piper::start(PiperConfig::default(), builder.finish(output)).unwrap()
+    Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap()
 }
 
 fn env_u64(name: &str, default: u64) -> u64 {
@@ -162,7 +162,7 @@ fn env_u64(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-fn chain(stages: usize, workers: usize, scaled: bool) -> Piper<u64, u64, String> {
+fn chain(stages: usize, workers: usize, scaled: bool) -> Pipefitter<u64, u64, String> {
     let mut builder = PipelineGraphBuilder::<u64, String>::new();
     if !scaled {
         builder.fixed_mode();
@@ -177,16 +177,16 @@ fn chain(stages: usize, workers: usize, scaled: bool) -> Piper<u64, u64, String>
         };
         link = builder.add_node(link, self::spec(spec));
     }
-    Piper::start(PiperConfig::default(), builder.finish(link)).unwrap()
+    Pipefitter::start(PipefitterConfig::default(), builder.finish(link)).unwrap()
 }
 
-/// Streams `items` through `piper` from `producers` threads; returns seconds.
-fn stream(piper: Piper<u64, u64, String>, items: u64, producers: u64) -> f64 {
-    let receiver = piper.receiver();
+/// Streams `items` through `pipefitter` from `producers` threads; returns seconds.
+fn stream(pipefitter: Pipefitter<u64, u64, String>, items: u64, producers: u64) -> f64 {
+    let receiver = pipefitter.receiver();
     let started = Instant::now();
     let senders: Vec<_> = (0..producers)
         .map(|p| {
-            let sender = piper.sender();
+            let sender = pipefitter.sender();
             let share = items / producers + u64::from(p < items % producers);
             thread::spawn(move || {
                 for i in 0..share {
@@ -204,8 +204,8 @@ fn stream(piper: Piper<u64, u64, String>, items: u64, producers: u64) -> f64 {
     for sender in senders {
         sender.join().unwrap();
     }
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
     seconds
 }
 
@@ -229,9 +229,9 @@ fn epoch_stream(items: u64) -> f64 {
         spec(node("pass", Pass).fixed_threads(1))
     };
     let output = builder.add_node(input, pass);
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
-    let mut receiver = piper.epoch_receiver();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
+    let mut receiver = pipefitter.epoch_receiver();
     let started = Instant::now();
     let feeder = thread::spawn(move || {
         let mut epoch = 0;
@@ -259,8 +259,8 @@ fn epoch_stream(items: u64) -> f64 {
     }
     let seconds = started.elapsed().as_secs_f64();
     feeder.join().unwrap();
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
     seconds
 }
 
@@ -274,12 +274,12 @@ fn main() {
             "chain3" => stream(chain(3, 1, false), items, 1),
             "wide4" => stream(chain(1, 4, false), items, 4),
             "scaled" => {
-                let piper = chain(1, 4, true);
+                let pipefitter = chain(1, 4, true);
                 #[cfg(feature = "control")]
                 if uses("control") {
-                    piper.control().set_worker_limits("pass0", 1, 4).unwrap();
+                    pipefitter.control().set_worker_limits("pass0", 1, 4).unwrap();
                 }
-                stream(piper, items, 1)
+                stream(pipefitter, items, 1)
             }
             "epoch1" => epoch_stream(items),
             "keyed4" => stream(keyed(4), items, 1),

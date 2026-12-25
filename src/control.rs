@@ -1,12 +1,12 @@
 //! Changing worker limits while a pipeline runs (cargo feature `control`).
 //!
-//! [`Piper::control`](crate::Piper::control) gives a [`PiperControl`], a
+//! [`Pipefitter::control`](crate::Pipefitter::control) gives a [`PipefitterControl`], a
 //! cloneable handle that can be used from any thread. Its changes are applied
 //! by the supervisor at its next sample (within `sample_interval`):
 //!
-//! - [`PiperControl::set_worker_limits`] keeps a node between `min` and `max`
+//! - [`PipefitterControl::set_worker_limits`] keeps a node between `min` and `max`
 //!   workers, whatever its scaler would choose; `min == max` pins it.
-//! - [`PiperControl::set_global_worker_cap`] changes the cap on workers
+//! - [`PipefitterControl::set_global_worker_cap`] changes the cap on workers
 //!   across the pipeline, for example when another job needs the machine.
 //!
 //! Workers above a new limit are retired one per sample, the way the scaler
@@ -23,7 +23,7 @@ pub enum ControlError {
     /// requests reach the first.
     #[error("no node is named `{0}`")]
     UnknownNode(String),
-    /// [`PiperControl::set_worker_limits`] was given a `min` of 0 or a `min`
+    /// [`PipefitterControl::set_worker_limits`] was given a `min` of 0 or a `min`
     /// greater than `max`. `min` and `max` are the values that were given;
     /// nothing was changed.
     #[error("worker limits need 1 <= min <= max, got {min}..={max}")]
@@ -33,7 +33,7 @@ pub enum ControlError {
         /// The `max` that was given.
         max: usize,
     },
-    /// [`PiperControl::set_global_worker_cap`] was given 0.
+    /// [`PipefitterControl::set_global_worker_cap`] was given 0.
     #[error("the global worker cap must be at least 1")]
     InvalidCap,
     /// The pipeline was built in fixed mode, which never changes worker
@@ -45,15 +45,15 @@ pub enum ControlError {
     /// the supervisor has ended. Nothing would apply it.
     #[error("the pipeline has stopped")]
     Stopped,
-    /// [`PiperControl::set_worker_limits`] asked for a `max` above 1 on the
+    /// [`PipefitterControl::set_worker_limits`] asked for a `max` above 1 on the
     /// named node, which is held to one worker: in epoch mode a keyed node
     /// downstream needs each key's items in the same order every run, and
     /// gets it only while this node has one worker. Limits of `1..=1` are
     /// accepted.
     #[error("node `{0}` feeds a keyed node in epoch mode in order, so it keeps one worker")]
     OrderPinned(String),
-    /// [`PiperControl::set_worker_limits`] or
-    /// [`PiperControl::clear_worker_limits`] named an external node, whose
+    /// [`PipefitterControl::set_worker_limits`] or
+    /// [`PipefitterControl::clear_worker_limits`] named an external node, whose
     /// threads are the caller's own, or a weighted branch, which always has
     /// one worker. There is nothing to limit.
     #[error("node `{0}` has no workers that could be limited")]
@@ -70,7 +70,7 @@ pub(crate) enum Command {
 
 /// A handle that changes worker limits while the pipeline runs.
 #[derive(Clone)]
-pub struct PiperControl {
+pub struct PipefitterControl {
     pub(crate) commands: channel::Sender<Command>,
     pub(crate) names: Arc<[String]>,
     pub(crate) fixed_mode: bool,
@@ -81,7 +81,7 @@ pub struct PiperControl {
     pub(crate) unmanaged: Arc<[bool]>,
 }
 
-impl PiperControl {
+impl PipefitterControl {
     fn node_index(&self, node: &str) -> std::result::Result<usize, ControlError> {
         self.names
             .iter()

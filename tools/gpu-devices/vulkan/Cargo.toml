@@ -3,14 +3,14 @@ name = "gpu-vulkan"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "A Piper device node on Vulkan compute, run by the gpu-harness crate"
+description = "A Pipefitter device node on Vulkan compute, run by the gpu-harness crate"
 
-# Not part of Piper's build: Piper has no GPU dependency (see the workspace
+# Not part of Pipefitter's build: Pipefitter has no GPU dependency (see the workspace
 # `exclude` in the repository's Cargo.toml).
 
 [dependencies]
 gpu-harness = { path = "../harness" }
-piper = { path = "../../..", features = ["device"] }
+pipefitter = { path = "../../..", features = ["device"] }
 # Exact: ash renames and re-shapes calls between minor versions. Its default
 # `loaded` feature opens the Vulkan library at run time, so the build needs no
 # Vulkan SDK.

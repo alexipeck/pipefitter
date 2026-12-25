@@ -13,7 +13,7 @@
 //! cargo run --release --example ordered_results
 //! ```
 
-use piper::{EpochEvent, Node, NodeContext, PipelineGraphBuilder, Piper, PiperConfig, node, ordered_node};
+use pipefitter::{EpochEvent, Node, NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig, node, ordered_node};
 use std::time::{Duration, Instant};
 
 /// Per-item work, uneven so that workers finish out of order.
@@ -71,10 +71,10 @@ fn run(workers: usize, ticks: u64, particles: u64) -> Result<Vec<f64>, Box<dyn s
     let input = builder.input();
     let values = builder.add_node(input, node("simulate", Simulate).fixed_threads(workers));
     let sums = builder.add_node(values, ordered_node("sum", TickSum));
-    let piper = Piper::start(PiperConfig::default(), builder.finish(sums))?;
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(sums))?;
 
-    let mut sender = piper.epoch_sender()?;
-    let mut receiver = piper.epoch_receiver();
+    let mut sender = pipefitter.epoch_sender()?;
+    let mut receiver = pipefitter.epoch_receiver();
     let feeder = std::thread::spawn(move || {
         for tick in 0..ticks {
             for particle in 0..particles {
@@ -94,8 +94,8 @@ fn run(workers: usize, ticks: u64, particles: u64) -> Result<Vec<f64>, Box<dyn s
         }
     }
     feeder.join().unwrap();
-    piper.shutdown();
-    piper.join()?;
+    pipefitter.shutdown();
+    pipefitter.join()?;
     Ok(sums)
 }
 

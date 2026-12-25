@@ -1,7 +1,7 @@
 //! What was accepted is delivered: sends that race a shutdown or an abort,
 //! and epochs left open.
 
-use piper::*;
+use pipefitter::*;
 use std::result::Result;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,11 +10,11 @@ use std::time::{Duration, Instant};
 
 const PATIENCE: Duration = Duration::from_secs(20);
 
-fn config() -> PiperConfig {
-    PiperConfig {
+fn config() -> PipefitterConfig {
+    PipefitterConfig {
         sample_interval: Duration::from_millis(2),
         poll_interval: Duration::from_millis(1),
-        ..PiperConfig::default()
+        ..PipefitterConfig::default()
     }
 }
 
@@ -33,7 +33,7 @@ fn pass(name: &str, sleep: Duration) -> NodeSpec<u64, u64, String> {
     .into_node_spec()
 }
 
-fn count(receiver: &PiperReceiver<u64>) -> usize {
+fn count(receiver: &PipefitterReceiver<u64>) -> usize {
     let mut n = 0;
     while receiver.recv_timeout(PATIENCE).is_ok() {
         n += 1;
@@ -99,11 +99,11 @@ fn every_send_accepted_around_a_shutdown_is_processed() {
                         Input::Keyed => builder.add_node(input, keyed_node("echo", Echo).fixed_threads(2)),
                         _ => builder.add_node(input, pass("a", Duration::ZERO).fixed_threads(2)),
                     };
-                    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-                    let receiver = piper.receiver();
+                    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+                    let receiver = pipefitter.receiver();
                     let senders: Vec<_> = (0..3)
                         .map(|k| {
-                            let sender = piper.sender();
+                            let sender = pipefitter.sender();
                             thread::spawn(move || {
                                 let mut accepted = 0;
                                 loop {
@@ -126,10 +126,10 @@ fn every_send_accepted_around_a_shutdown_is_processed() {
                         })
                         .collect();
                     thread::sleep(Duration::from_micros(500));
-                    piper.shutdown();
+                    pipefitter.shutdown();
                     let got = count(&receiver);
                     let accepted: usize = senders.into_iter().map(|t| t.join().unwrap()).sum();
-                    piper.join().unwrap();
+                    pipefitter.join().unwrap();
                     assert_eq!(got, accepted, "{input_kind:?}");
                     runs.fetch_add(1, Ordering::Relaxed);
                 }
@@ -150,8 +150,8 @@ fn a_send_waiting_for_a_budget_at_shutdown_is_refused() {
     builder.weigh_link(input, |_: &u64| 1);
     builder.charge_link(input, &budget);
     let output = builder.add_node(input, pass("a", Duration::ZERO));
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let (sender, receiver) = (piper.sender(), piper.receiver());
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let (sender, receiver) = (pipefitter.sender(), pipefitter.receiver());
     let waits = {
         let sender = sender.clone();
         thread::spawn(move || sender.send(1))
@@ -161,11 +161,11 @@ fn a_send_waiting_for_a_budget_at_shutdown_is_refused() {
         thread::sleep(Duration::from_millis(1));
     }
     let started = Instant::now();
-    piper.shutdown();
+    pipefitter.shutdown();
     assert!(waits.join().unwrap().is_err());
     assert!(matches!(waits_long.join().unwrap(), Err(TrySendInputError::Closed(2))));
     assert_eq!(count(&receiver), 0);
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
     assert!(started.elapsed() < PATIENCE);
     drop(held);
 }
@@ -178,14 +178,14 @@ fn a_send_waiting_for_the_link_at_shutdown_goes_in() {
     let input = builder.input();
     builder.bounded_link(input, 1);
     let output = builder.add_node(input, pass("a", Duration::from_millis(50)).fixed_threads(1));
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let (sender, receiver) = (piper.sender(), piper.receiver());
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let (sender, receiver) = (pipefitter.sender(), pipefitter.receiver());
     let sends = thread::spawn(move || (0..20).take_while(|&item| sender.send(item).is_ok()).count());
     thread::sleep(Duration::from_millis(20));
-    piper.shutdown();
+    pipefitter.shutdown();
     let got = count(&receiver);
     assert_eq!(got, sends.join().unwrap());
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
 }
 
 /// After an abort a refused input comes back, whatever kind of link it is.
@@ -201,9 +201,9 @@ fn try_send_after_an_abort_gives_the_input_back() {
         } else {
             builder.add_node(input, pass("a", Duration::ZERO))
         };
-        let piper = Piper::start(config(), builder.finish(output)).unwrap();
-        let (sender, receiver) = (piper.sender(), piper.receiver());
-        piper.abort();
+        let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+        let (sender, receiver) = (pipefitter.sender(), pipefitter.receiver());
+        pipefitter.abort();
         while receiver.recv_timeout(PATIENCE).is_ok() {}
         // The link closes when the last thread of the pipeline lets go of it.
         // `is_closed` does not see that on a keyed link, which closes first.
@@ -220,7 +220,7 @@ fn try_send_after_an_abort_gives_the_input_back() {
             );
         }
         assert!(sender.send(1).is_err());
-        piper.join().unwrap();
+        pipefitter.join().unwrap();
     }
 }
 
@@ -277,9 +277,9 @@ fn an_epoch_open_at_shutdown_is_delivered() {
         let input = builder.input();
         let a = builder.add_node(input, pass("a", Duration::ZERO).fixed_threads(workers));
         let output = builder.add_node(a, ordered_node("sum", Sum));
-        let piper = Piper::start(config(), builder.finish(output)).unwrap();
-        let mut sender = piper.epoch_sender().unwrap();
-        let mut receiver = piper.epoch_receiver();
+        let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+        let mut sender = pipefitter.epoch_sender().unwrap();
+        let mut receiver = pipefitter.epoch_receiver();
         for item in 1..=5 {
             sender.send(item).unwrap();
         }
@@ -288,7 +288,7 @@ fn an_epoch_open_at_shutdown_is_delivered() {
             sender.send(item).unwrap();
         }
         let kept = (!dropped).then_some(sender);
-        piper.shutdown();
+        pipefitter.shutdown();
         assert_eq!(
             epochs(&mut receiver),
             [(0, vec![15], false), (1, vec![5050], true)],
@@ -298,7 +298,7 @@ fn an_epoch_open_at_shutdown_is_delivered() {
             assert_eq!(sender.send(1), Err(EpochSendError::Closed));
             assert_eq!(sender.close_epoch(1), Err(EpochSendError::Closed));
         }
-        piper.join().unwrap();
+        pipefitter.join().unwrap();
     }
 }
 
@@ -322,11 +322,11 @@ fn no_epoch_item_is_lost_around_a_shutdown() {
                         }
                         let a = builder.add_node(input, pass("a", Duration::ZERO).fixed_threads(3));
                         let output = builder.add_node(a, ordered_node("sum", Sum));
-                        let piper = Piper::start(config(), builder.finish(output)).unwrap();
-                        let mut receiver = piper.epoch_receiver();
+                        let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+                        let mut receiver = pipefitter.epoch_receiver();
                         let senders: Vec<_> = (0..sources)
                             .map(|_| {
-                                let mut sender = piper.epoch_sender().unwrap();
+                                let mut sender = pipefitter.epoch_sender().unwrap();
                                 thread::spawn(move || {
                                     let mut sent = 0;
                                     loop {
@@ -345,10 +345,10 @@ fn no_epoch_item_is_lost_around_a_shutdown() {
                             })
                             .collect();
                         thread::sleep(Duration::from_micros(700));
-                        piper.shutdown();
+                        pipefitter.shutdown();
                         let ended = epochs(&mut receiver);
                         let sent: u64 = senders.into_iter().map(|t| t.join().unwrap()).sum();
-                        piper.join().unwrap();
+                        pipefitter.join().unwrap();
                         let sums: u64 = ended.iter().flat_map(|(_, sums, _)| sums).sum();
                         assert_eq!(sums, sent, "{sources} sources, charged {charged}: {ended:?}");
                         assert!(ended.iter().enumerate().all(|(k, (epoch, ..))| k as u64 == *epoch));
@@ -366,11 +366,11 @@ fn a_dropped_epoch_source_does_not_hold_up_the_others() {
     builder.epoch_sources(3).epoch_window(2);
     let input = builder.input();
     let output = builder.add_node(input, pass("a", Duration::ZERO));
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let mut stays = piper.epoch_sender().unwrap();
-    let mut leaves = piper.epoch_sender().unwrap();
-    let never_sends = piper.epoch_sender().unwrap();
-    let mut receiver = piper.epoch_receiver();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let mut stays = pipefitter.epoch_sender().unwrap();
+    let mut leaves = pipefitter.epoch_sender().unwrap();
+    let never_sends = pipefitter.epoch_sender().unwrap();
+    let mut receiver = pipefitter.epoch_receiver();
     let source = thread::spawn(move || {
         for epoch in 0..10 {
             stays.send(epoch).unwrap();
@@ -389,7 +389,7 @@ fn a_dropped_epoch_source_does_not_hold_up_the_others() {
         assert_eq!(items, if epoch == 1 { vec![1, 100] } else { vec![epoch] });
     }
     source.join().unwrap();
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
 }
 
 /// Two ordered nodes read one link: each item goes to one of them. The last
@@ -419,18 +419,18 @@ fn an_ordered_node_waits_for_the_other_readers_of_its_link() {
         .fixed_threads(1)
     };
     builder.add_node_to(input, slow, output);
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
-    let mut receiver = piper.epoch_receiver();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
+    let mut receiver = pipefitter.epoch_receiver();
     let mut sent = 0;
     while slow_has_one.load(Ordering::SeqCst) == 0 || sent < 20 {
         sender.send(1).unwrap();
         sent += 1;
     }
     sender.close_epoch(0).unwrap();
-    piper.shutdown();
+    pipefitter.shutdown();
     let ended = epochs(&mut receiver);
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
     assert_eq!(ended.len(), 1);
     assert_eq!(ended[0].1.iter().sum::<u64>(), sent, "{ended:?}");
 }
@@ -459,8 +459,8 @@ fn an_abort_stops_an_ordered_node_after_its_item() {
     builder.enable_epochs();
     let input = builder.input();
     let output = builder.add_node(input, ordered_node("slow", Slow(Arc::clone(&seen))));
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
     for item in 0..100 {
         sender.send(item).unwrap();
     }
@@ -469,8 +469,8 @@ fn an_abort_stops_an_ordered_node_after_its_item() {
         thread::sleep(Duration::from_millis(1));
     }
     let before = seen.load(Ordering::SeqCst);
-    piper.abort();
-    piper.join().unwrap();
+    pipefitter.abort();
+    pipefitter.join().unwrap();
     let after = seen.load(Ordering::SeqCst);
     assert!(after <= before + 1, "{before} items at the abort, {after} at the end");
 }

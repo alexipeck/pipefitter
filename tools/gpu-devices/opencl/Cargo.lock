@@ -62,7 +62,7 @@ name = "gpu-harness"
 version = "0.1.0"
 dependencies = [
  "libc",
- "piper",
+ "pipefitter",
 ]
 
 [[package]]
@@ -71,7 +71,7 @@ version = "0.1.0"
 dependencies = [
  "gpu-harness",
  "opencl3",
- "piper",
+ "pipefitter",
 ]
 
 [[package]]
@@ -143,20 +143,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "piper"
+name = "pipefitter"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
  "libc",
  "parking_lot",
- "piper-macros",
+ "pipefitter-macros",
  "serde",
  "serde_json",
  "thiserror",
 ]
 
 [[package]]
-name = "piper-macros"
+name = "pipefitter-macros"
 version = "0.1.0"
 dependencies = [
  "proc-macro2",

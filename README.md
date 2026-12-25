@@ -1,8 +1,8 @@
-# Piper
+# Pipefitter
 
-Piper runs a graph of processing stages on threads. While it runs, it decides how many workers each stage gets and how much each may hold in memory.
+Pipefitter runs a graph of processing stages on threads. While it runs, it decides how many workers each stage gets and how much each may hold in memory.
 
-You write each stage as a plain function or a small trait implementation and connect the stages into a graph. Piper then:
+You write each stage as a plain function or a small trait implementation and connect the stages into a graph. Pipefitter then:
 
 - **sizes every stage from its measured cost**, adding workers where the bottleneck is and removing them where they sit idle;
 - **keeps memory within budgets you set**, so that stages handling large items (images, audio, point clouds, raster tiles) slow down instead of running out of memory;
@@ -11,9 +11,9 @@ You write each stage as a plain function or a small trait implementation and con
 - **runs a GPU as one stage**, batching work into it and keeping several submissions in flight;
 - **reports where the time goes** for each stage: inside your code, waiting for input, blocked on output, blocked on memory.
 
-Piper is a library for one process on one machine. Running across several machines is not built yet ([status](#traps-and-limits)).
+Pipefitter is a library for one process on one machine. Running across several machines is not built yet ([status](#traps-and-limits)).
 
-**Use it when** a job has several stages with different costs, the right thread count per stage is not obvious or changes during the run, or items are big enough that memory matters. **You may not need it** for a single uniform `map` over a slice that is already in memory: [rayon](https://crates.io/crates/rayon) does that with less ceremony. (`piper::parallel_map` exists for the case where that map is one step of a Piper program.)
+**Use it when** a job has several stages with different costs, the right thread count per stage is not obvious or changes during the run, or items are big enough that memory matters. **You may not need it** for a single uniform `map` over a slice that is already in memory: [rayon](https://crates.io/crates/rayon) does that with less ceremony. (`pipefitter::parallel_map` exists for the case where that map is one step of a Pipefitter program.)
 
 ## How to read this
 
@@ -32,7 +32,7 @@ Every public item has a doc comment (`cargo doc --open --features device,control
 - [Quick start](#quick-start)
 - [Core ideas](#core-ideas)
 - [Pick a starting point](#pick-a-starting-point): [by scenario](#by-scenario) · [by feature](#by-feature) · [what works together](#what-works-together) · [cargo features](#optional-cargo-features)
-- [Making it run well](#making-it-run-well): [scaling](#let-the-scaler-size-the-stages) · [link bounds](#what-a-link-bound-costs) · [small items](#make-items-worth-their-overhead) · [memory](#memory-the-layout-that-holds) · [cores](#threads-piper-does-not-count) · [finding the limit](#finding-what-limits-a-run)
+- [Making it run well](#making-it-run-well): [scaling](#let-the-scaler-size-the-stages) · [link bounds](#what-a-link-bound-costs) · [small items](#make-items-worth-their-overhead) · [memory](#memory-the-layout-that-holds) · [cores](#threads-pipefitter-does-not-count) · [finding the limit](#finding-what-limits-a-run)
 - [Guide](#guide): [nodes](#writing-nodes) · [graphs](#building-graphs) · [feeding and collecting](#feeding-and-collecting) · [scaling](#scaling) · [profiles](#starting-from-an-earlier-run-profiles) · [ordered results](#ordered-results-epoch-mode) · [described pipelines](#a-pipeline-from-a-description) · [state](#stateful-nodes) · [keyed nodes](#keyed-nodes) · [memory budgets](#memory-budgets) · [external nodes and routing](#external-nodes-and-routing) · [device nodes](#device-nodes) · [buffers](#reusable-buffers) · [errors](#errors-panics-and-cancellation) · [telemetry](#telemetry) · [channel backends](#channel-backends)
 - [Checking memory in your own tests](#checking-memory-in-your-own-tests)
 - [Examples](#examples)
@@ -42,33 +42,33 @@ Every public item has a doc comment (`cargo doc --open --features device,control
 
 ## Quick start
 
-Piper is not on crates.io yet. Depend on it from Git, pinned to a revision:
+Pipefitter is not on crates.io yet. Depend on it from Git, pinned to a revision:
 
 ```toml
 [dependencies]
-piper = { git = "https://github.com/alexipeck/piper", rev = "<commit>" }
+pipefitter = { git = "https://github.com/alexipeck/piper", rev = "<commit>" }
 ```
 
-Take the newest commit of `master` for the revision; [CHANGELOG.md](CHANGELOG.md) says what changed since an earlier one. Piper needs Rust 1.95 or later and is tested on Linux and macOS.
+Take the newest commit of `master` for the revision; [CHANGELOG.md](CHANGELOG.md) says what changed since an earlier one. Pipefitter needs Rust 1.95 or later and is tested on Linux and macOS.
 
 [Optional features](#optional-cargo-features) are named in the same line, here device nodes and the choice of kanal over crossbeam channels:
 
 ```toml
-piper = { git = "https://github.com/alexipeck/piper", rev = "<commit>", features = ["device"] }
-piper = { git = "https://github.com/alexipeck/piper", rev = "<commit>", default-features = false, features = ["channel-kanal"] }
+pipefitter = { git = "https://github.com/alexipeck/piper", rev = "<commit>", features = ["device"] }
+pipefitter = { git = "https://github.com/alexipeck/piper", rev = "<commit>", default-features = false, features = ["channel-kanal"] }
 ```
 
 The quickest way in is a parallel map, with results returned in input order:
 
 ```rust
-let squares = piper::parallel_map(0..1_000u64, 8, |x| Ok::<_, String>(x * x))?;
+let squares = pipefitter::parallel_map(0..1_000u64, 8, |x| Ok::<_, String>(x * x))?;
 assert_eq!(squares[10], 100);
 ```
 
 A pipeline with two stages, where the expensive stage gets as many workers as it needs:
 
 ```rust
-use piper::{NodeContext, PipelineGraphBuilder, Piper, PiperConfig, inline_node};
+use pipefitter::{NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig, inline_node};
 
 let mut builder = PipelineGraphBuilder::<String, String>::new();
 builder.flow_scaling(); // size each stage from its measured cost
@@ -97,11 +97,11 @@ let input = builder.input();
 let parsed = builder.add_node(input, parse);
 let output = builder.add_node(parsed, score);
 
-let piper = Piper::start(PiperConfig::default(), builder.finish(output))?;
-let scores: Vec<u64> = piper.run_all(lines)?; // send all, drain, join
+let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output))?;
+let scores: Vec<u64> = pipefitter.run_all(lines)?; // send all, drain, join
 ```
 
-When a stage returns an error or panics, the run stops: `run_all` returns that error, with the node's name, instead of the outputs. With `Piper::start` and your own sending and receiving, `send` and `recv` then return errors and `join()` says what failed, so always call `join()`. A stage can also [skip or report a failed item](#optional-cargo-features) and go on (`error-policy`).
+When a stage returns an error or panics, the run stops: `run_all` returns that error, with the node's name, instead of the outputs. With `Pipefitter::start` and your own sending and receiving, `send` and `recv` then return errors and `join()` says what failed, so always call `join()`. A stage can also [skip or report a failed item](#optional-cargo-features) and go on (`error-policy`).
 
 Run [`examples/quickstart.rs`](examples/quickstart.rs) to see it, along with the expensive stage growing its worker count:
 
@@ -120,7 +120,7 @@ flowchart LR
 - **Link:** the queue between two nodes. Links are unbounded unless you bound them by count (`bounded_link`), by bytes (`byte_bounded_link`) or through a budget (`charge_link`).
 - **Graph:** nodes and links, built with `PipelineGraphBuilder`. A link read by two nodes is a **fork**: each item goes to one of them (work sharing, not broadcast). A link written by two nodes is a **join**.
 - **Workers:** threads from one pool. The supervisor moves them between nodes as load changes, within each node's limits.
-- **Lifecycle:** `Piper::start`, then send inputs (`sender()`) and read outputs (`receiver()`), then `shutdown()` (stop taking input and finish what is queued) or `abort()` (stop now), then `join()`, which returns the failure that stopped the run, if any. `run_all` does the whole cycle for a finite batch.
+- **Lifecycle:** `Pipefitter::start`, then send inputs (`sender()`) and read outputs (`receiver()`), then `shutdown()` (stop taking input and finish what is queued) or `abort()` (stop now), then `join()`, which returns the failure that stopped the run, if any. `run_all` does the whole cycle for a finite batch.
 
 ## Pick a starting point
 
@@ -136,7 +136,7 @@ Each row names an example that is a complete, checked program for that case. Cop
 | A live source that must not be delayed by a slow pipeline | [`live_feed`](examples/live_feed.rs) | `try_send` into a bounded input, dropping and counting, a blocking stage, graceful stop and cancel |
 | Results that must be identical on every run, from one or several producer threads | [`epoch_sources`](examples/epoch_sources.rs), [`ordered_results`](examples/ordered_results.rs) | Epoch mode, one sender per producer, an ordered node, a slow consumer |
 | Very many small items through a few plain functions (parse, convert, check) | [`described_batching`](examples/described_batching.rs) for the figures; any `describe()` chain of `map` stages | A described pipeline batches such inputs by itself |
-| Different kinds of item, or two consumers for every item | [`routing`](examples/routing.rs) | Batching small items, pass-through routing, chained consumers (Piper has no broadcast) |
+| Different kinds of item, or two consumers for every item | [`routing`](examples/routing.rs) | Batching small items, pass-through routing, chained consumers (Pipefitter has no broadcast) |
 | A slow blocking call between CPU stages (a remote service, a database) with a limit on calls in flight | [`live_feed`](examples/live_feed.rs) for the shape; no example of its own | `fixed_threads(limit)` on the calling stage, flow scaling for the rest. For results in input order: epoch mode with one item per epoch and a window well above the limit |
 | State per key (per file, per customer, per sensor) | [`keyed_groups`](examples/keyed_groups.rs) | A keyed node |
 | State per key whose order matters, fed by several producers or a stage with several workers (sessions per user from an interleaved stream) | [`epoch_sources`](examples/epoch_sources.rs) | Epoch mode and an `ordered_node` that keeps a map by key. A keyed node alone has no order per key behind several workers |
@@ -150,7 +150,7 @@ Each row names an example that is a complete, checked program for that case. Cop
 | A parallel map, results in input order | `parallel_map` | [Feeding and collecting](#feeding-and-collecting) |
 | Stages with different, unknown or changing costs | `flow_scaling()` | [Scaling](#scaling) |
 | A chain of stages from a description, with order, an in-flight limit and a profile file handled for you | `describe!`, `describe()`, `Description`, `map_stage` | [Described pipelines](#a-pipeline-from-a-description) |
-| A pipeline that knows its stages' costs before its first item | `piper.profile()`, `Profile::save`, `builder.seed_profile(..)` | [Profiles](#starting-from-an-earlier-run-profiles) |
+| A pipeline that knows its stages' costs before its first item | `pipefitter.profile()`, `Profile::save`, `builder.seed_profile(..)` | [Profiles](#starting-from-an-earlier-run-profiles) |
 | One known bottleneck, the rest kept fed around it | `anchor(..)` (default scaler) | [Scaling](#scaling) |
 | Fixed thread counts and the lowest overhead | `fixed_mode()` + `fixed_threads(n)` | [Scaling](#scaling) |
 | Identical results at any worker count | `enable_epochs()`, `ordered_node`, `epoch_join` | [Ordered results](#ordered-results-epoch-mode) |
@@ -166,14 +166,14 @@ Each row names an example that is a complete, checked program for that case. Cop
 
 ### What works together
 
-Features not listed here combine freely. ✓ works, ✗ refused when the pipeline starts, "per link" means refused only for the same link: a graph may have a feeder link in one place and a budget, a bound or a keyed node in another.
+Features not listed here combine freely. ✓ works, ✗ refused when the pipeline starts, "per link" means refused only for the same link: a graph may have a flowline link in one place and a budget, a bound or a keyed node in another.
 
-| | Builder | Epoch mode | Feeder links | Flow scaling | Fixed mode |
+| | Builder | Epoch mode | Flowline links | Flow scaling | Fixed mode |
 |---|---|---|---|---|---|
 | Plain nodes, forks, joins | ✓ | ✓ | ✓ | ✓ | ✓ |
 | State merge / returned state | ✓ | untested | ✓ | ✓ | ✓ |
 | External nodes and device nodes | ✓ | ✗ | ✓ | ✓ | ✓ |
-| Feeder links | ✓ | ✗ | | ✓ | ✓ |
+| Flowline links | ✓ | ✗ | | ✓ | ✓ |
 | Bounded links | ✓ | ✓ | per link | ✓ | ✓ |
 | Budgets, weighted links, pools, caches | ✓ | ✓ (pools, caches untested) | per link | ✓ | ✓ |
 | Keyed nodes | ✓ | ✓ if each key's items arrive in a fixed order ([details](#ordered-results-epoch-mode)) | per link | ✓ | ✓ |
@@ -181,15 +181,15 @@ Features not listed here combine freely. ✓ works, ✗ refused when the pipelin
 
 ### Optional cargo features
 
-Nothing below is on by default. A feature that is not enabled is not compiled, and a feature that is enabled but not used by a node adds no measurable cost per item (`scripts/ab_overhead.sh`, which compares two builds on `examples/overhead_bench.rs`). The exception is `feeder`, which costs epoch mode something even when no link uses it ([figures](#what-each-optional-feature-costs)).
+Nothing below is on by default. A feature that is not enabled is not compiled, and a feature that is enabled but not used by a node adds no measurable cost per item (`scripts/ab_overhead.sh`, which compares two builds on `examples/overhead_bench.rs`). The exception is `flowline`, which costs epoch mode something even when no link uses it ([figures](#what-each-optional-feature-costs)).
 
 | Feature | Adds |
 |---|---|
 | `device` | `device::spawn`: run a submit/poll device (a GPU) as a stage through the `Device` trait |
-| `control` | `piper.control()`: change a node's worker limits (`set_worker_limits(node, min, max)`, `clear_worker_limits`) and the global worker cap while the pipeline runs |
+| `control` | `pipefitter.control()`: change a node's worker limits (`set_worker_limits(node, min, max)`, `clear_worker_limits`) and the global worker cap while the pipeline runs |
 | `epoch-data` | `EpochSender::set_epoch_data`, `NodeContext::epoch_data_ref` / `epoch_data`, `EpochReceiver::recv_epoch_with_data` / `last_epoch_data` |
-| `error-policy` | `on_error(OnError::Skip / Report)`, `error_limit`, `Piper::errors`, `Piper::error_counts` |
-| `feeder` | `feeder_link`, a feeder-crate queue for one link |
+| `error-policy` | `on_error(OnError::Skip / Report)`, `error_limit`, `Pipefitter::errors`, `Pipefitter::error_counts` |
+| `flowline` | `flowline_link`, a flowline-crate queue for one link |
 | `channel-kanal` | kanal channels instead of crossbeam (with `default-features = false`). If anything in the build turns it on beside the default, every pipeline in the program uses kanal. |
 
 ## Making it run well
@@ -242,14 +242,14 @@ To keep a chain of stages under a memory cap:
 
 1. **Give each link that carries large items a budget of its own** (`builder.budget`, `weigh_link`, `charge_link`), and split the cap between them yourself.
 2. **Do not put the input link and the output link of one stage under one budget or one parent budget** if the cap has to hold. A worker pays for its output before it makes it, and waits if there is no room. But when the input it holds is charged to the same budget tree, that wait could last for ever: the queued inputs can fill the budget, and only this stage takes them off. So such a worker makes its output unpaid and pays at `emit`. There it waits only as long as something its node has sent earlier is still charged, because that room is sure to come back; when nothing is, the output goes in over the limit. The run keeps moving at any budget size, and memory runs over: by up to one item per worker while the outputs are being made (which the budget does not see), and by up to one output per node in what the budget itself counts, so its `peak()` can read above its capacity.
-3. **A node's first item is made unpaid.** Until a link has carried its first item, Piper does not know what an item weighs. Workers that start together (fixed mode) take turns until it does, so one item is unpaid, not one per worker. If a node's first four items emit nothing the workers stop taking turns, and each may then make one unpaid item.
+3. **A node's first item is made unpaid.** Until a link has carried its first item, Pipefitter does not know what an item weighs. Workers that start together (fixed mode) take turns until it does, so one item is unpaid, not one per worker. If a node's first four items emit nothing the workers stop taking turns, and each may then make one unpaid item.
 4. **Or charge inside `process` before allocating** (`budget.charge(bytes)`, and keep the `Charge` in the item). This is exact with any layout and any thread count, at the price of a few lines in each node.
 5. **Declare the largest item** with `builder.max_item_bytes(link, bytes)` or `NodeSpec::requires(&budget, bytes)`, so that a budget smaller than one item is refused at start. Undeclared, an item larger than an empty budget is let in, and memory exceeds the budget by the difference; the run says nothing, and the only sign is that budget's `peak()` reading above its capacity.
-6. **For small items, weigh more than the item.** A queued item also holds Piper's own record of it (the message, its tag, the link's bookkeeping), which no weight function sees. For large items this is noise. For a 24-byte event it was most of the memory: 2.5 million queued events weighed 57.6 MiB by `size_of` and held 414 MiB on the heap, about 160 bytes each, in epoch mode. A budget fed such weights reads within its limit while the heap is several times over. Add an allowance per item to the weight (the trial that found this used `size_of::<T>() + 136`), or batch small items into `Vec`s, and check the result with the [counting allocator](#checking-memory-in-your-own-tests). The allowance is a measured figure for one layout, not a constant of the library.
+6. **For small items, weigh more than the item.** A queued item also holds Pipefitter's own record of it (the message, its tag, the link's bookkeeping), which no weight function sees. For large items this is noise. For a 24-byte event it was most of the memory: 2.5 million queued events weighed 57.6 MiB by `size_of` and held 414 MiB on the heap, about 160 bytes each, in epoch mode. A budget fed such weights reads within its limit while the heap is several times over. Add an allowance per item to the weight (the trial that found this used `size_of::<T>() + 136`), or batch small items into `Vec`s, and check the result with the [counting allocator](#checking-memory-in-your-own-tests). The allowance is a measured figure for one layout, not a constant of the library.
 
 Measured on 16 MiB items through three stages with budgets summing to 240 MiB (heap peak, counting allocator): one parent budget over both links, 256.6 MiB; separate budgets with seven fixed workers on the middle stage, 256.3 MiB; separate budgets under flow scaling, 240.4 to 240.5 MiB; charging inside `process`, 240.4 to 240.6 MiB. [`examples/memory_chain.rs`](examples/memory_chain.rs) shows the layout that held and the charge-first form, and checks its heap peak.
 
-**Splitting the cap.** Piper has no rule or setting that splits a cap for you; count buffers. A worker of a stage whose input and output links are both charged holds one item of each while it works, so:
+**Splitting the cap.** Pipefitter has no rule or setting that splits a cap for you; count buffers. A worker of a stage whose input and output links are both charged holds one item of each while it works, so:
 
 - The smallest cap a chain can run in is one input item plus one output item of its largest such stage (16 MiB items: budgets of 16 + 16 MiB ran; every split of 24 MiB was refused at start once the item size was declared).
 - A budget on a link gives room for that many items, and the stage between two budgets can run at most as many workers as the smaller of the two has items. In one trial with 15 buffers of 16 MiB over two links, 8 + 7 ran fastest of the four splits tried (7 + 8, 9 + 6 and 6 + 9 were about 6, 9 and 17 % slower, on a machine where repeats differed by several per cent), and all four held the cap. A likely reason for giving the link before the stage one more: the workers of the stage before it each pay for an item ahead. Measure your own chain; the split is cheap to vary.
@@ -257,9 +257,9 @@ Measured on 16 MiB items through three stages with budgets summing to 240 MiB (h
 
 Leave some slack under a hard cap: a budget counts what is charged, not what your code allocates beside it (scratch space, the allocator's own overhead, and on Linux memory the allocator keeps after a free; see [memory on Linux](#memory-budgets)).
 
-### Threads Piper does not count
+### Threads Pipefitter does not count
 
-The scalers size Piper's workers to the machine's cores. They do not count your producer and consumer threads, an external node's thread, or a device node's threads. Usually that needs nothing from you: the operating system shares the cores, and a thread that mostly waits takes little.
+The scalers size Pipefitter's workers to the machine's cores. They do not count your producer and consumer threads, an external node's thread, or a device node's threads. Usually that needs nothing from you: the operating system shares the cores, and a thread that mostly waits takes little.
 
 Do not cap the workers to hold cores back for a GPU's device threads. Measured on three machines with real GPUs (before flow scaling took more than its share of a busy machine, see below; not measured again since, and `fair_share()` is the setting to try first if a device thread is short of its core), a device thread used 0.1 to 0.6 of a core and got it whatever the CPU stages were doing. A cap (`global_worker_cap`) did not raise the rate in any run, and where the CPU stages were the limit it lowered it by what the removed workers would have done ([device guide](docs/device-nodes.md#not-starving-the-rest-of-the-program)). Consider a cap only for a thread of yours that needs a whole core to itself, after measuring that it is short of one. Then check the stages again: under a cap, flow scaling gave nearly all the workers to the stage in front of a device node and too few to the one behind it.
 
@@ -278,7 +278,7 @@ Call `builder.fair_share()` when the other work matters more than the pipeline: 
 
 ### Finding what limits a run
 
-Piper does not name the bottleneck for you. Read it from `piper.get_telemetry()` **while the pipeline runs** (after the queues drain, worker counts read 0). For each node, `time` splits its workers' time since the start:
+Pipefitter does not name the bottleneck for you. Read it from `pipefitter.get_telemetry()` **while the pipeline runs** (after the queues drain, worker counts read 0). For each node, `time` splits its workers' time since the start:
 
 | A node reads mostly | It means | Look at |
 |---|---|---|
@@ -289,7 +289,7 @@ Piper does not name the bottleneck for you. Read it from `piper.get_telemetry()`
 
 Walk from the node that waits toward what it waits for; where the waiting turns into `computing` is the limit. When two neighbours both wait on each other, the link between them is bound too tightly ([above](#what-a-link-bound-costs)).
 
-In epoch mode a full window also reads as a slow source: the first node waits for input while the source is held back. Compare `piper.open_epochs()` with the window ([epoch mode](#ordered-results-epoch-mode)).
+In epoch mode a full window also reads as a slow source: the first node waits for input while the source is held back. Compare `pipefitter.open_epochs()` with the window ([epoch mode](#ordered-results-epoch-mode)).
 
 In a chain under budgets, the node with the most `blocked_on_budget` is not always the one that needs more memory. In a decode, filter, reduce chain with a budget on each of the two large links, `decode` showed nearly all the budget waiting and `filter` showed `waiting_for_input`, yet giving the first budget more was slower: the limit was the pair of buffers each `filter` worker holds, so the count of buffers in the smaller budget set the rate. Read a budget wait as "the cap is the limit" and then count buffers ([splitting the cap](#memory-the-layout-that-holds)).
 
@@ -309,7 +309,7 @@ Four things the split cannot tell you today:
 A node implements `Node`, or is built from closures with `inline_node`:
 
 ```rust
-use piper::{Node, NodeContext};
+use pipefitter::{Node, NodeContext};
 
 struct Resize { width: u32 }
 
@@ -331,7 +331,7 @@ impl Node for Resize {
 }
 ```
 
-`node("resize", Resize { width: 640 })` names it, and `inline_node(name, init, process)` does the same from closures (`.with_cleanup(..)` adds a cleanup). Then set its threads if you need to ([what the setters mean](#let-the-scaler-size-the-stages)). An `inline_node` takes `scalable_threads`, `fixed_threads`, `max_threads`, `with_reusable_output`, `requires` and `on_error` directly; for any other setter (`initial_threads`, `core_affinity`, `max_outputs_per_item`, ..) call `.into_node_spec()` first, a trait method that needs `use piper::IntoNodeSpec;`. A node passed without a name is named after its type, without the paths: `Decode<Vec<u8>>`. Two nodes of one type then share a name, so name them. A node's error type must be the pipeline's error type `E`.
+`node("resize", Resize { width: 640 })` names it, and `inline_node(name, init, process)` does the same from closures (`.with_cleanup(..)` adds a cleanup). Then set its threads if you need to ([what the setters mean](#let-the-scaler-size-the-stages)). An `inline_node` takes `scalable_threads`, `fixed_threads`, `max_threads`, `with_reusable_output`, `requires` and `on_error` directly; for any other setter (`initial_threads`, `core_affinity`, `max_outputs_per_item`, ..) call `.into_node_spec()` first, a trait method that needs `use pipefitter::IntoNodeSpec;`. A node passed without a name is named after its type, without the paths: `Decode<Vec<u8>>`. Two nodes of one type then share a name, so name them. A node's error type must be the pipeline's error type `E`.
 
 `init` runs on the worker thread after `start` has returned, so an error from `init` comes out of `join`, not `start`. `cleanup` runs when a worker ends normally or is retired by scaling; it does not run after an abort.
 
@@ -349,24 +349,24 @@ builder.add_node_to(a, node("careful", Careful).fixed_threads(1), joined);
 
 // Join: both wrote to `joined`; one node reads it.
 let output = builder.add_node(joined, node("merge", Merge));
-let piper = Piper::start(PiperConfig::default(), builder.finish(output))?;
+let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output))?;
 ```
 
-Give every link a reader. The output of a node that is there for its effects alone may go unread, but its items are then kept until the run ends, so let such a node emit nothing. A link that nothing reads and that has a limit (a bound, a byte bound, a budget) is refused at start, because the node that writes it would stop for ever once it is full. `PiperConfig::default()` plus setters (`.sample_interval(..)`, `.global_worker_cap(..)`, `.csv_telemetry(..)`) configures the run; prefer the setters to a struct literal, which breaks when a field is added.
+Give every link a reader. The output of a node that is there for its effects alone may go unread, but its items are then kept until the run ends, so let such a node emit nothing. A link that nothing reads and that has a limit (a bound, a byte bound, a budget) is refused at start, because the node that writes it would stop for ever once it is full. `PipefitterConfig::default()` plus setters (`.sample_interval(..)`, `.global_worker_cap(..)`, `.csv_telemetry(..)`) configures the run; prefer the setters to a struct literal, which breaks when a field is added.
 
-`Piper::start` checks the graph and refuses one that breaks a rule, with a message that names the node, link or budget (`PiperError::InvalidGraph`).
+`Pipefitter::start` checks the graph and refuses one that breaks a rule, with a message that names the node, link or budget (`PipefitterError::InvalidGraph`).
 
 ### Feeding and collecting
 
-- **A finite batch:** `piper.run_all(inputs)` sends every input, collects every output on a second thread (so a bounded output link cannot stall the sends), waits for the queues to empty, shuts down and joins. Outputs come in arrival order. It consumes the pipeline and returns only the outputs: for telemetry during the run, returned state or error counts, write the loop yourself as below. With an external node in the graph, take its handle and start its loop first: `run_all` refuses (`PiperError::InvalidGraph`) while a handle has not been taken, because nothing would work off that node's input.
-- **In input order:** `piper::parallel_map(inputs, max_threads, f)` for a single function, or [epoch mode](#ordered-results-epoch-mode) for a graph.
+- **A finite batch:** `pipefitter.run_all(inputs)` sends every input, collects every output on a second thread (so a bounded output link cannot stall the sends), waits for the queues to empty, shuts down and joins. Outputs come in arrival order. It consumes the pipeline and returns only the outputs: for telemetry during the run, returned state or error counts, write the loop yourself as below. With an external node in the graph, take its handle and start its loop first: `run_all` refuses (`PipefitterError::InvalidGraph`) while a handle has not been taken, because nothing would work off that node's input.
+- **In input order:** `pipefitter::parallel_map(inputs, max_threads, f)` for a single function, or [epoch mode](#ordered-results-epoch-mode) for a graph.
 - **A source that must not stall:** bound the input (`builder.bounded_link(builder.input(), n)`, or by bytes or a budget) and send with `sender.try_send(x)` or `send_timeout(x, d)`. When the input is full, the item comes back in `TrySendInputError::Full(x)` and the source can drop it, keep only the newest, or try later ([`examples/live_feed.rs`](examples/live_feed.rs)).
-- **A stream:** clone `piper.sender()` into producer threads and `piper.receiver()` into consumer threads. `recv` returns `Err(Closed)` once the pipeline has shut down and drained, or has failed (the cause is what `join` returns). Keep reading the output while you send if any link is bounded, or the sends will wait for space forever.
+- **A stream:** clone `pipefitter.sender()` into producer threads and `pipefitter.receiver()` into consumer threads. `recv` returns `Err(Closed)` once the pipeline has shut down and drained, or has failed (the cause is what `join` returns). Keep reading the output while you send if any link is bounded, or the sends will wait for space forever.
 
 The loop that `run_all` saves you, for when you need more than the outputs:
 
 ```rust
-let (sender, receiver) = (piper.sender(), piper.receiver());
+let (sender, receiver) = (pipefitter.sender(), pipefitter.receiver());
 let collector = std::thread::spawn(move || {
     let mut outputs = Vec::new();
     while let Ok(output) = receiver.recv() { outputs.push(output); }   // ends when the run is over
@@ -374,38 +374,38 @@ let collector = std::thread::spawn(move || {
 });
 for input in inputs {
     if sender.send(input).is_err() { break; }     // the run has failed; `join` says why
-    // piper.get_telemetry() here, or from another thread, to watch the run
+    // pipefitter.get_telemetry() here, or from another thread, to watch the run
 }
-piper.shutdown();                                 // no more input; queued work still finishes
+pipefitter.shutdown();                                 // no more input; queued work still finishes
 let outputs = collector.join().unwrap();          // the output closes once everything has drained
-let skipped = piper.error_counts();               // read counts before `join`, which consumes `piper`
-piper.join()?;                                    // or join_merged() on a PiperWithState
+let skipped = pipefitter.error_counts();               // read counts before `join`, which consumes `pipefitter`
+pipefitter.join()?;                                    // or join_merged() on a PipefitterWithState
 ```
 
 **Senders and `shutdown()`.** An item whose `send` returned `Ok` is processed, also when `shutdown()` came at the same moment from another thread. A `send` that is waiting for room on a bounded input link when `shutdown()` is called still goes in, because the workers are about to make that room. One that is waiting for a *budget* fails, because nothing says when that budget will have room (`send` drops the item then; `try_send` and `send_timeout` give it back in the error).
 
 Once the output has closed, every count is final, so that is the moment to read `error_counts()` and a last `get_telemetry()`.
 
-While a graceful `shutdown()` drains the queued work, nodes can still be given more workers (never fewer), so a batch sent and shut down straight away still spreads out. A node whose input has ended (the node that reads the pipeline's input, or one whose input link no node has a worker left to write; a link written by an external node counts as that from the shutdown on) is given more only while items are still queued for it: its workers are leaving as they find the queue empty, and a worker minimum set with `set_worker_limits` no longer holds there. In epoch mode and for keyed nodes the drain runs on the workers there were; so it does for a node that reads a feeder link, once that link's writers have finished.
+While a graceful `shutdown()` drains the queued work, nodes can still be given more workers (never fewer), so a batch sent and shut down straight away still spreads out. A node whose input has ended (the node that reads the pipeline's input, or one whose input link no node has a worker left to write; a link written by an external node counts as that from the shutdown on) is given more only while items are still queued for it: its workers are leaving as they find the queue empty, and a worker minimum set with `set_worker_limits` no longer holds there. In epoch mode and for keyed nodes the drain runs on the workers there were; so it does for a node that reads a flowline link, once that link's writers have finished.
 
 Patterns that need nothing more (`tests/recipes.rs`):
 
 - **A source that runs until the pipeline stops:** a thread that loops on `sender.send(x)` until it fails. A bound on the input holds it to the pipeline's pace, and after `abort()` its next send fails, so it ends with the pipeline.
 - **Several kinds of input or output:** an enum each way. In epoch mode, `epoch_sources(n)` gives each source thread its own sender and keeps the merged stream identical at any worker count.
 
-`Piper` has no `Drop` that stops it: a pipeline dropped without `join` keeps its threads running until the process ends. Always `join`.
+`Pipefitter` has no `Drop` that stops it: a pipeline dropped without `join` keeps its threads running until the process ends. Always `join`.
 
 ### Scaling
 
 There are three scalers. Pick one per graph.
 
-- **Flow scaling** (`builder.flow_scaling()`): the one to start with. Every node without `fixed_threads` scales. Each sample, Piper works out from the sources forward how many items per second each node must handle, and from each node's measured time per item how many workers that takes. If the total is more processor time than the machine has, every node's share is cut by the same factor, so the bottleneck gets what it needs and the rest just keep it fed. A node that mostly waits (on I/O, a lock) is charged only the processor time it uses, so it can have more workers than there are cores; the worker cap in this mode is 16 per core. A node is grown one checked step at a time, and stops growing when more workers stop helping. It is the newest of the three; its known weak spot is [a tightly bounded link on a busy machine](#what-a-link-bound-costs).
-- **Anchor scaling** (the default). Mark the expensive node or nodes `anchor(..)`. Anchors scale up to their maximum, and the nodes around them are scaled to keep them fed and drained. A bounded or feeder link in front of a node does not hide its work from this scaler: while the link is nearly full and the node's workers are at work nearly all the time, the node gets another worker. Tune with `.with_scale_policy(NodeScalePolicy { target_queue_seconds, low_queue_seconds, scale_down_after, underutilized_busy_ratio, .. })`. The worker cap is 2 per core.
+- **Flow scaling** (`builder.flow_scaling()`): the one to start with. Every node without `fixed_threads` scales. Each sample, Pipefitter works out from the sources forward how many items per second each node must handle, and from each node's measured time per item how many workers that takes. If the total is more processor time than the machine has, every node's share is cut by the same factor, so the bottleneck gets what it needs and the rest just keep it fed. A node that mostly waits (on I/O, a lock) is charged only the processor time it uses, so it can have more workers than there are cores; the worker cap in this mode is 16 per core. A node is grown one checked step at a time, and stops growing when more workers stop helping. It is the newest of the three; its known weak spot is [a tightly bounded link on a busy machine](#what-a-link-bound-costs).
+- **Anchor scaling** (the default). Mark the expensive node or nodes `anchor(..)`. Anchors scale up to their maximum, and the nodes around them are scaled to keep them fed and drained. A bounded or flowline link in front of a node does not hide its work from this scaler: while the link is nearly full and the node's workers are at work nearly all the time, the node gets another worker. Tune with `.with_scale_policy(NodeScalePolicy { target_queue_seconds, low_queue_seconds, scale_down_after, underutilized_busy_ratio, .. })`. The worker cap is 2 per core.
 - **Fixed** (`builder.fixed_mode()`). No scaling and no periodic sampling. Each node runs its starting worker count. This mode has the least overhead and suits a fixed, known workload or a tight per-tick loop.
 
-**Changing limits while running** (feature `control`). `let control = piper.control();` gives a handle any thread can use. `control.set_worker_limits("score", 2, 6)` keeps a node between 2 and 6 workers whatever its scaler would choose (`min == max` pins it, and a minimum holds workers even on an idle node). The limits stand in for the node's own, so a maximum above the one in the graph lets it grow past that. A node with `fixed_threads` goes down for a lower limit or cap and gets its workers back once that is lifted. `clear_worker_limits` hands the node back to its scaler, and `set_global_worker_cap(n)` changes the cap across the pipeline, for example while another job needs the machine. Changes start at the next sample. A lowered limit retires one worker per sample, each after it finishes the item it holds, so it takes a few samples to hold: in `tests/worker_limits.rs` (5 ms samples), every worker above a lowered cap was gone 5 to 63 ms after the change, and none ran past it afterwards. Static limits hold at all times: no node ran more items at once than its maximum, and the pipeline never more than the global cap. Workers are retired the way the scaler retires them, so keyed nodes hand their keys on and merged state is kept. Fixed mode refuses the handle's requests.
+**Changing limits while running** (feature `control`). `let control = pipefitter.control();` gives a handle any thread can use. `control.set_worker_limits("score", 2, 6)` keeps a node between 2 and 6 workers whatever its scaler would choose (`min == max` pins it, and a minimum holds workers even on an idle node). The limits stand in for the node's own, so a maximum above the one in the graph lets it grow past that. A node with `fixed_threads` goes down for a lower limit or cap and gets its workers back once that is lifted. `clear_worker_limits` hands the node back to its scaler, and `set_global_worker_cap(n)` changes the cap across the pipeline, for example while another job needs the machine. Changes start at the next sample. A lowered limit retires one worker per sample, each after it finishes the item it holds, so it takes a few samples to hold: in `tests/worker_limits.rs` (5 ms samples), every worker above a lowered cap was gone 5 to 63 ms after the change, and none ran past it afterwards. Static limits hold at all times: no node ran more items at once than its maximum, and the pipeline never more than the global cap. Workers are retired the way the scaler retires them, so keyed nodes hand their keys on and merged state is kept. Fixed mode refuses the handle's requests.
 
-`PiperConfig::sample_interval` (default 10 ms) sets how quickly scaling reacts. For short, tick-paced work, use 1–2 ms. `global_worker_cap` caps workers across the whole pipeline. `node(..).core_affinity([2, 3])` pins a node's workers to CPUs (Linux only; elsewhere it does nothing).
+`PipefitterConfig::sample_interval` (default 10 ms) sets how quickly scaling reacts. For short, tick-paced work, use 1–2 ms. `global_worker_cap` caps workers across the whole pipeline. `node(..).core_affinity([2, 3])` pins a node's workers to CPUs (Linux only; elsewhere it does nothing).
 
 Processor time per thread is measured on unix only. Elsewhere, flow scaling treats every node as computing all of the time.
 
@@ -417,26 +417,26 @@ A pipeline that starts with no history has to find out what its stages cost. Flo
 
 ```rust
 // A training run, on input that looks like the real input.
-let piper = Piper::start(config, build_graph(None))?;
+let pipefitter = Pipefitter::start(config, build_graph(None))?;
 // ... feed the sample, read the outputs ...
-let profile = piper.profile();          // before `join`
-piper.shutdown();
-piper.join()?;
+let profile = pipefitter.profile();          // before `join`
+pipefitter.shutdown();
+pipefitter.join()?;
 profile.save("thumbnails.profile.json")?;
 
 // Later runs of the same graph.
 let profile = Profile::load("thumbnails.profile.json")?;
 builder.flow_scaling();
 builder.seed_profile(&profile);
-let piper = Piper::start(config, builder.finish(output))?;
-assert!(piper.seeded());                // false if the profile was not used
+let pipefitter = Pipefitter::start(config, builder.finish(output))?;
+assert!(pipefitter.seeded());                // false if the profile was not used
 ```
 
 - **What a profile holds.** For each node: seconds per item by the clock, processor seconds per item, and seconds per item spent off the processors because of the work itself. The clock figure covers the work only; the processor figure covers everything the node's threads did, taking items and waking up included. So for a stage with almost nothing to do, or one that was short of input during the run, the processor figure can be the larger of the two. For each link: items arriving per item its producers process. It is JSON, and the fields are public (`Profile`, `NodeProfile`, `LinkProfile`).
 - **What it does not hold: worker counts.** Counts depend on the machine's cores and on what else it is running, so they are planned again at every start, from the profile's figures and the work that actually arrives. The same file serves another machine. A seeded pipeline with no input holds the same workers as a cold one; when work arrives, each seeded node takes its planned count in one step, and keeps doing so while the plan is still rising, until it has held a count steadily. From there it grows like any other node.
 - **A stage that more workers do not speed up.** A profile cannot say how far a waiting stage scales (a service that takes eight calls at once looks, per item, like one that takes eight hundred). So a seeded step is judged afterwards: if the stage, once steady, takes more than half again its profile's time per item, the workers that brought nothing are given back in one step, as after a failed step in a cold run. Measured on the machine below with a stage limited to eight 2 ms calls at once: a seeded run held all 158 workers for about 0.2 s, 80 at 0.5 s and 20 from one second on; a cold run peaked at 48 and held 18.
 - **A wrong profile is corrected.** A node's own measurements replace the profile's within a sample or two. In `tests/profile.rs` a profile with two stages' figures swapped still put the threads on the right stage within a second.
-- **A profile belongs to one graph.** It carries a fingerprint: every node's name with the links it reads and writes. Given to a graph with another fingerprint (a renamed node, a stage added) it is ignored and the run starts cold; so is a profile with no measurements, or one given to a graph without flow scaling. That is not an error: check `piper.seeded()`.
+- **A profile belongs to one graph.** It carries a fingerprint: every node's name with the links it reads and writes. Given to a graph with another fingerprint (a renamed node, a stage added) it is ignored and the run starts cold; so is a profile with no measurements, or one given to a graph without flow scaling. That is not an error: check `pipefitter.seeded()`.
 - **What to train on.** Input like the real input: the costs recorded are those of the items the training run saw. The profile is a total over the run, refreshed once per sample, so read it after the work has drained. Samples taken while a node was changing its worker count are left out, so the item counts in a profile are a little below the items sent. Fixed mode records nothing.
 - **It changes no limit.** `fixed_threads`, a node's maximum, the worker cap and budgets hold as without one.
 
@@ -450,10 +450,10 @@ Workers finish items in whatever order they finish them. When the order matters 
 builder.enable_epochs();
 let values = builder.add_node(input, node("simulate", Simulate).scalable_threads(1, 8));
 let sums = builder.add_node(values, ordered_node("sum", TickSum)); // folds in tag order
-let piper = Piper::start(config, builder.finish(sums))?;
+let pipefitter = Pipefitter::start(config, builder.finish(sums))?;
 
-let mut sender = piper.epoch_sender()?;        // one per pipeline
-let mut receiver = piper.epoch_receiver();     // events in epoch, then tag, order
+let mut sender = pipefitter.epoch_sender()?;        // one per pipeline
+let mut receiver = pipefitter.epoch_receiver();     // events in epoch, then tag, order
 for tick in 0..ticks {
     for x in inputs(tick) { sender.send(x)?; }
     sender.close_epoch(tick)?;                 // no more items for this tick
@@ -464,7 +464,7 @@ let (epoch, items) = receiver.recv_epoch()?;
 - An **epoch** is a group of items that flow through the graph together: one tick, one file, one frame. Items carry `Tag { epoch, seq }`. Outputs inherit the epoch, and the k-th output of input `seq = s` gets seq `s * n + k`, where `n` is the node's `max_outputs_per_item(n)` (default 1).
 - `ordered_node(name, node)` has one state shared by all its workers. It applies items in tag order (`.commutative()` allows arrival order) and calls `Node::end_epoch` after each epoch's last item, so the node can emit a per-epoch result. `end_epoch` is also the only place to emit what the node still holds at the end of input (open sessions, a last partial group): `cleanup` gets no context and cannot emit. Send one last epoch and flush in its `end_epoch`; the node has to know which epoch is the last, from a count given to it or from a marker item in that epoch.
 - `epoch_join` after a join link puts the items of the joined branches back in tag order. `epoch_join_by_input` orders them by branch first. `add_epoch_zip2/3` pairs one item from each input per epoch.
-- Up to `epoch_window(n)` epochs (default 64) are in flight at once, exactly `n`. **With one item per epoch the window is the number of items in the whole graph at once**, so make it larger than the workers of your widest stage plus what should queue in front of it. A stage with 64 workers that each wait on a slow call ran 49 % slower under the default window than under `epoch_window(1024)` (8.4 against 5.65 s): the 64 epochs were spread over three stages and the output, so the 64 workers were never all busy. A full window holds the source back, and the first node then reads `waiting_for_input` although nothing before it is slow; `piper.open_epochs()` at the window size is the sign.
+- Up to `epoch_window(n)` epochs (default 64) are in flight at once, exactly `n`. **With one item per epoch the window is the number of items in the whole graph at once**, so make it larger than the workers of your widest stage plus what should queue in front of it. A stage with 64 workers that each wait on a slow call ran 49 % slower under the default window than under `epoch_window(1024)` (8.4 against 5.65 s): the 64 epochs were spread over three stages and the output, so the 64 workers were never all busy. A full window holds the source back, and the first node then reads `waiting_for_input` although nothing before it is slow; `pipefitter.open_epochs()` at the window size is the sign.
 - **Data for a step** (feature `epoch-data`): `sender.set_epoch_data(step)` before an epoch's first item attaches a value to the epoch, such as a timestamp, a pose or a calibration. Any node reads it while handling an item of that epoch: `ctx.epoch_data_ref::<Step>()` borrows it with no lock, and `ctx.epoch_data::<Step>()` returns an `Arc`. An ordered node's `end_epoch` can read it too, and so can the receiver (`recv_epoch_with_data`, `last_epoch_data`), even for an epoch with no items. The data is dropped once the epoch has passed. Against putting an `Arc` of it in every item, `epoch_data_ref` was 6 % faster at 1 worker and 17 % at 4 and 8 (`examples/epoch_data_bench.rs`).
 - **Streaming in order:** epoch mode releases whole epochs, so for a stream that should come out in order item by item (frames to an encoder, say), close an epoch after every item. The cost falls on the sending thread, so it shows when that thread is the bottleneck: on 8 workers, one epoch per item was 32 % slower than unordered output with 2.4 µs items and 1.6 % slower with 24 µs items. Epochs of 64 items cost 2 % and 0.3 %, at the price of waiting for the 64th. A reorder buffer in your own code (send `(seq, x)`, hold results until `seq` is next) is as fast as unordered output but has no bound: it held up to 6,017 results. It also breaks when a node emits more or fewer than one output per input (`examples/ordered_stream_bench.rs`, medians of 7 runs).
 - **Ending in the middle of an epoch.** `shutdown()` while an epoch is open, or dropping its sender, ends the epoch with the items it has: they are processed and delivered, `end_epoch` runs, and `receiver.was_cut_short(epoch)` says that the source never closed it, so a total over it covers only part. A sender that is dropped counts as having closed its epochs from then on, so the other sources go on without it.
@@ -477,22 +477,22 @@ Three things to get right:
 - **The window does not hold producers back for a slow consumer.** An epoch leaves the window when it reaches the output link, not when your consumer has read it, and the output link is unbounded unless you bound it. With a consumer that took 25 ms per result, 288,256 of 320,000 readings were in flight at once (75 MiB); with the output link bounded, 17,152 (5.4 MiB). Bound the output link when the consumer can be slower than the pipeline.
 - **Epoch size is a trade.** Larger epochs cost less per item and wait longer for their last item; an ordered node holds its epoch whole, so an epoch is also a unit of memory.
 
-See [`examples/ordered_results.rs`](examples/ordered_results.rs). Epoch mode refuses external nodes, device nodes and feeder links when the pipeline starts.
+See [`examples/ordered_results.rs`](examples/ordered_results.rs). Epoch mode refuses external nodes, device nodes and flowline links when the pipeline starts.
 
 Weighted, byte-bounded and charged links work in epoch mode, and so do keyed nodes; results stay identical at any worker count (`tests/epoch_resources.rs`). Limits:
 
-- **Budgets and items held back.** An ordered node, an epoch join and the epoch receiver hold items back until their epoch can be released in order. Those items have left their link, so its budget no longer charges them; charging them could deadlock, because later items would fill the budget while the item everything waits for still has to be emitted. Instead, when the link in is weighted and charged, the held items are weighed, and the source opens a new epoch only while the budget's charges, the held bytes and one more epoch of the size seen lately all fit in the budget (and no more epochs than fit are open). The oldest epoch always opens, and an ordered node must hold its epoch whole, so with epochs of steady size memory stays within the budget or one epoch, whichever is larger. The size is an estimate, the largest of the last 8 epochs: when epochs suddenly grow, the epochs already let in at the old size can overshoot once, by at most as many epochs as fitted at that size. In `tests/epoch_resources.rs`, 256 KiB epochs against a 1 MiB budget peaked at 1,024 KiB with 3 to 4 epochs still overlapping. With 3.2 MiB epochs against a 128 KiB budget, epochs went one at a time and memory peaked at 3,200 KiB, one epoch, where the same graph without budgets held 34 MiB (11 epochs). Going one at a time cost throughput there (290 ms against 55 ms), because each epoch waited for its slow first item alone: size a budget to hold a few epochs. Ten 256 KiB epochs followed by ten of 3.2 MiB peaked at 3.4 to 3.9 MiB, against a worst case of 12.8 MiB. The output link counts only while an epoch receiver is in use. `piper.held_epoch_bytes()` gives the bytes held back now and at most.
+- **Budgets and items held back.** An ordered node, an epoch join and the epoch receiver hold items back until their epoch can be released in order. Those items have left their link, so its budget no longer charges them; charging them could deadlock, because later items would fill the budget while the item everything waits for still has to be emitted. Instead, when the link in is weighted and charged, the held items are weighed, and the source opens a new epoch only while the budget's charges, the held bytes and one more epoch of the size seen lately all fit in the budget (and no more epochs than fit are open). The oldest epoch always opens, and an ordered node must hold its epoch whole, so with epochs of steady size memory stays within the budget or one epoch, whichever is larger. The size is an estimate, the largest of the last 8 epochs: when epochs suddenly grow, the epochs already let in at the old size can overshoot once, by at most as many epochs as fitted at that size. In `tests/epoch_resources.rs`, 256 KiB epochs against a 1 MiB budget peaked at 1,024 KiB with 3 to 4 epochs still overlapping. With 3.2 MiB epochs against a 128 KiB budget, epochs went one at a time and memory peaked at 3,200 KiB, one epoch, where the same graph without budgets held 34 MiB (11 epochs). Going one at a time cost throughput there (290 ms against 55 ms), because each epoch waited for its slow first item alone: size a budget to hold a few epochs. Ten 256 KiB epochs followed by ten of 3.2 MiB peaked at 3.4 to 3.9 MiB, against a worst case of 12.8 MiB. The output link counts only while an epoch receiver is in use. `pipefitter.held_epoch_bytes()` gives the bytes held back now and at most.
 - A keyed node carries a key's state from item to item, so its results are identical at any worker count only if each key's items reach it in the same order every run. Epoch mode refuses a keyed node unless its input comes from the pipeline input with one epoch source, from an ordered node, or through nodes limited to one worker (`fixed_threads(1)`), or the keyed node is marked `.commutative()` because its results do not depend on that order. The refusal lists all of these remedies; it does not say which condition failed. With several epoch sources, the first condition is the one that no longer holds. With the `control` feature, the nodes that order relies on cannot be given more workers. The keyed node itself may have any number.
 - A keyed node that ends a key in `process` emits under that item's tag, so give it `max_outputs_per_item` for the extra outputs. Keys still open at shutdown end in `end_key`, and what they emit comes out untagged (`EpochEvent::Untagged`).
 
 ### A pipeline from a description
 
-The builder makes any graph and leaves every choice to you. Most pipelines are a chain of stages, and around the chain their authors write the same things by hand: a count of what is in flight so the source does not run ahead, a map to put results back in order, the shutdown. A **described pipeline** is a chain of stages plus what you want from the run, and Piper writes those parts.
+The builder makes any graph and leaves every choice to you. Most pipelines are a chain of stages, and around the chain their authors write the same things by hand: a count of what is in flight so the source does not run ahead, a map to put results back in order, the shutdown. A **described pipeline** is a chain of stages plus what you want from the run, and Pipefitter writes those parts.
 
 ```rust
-use piper::{describe, map_stage, node};
+use pipefitter::{describe, map_stage, node};
 
-piper::describe! {
+pipefitter::describe! {
     /// Lines to checked records.
     struct Records {
         parse:  String => (u64, u32),
@@ -520,15 +520,15 @@ The declaration fixes the shape at compile time: the stages' names, the type tha
 - **`ordered;`** Outputs come out in the order their inputs went in, however many workers each stage has. A stage may emit several outputs, or none, for an input; they stay together and in place (a stage that emits more than one says how many at most with `max_outputs_per_item(n)`). It is [epoch mode](#ordered-results-epoch-mode) with one epoch per input, so a description with `ordered` (or `in_flight`, which is built the same way) takes plain and keyed stages and refuses what epoch mode refuses.
 - **`in_flight = n;`** At most `n` inputs are inside the pipeline at once; `send` waits when it is full. That holds a fast source to the pipeline's pace and bounds its memory by `n` items and what the stages make of them. An input holds its place until the last of its outputs has been read, so outputs waiting for a slow consumer count. Without `ordered` or a limit, the feed is held back while about 8,000 inputs wait in the pipeline's queues together, outputs waiting to be read included (it looks once in 32 sends, so the count is kept to about that, not exactly). With a consumer reading 2,000 outputs a second behind a pipeline that could do millions, such a run held 46 MiB where, before this limit, it reached 8.7 GiB in four seconds. Drop the `Outputs` and the limit is lifted: the run is then a sink, and what comes out is thrown away as it comes. `.backlog_limit(BacklogLimit::Inputs(n))` sets the count, and `BacklogLimit::Unbounded` turns it off for a source that must never wait on its consumer, at the price of holding every unread output in memory; the rustdoc of `BacklogLimit` has a table for choosing.
 - **The limit an ordered run sizes for itself.** With `ordered` and no limit given, the run starts with room for two inputs per thread the scaler may use, and grows the limit to about a quarter of a second of work at the fastest pace it has reached (up to a fixed most; it does not shrink; `Run::in_flight()` reads it). The pace is the last stage's own, so a source refilling an empty pipeline, inputs waiting between two stages, and a consumer reading off outputs that had waited for it do not count as pace. It is that large because a small limit is slow on a machine whose threads wait for a processor, ordered or not: the feed, the workers and the consumer must each be given a processor once for every limit's worth of inputs, so the pace becomes the limit divided by how long they wait. On one 10-core Apple machine in December 2026, 0.18 ms of work per input, beside ten busy threads: 28,000 inputs a second with no limit given, ordered and unordered alike; with a limit of 4,096 or 1,024 the same; with 256, 19,000 to 21,000; with 64, 10,000; with 16, 7,500 to 10,600. Order is a small part of that: with the same window held outside the pipeline and fixed worker counts, unordered output did 2,300 a second at a window of 16 where ordered did 2,100 to 2,400, 5,000 against 4,500 at 64, 15,500 against 13,200 at 256, and 28,000 against 25,500 at 1,024. On the quiet machine all of them did 41,000 to 44,000. On a 20-thread Linux laptop beside twenty busy threads: 47,000 at 4,096, 38,000 to 42,000 at 1,024, 26,000 at 256, 11,000 to 12,600 at 64, where no limit did 47,000 to 48,000; and alone, 75,000 with no limit, 68,000 at 64 and 52,000 at 16. So give a small limit only when memory needs it (large items), and expect that cost on a busy machine: a limit worth less than about a tenth of a second of the pipeline's pace costs throughput there.
-- **A limit by weight, for large items: `.in_flight_bytes(bytes, weigh)`.** The count above knows nothing of memory, and the one an ordered run sizes for itself may reach thousands of inputs. `weigh` says what one input costs while it is in the pipeline, counting what the stages make from it (Piper cannot tell: a path that a stage decodes into a 40 MiB frame weighs 40 MiB). `send` then also waits while the inputs in flight weigh `bytes` together; one heavier than that goes through alone. It applies beside the count, and `Run::in_flight_bytes()` reads it. It is set on the description (`records.describe().in_flight_bytes(..)`), since it takes a function. Nothing checks the weight against what is allocated; for a bound that is checked, use [budgets](#memory-budgets) with the builder.
+- **A limit by weight, for large items: `.in_flight_bytes(bytes, weigh)`.** The count above knows nothing of memory, and the one an ordered run sizes for itself may reach thousands of inputs. `weigh` says what one input costs while it is in the pipeline, counting what the stages make from it (Pipefitter cannot tell: a path that a stage decodes into a 40 MiB frame weighs 40 MiB). `send` then also waits while the inputs in flight weigh `bytes` together; one heavier than that goes through alone. It applies beside the count, and `Run::in_flight_bytes()` reads it. It is set on the description (`records.describe().in_flight_bytes(..)`), since it takes a function. Nothing checks the weight against what is allocated; for a bound that is checked, use [budgets](#memory-budgets) with the builder.
 - **`profile = path;`** The file is read at the start if it is there and matches the graph, and written when `finish` or `run` ends without an error. A first run therefore starts cold and leaves the file for the second. `Finished::seeded` says whether the file was used, and `Finished::profile_saved` whether it was written.
-- **`batching = piper::Batching::Off;`** Whether inputs go through the stages several to a message, and who chooses how many. Left out, Piper measures and decides ([below](#batching-in-a-described-pipeline)).
+- **`batching = pipefitter::Batching::Off;`** Whether inputs go through the stages several to a message, and who chooses how many. Left out, Pipefitter measures and decides ([below](#batching-in-a-described-pipeline)).
 - **Goals known only at run time.** `records.describe()` returns the `Description` the struct would start, with the declared goals already set; `.in_flight(n)`, `.in_flight_bytes(bytes, weigh)`, `.profile(path)`, `.seed(&profile)`, `.ordered()`, `.batching(..)`, `.fair_share()` and `.config(..)` change them, and `.builder()` reaches the `PipelineGraphBuilder` underneath for what a description has no word for.
 
 Without the macro, the same thing is a chain of calls. This is all `describe!` generates, and it is the form to use when the stages are not known until run time:
 
 ```rust
-let lengths = piper::describe::<String, String>()        // input type, error type
+let lengths = pipefitter::describe::<String, String>()        // input type, error type
     .map("trim", |line: String| Ok(line.trim().to_string()))
     .stage(node("measure", Measure { unit }))
     .ordered()
@@ -541,7 +541,7 @@ On one 10-core Apple machine in December 2026, [`examples/described.rs`](example
 
 #### What to set, and when
 
-Every setting has a default that suits most runs: a description that is only its stages is a sound one. Leave a setting out unless its row applies. The same table is in the `piper::describe` module documentation, for a coding agent that writes the description from the crate's docs.
+Every setting has a default that suits most runs: a description that is only its stages is a sound one. Leave a setting out unless its row applies. The same table is in the `pipefitter::describe` module documentation, for a coding agent that writes the description from the crate's docs.
 
 | Setting | Set it when | To what |
 |---|---|---|
@@ -556,7 +556,7 @@ Every setting has a default that suits most runs: a description that is only its
 
 #### Batching in a described pipeline
 
-Piper spends about 50 ns handing a message from one stage to the next, and more where workers contend for a link or the run is ordered. For inputs that take 100 µs that is nothing; for inputs that take 100 ns it is most of the run. A described pipeline can send several inputs as one message through its stages that are functions of one item (`map`, `map_with`, `map_stage`, `map_stage_with`, with any thread setter), from its first stage up to the first that is not one: each stage's function is still called once per input, and the outputs still come out one at a time. The last function stage before a stage of another kind takes messages and emits single items, and the rest of the pipeline runs as it does without batching.
+Pipefitter spends about 50 ns handing a message from one stage to the next, and more where workers contend for a link or the run is ordered. For inputs that take 100 µs that is nothing; for inputs that take 100 ns it is most of the run. A described pipeline can send several inputs as one message through its stages that are functions of one item (`map`, `map_with`, `map_stage`, `map_stage_with`, with any thread setter), from its first stage up to the first that is not one: each stage's function is still called once per input, and the outputs still come out one at a time. The last function stage before a stage of another kind takes messages and emits single items, and the rest of the pipeline runs as it does without batching.
 
 By default (`Batching::auto()`) the run decides. It measures the work the batched stages do per input, makes a batch about a quarter of a millisecond of that work (a power of two, at most 1,024 inputs), and does not batch at all when an input takes more than about 30 µs. It looks again ten times a second, so the size follows the work. A run started from a [profile](#starting-from-an-earlier-run-profiles) starts at the size the profile's figures ask for; a cold run sends single inputs for its first 30 ms.
 
@@ -599,7 +599,7 @@ With a paced source and a hold of 1 ms, the time from `send` to the output being
 
 #### Stage fusion: measured, not built
 
-Stage fusion would run adjacent `map` stages in one node, so that an input crosses one thread instead of one per stage. Piper does not do it. Before building it, the most it could gain was measured: the same chain as its stages apart, and as one `map` whose function calls the stages' functions one after another, which is what a fused node does with nothing added for the fusing itself (`cargo run --release --example described_batching -- fusion`).
+Stage fusion would run adjacent `map` stages in one node, so that an input crosses one thread instead of one per stage. Pipefitter does not do it. Before building it, the most it could gain was measured: the same chain as its stages apart, and as one `map` whose function calls the stages' functions one after another, which is what a fused node does with nothing added for the fusing itself (`cargo run --release --example described_batching -- fusion`).
 
 Three equal stages, nanoseconds per input by the clock, as median (least to most) of 5 runs each, the two forms taking turns, on the same 10-core Apple machine in December 2026. Other programs were running, more of them towards the end (the rows are in the order measured, and the load average went from 9 to over 100). Each run starts cold and lasts 0.7 s or more.
 
@@ -654,15 +654,15 @@ Fusion was therefore not built. What it could gain at most is confined to pipeli
 A node's worker state normally ends with that worker. Two ways keep it:
 
 - `node_with_state_merge("count", Count, |into, from| { into.merge(from); Ok(()) })`: when a worker is retired by scaling, its state is merged into a worker that stays.
-- `builder.finish_with_state::<Out, State>(output)` or `finish_with_merged_state::<Out, State>(output)` makes a graph that hands the last node's state back. Start it with `PiperWithState::start` (not `Piper::start`). Its `join()` returns one state per worker the last node still had, and `join_merged()` returns them merged into one.
+- `builder.finish_with_state::<Out, State>(output)` or `finish_with_merged_state::<Out, State>(output)` makes a graph that hands the last node's state back. Start it with `PipefitterWithState::start` (not `Pipefitter::start`). Its `join()` returns one state per worker the last node still had, and `join_merged()` returns them merged into one.
 
 Things to know:
 
-- **`State` is written out and not checked at compile time.** It must be the last node's `Node::State`. A wrong type compiles, and `join` then fails with `PiperError::Internal`.
+- **`State` is written out and not checked at compile time.** It must be the last node's `Node::State`. A wrong type compiles, and `join` then fails with `PipefitterError::Internal`.
 - **Only the last node's state comes back.** For a table built by a node in the middle of the graph, hand it out through `cleanup` into something shared (an `Arc<Mutex<_>>`), or make that node emit its result at the end.
 - **With `finish_with_state` and a plain `node`, a worker retired by scaling takes its state with it** (it goes to `cleanup`). Use `node_with_state_merge`, or `fixed_threads`, to keep every state.
 - **After `abort()` no state is returned:** `join()` gives an empty list and `join_merged()` an error.
-- `PiperWithState` has no `run_all`: feed and collect with the [loop above](#feeding-and-collecting).
+- `PipefitterWithState` has no `run_all`: feed and collect with the [loop above](#feeding-and-collecting).
 
 To read a running total while the pipeline runs, have each worker add its count to a shared atomic every few hundred items, and take the rest from `join_merged()` at the end. The total never goes back, never exceeds what was sent, and lags what came out by a few flush intervals: less than one per worker, plus counts merged in from retired workers until the next item. Flush when the count reaches the interval or more, not exactly it, or a merged-in count can step past it and stop the flushes. For an exact total at a point in the stream, use an ordered node's `end_epoch` instead (`tests/recipes.rs`).
 
@@ -743,9 +743,9 @@ A byte bound (`byte_bounded_link`) counts only the bytes queued on its link. Ite
 
 **When a wait ends.** Every wait ends when its own pipeline aborts. A budget or a pool may be shared by several pipelines: an abort of one ends only the waits of that one. A thread of your own that waits on a shared budget belongs to no pipeline, so its wait ends once every pipeline using that budget has aborted. `budget.cancel()` ends all waits on the budget's whole tree for good; under a running pipeline that loses the items that were waiting, so the run fails.
 
-**Deadlock.** If every worker is held up on budgets, pools or links for `budget_deadlock_timeout` (default 10 s, set with `builder.budget_deadlock_timeout(..)`), the pipeline fails with `PiperError::BudgetDeadlock`, whose report names the budgets, who holds them and who waits. A consumer that has read outputs and pauses for longer than that is not a deadlock; a budget full of outputs that nobody has ever read is.
+**Deadlock.** If every worker is held up on budgets, pools or links for `budget_deadlock_timeout` (default 10 s, set with `builder.budget_deadlock_timeout(..)`), the pipeline fails with `PipefitterError::BudgetDeadlock`, whose report names the budgets, who holds them and who waits. A consumer that has read outputs and pauses for longer than that is not a deadlock; a budget full of outputs that nobody has ever read is.
 
-**Sizing from the machine.** `Budget::from_available_memory("total", 0.6, 1 << 30)` sizes a budget at 60% of the memory available now, and never under 1 GiB. Register it with `builder.track_budget(&budget)`. On a machine other programs also use, `budget.follow_available_memory(0.6, floor, ceiling, Duration::from_secs(1))` keeps adjusting it. Each second, capacity becomes 60% of what is available plus what the budget already holds, so the budget shrinks when another program takes memory and grows back when it frees it. `piper::available_memory_bytes()` reads `MemAvailable` on Linux, and free plus inactive pages on macOS. On macOS, freed memory shows up as available after about 2 s.
+**Sizing from the machine.** `Budget::from_available_memory("total", 0.6, 1 << 30)` sizes a budget at 60% of the memory available now, and never under 1 GiB. Register it with `builder.track_budget(&budget)`. On a machine other programs also use, `budget.follow_available_memory(0.6, floor, ceiling, Duration::from_secs(1))` keeps adjusting it. Each second, capacity becomes 60% of what is available plus what the budget already holds, so the budget shrinks when another program takes memory and grows back when it frees it. `pipefitter::available_memory_bytes()` reads `MemAvailable` on Linux, and free plus inactive pages on macOS. On macOS, freed memory shows up as available after about 2 s.
 
 See [`examples/memory_budget.rs`](examples/memory_budget.rs) for a small example, [`examples/memory_chain.rs`](examples/memory_chain.rs) for a chain under a cap, and [`examples/large_items.rs`](examples/large_items.rs) for a four-stage graph with reservations, a cache and a keyed stage. With `--check`, the last fails if a budget, the live heap or (except with glibc) resident memory is exceeded.
 
@@ -753,11 +753,11 @@ See [`examples/memory_budget.rs`](examples/memory_budget.rs) for a small example
 
 ### External nodes and routing
 
-`let (output, token) = builder.add_external_node(input, "gpu")` and later `piper.take_external_node(token)`, makes a stage whose loop you run yourself: on your own thread, in an async runtime, behind a device driver. Piper still owns its links, telemetry, cancellation and shutdown. The external loop calls `recv()` and `send()`, plus `acquire_output()` when it has reusable outputs. For a GPU, a [device node](#device-nodes) is an external node with the loop already written.
+`let (output, token) = builder.add_external_node(input, "gpu")` and later `pipefitter.take_external_node(token)`, makes a stage whose loop you run yourself: on your own thread, in an async runtime, behind a device driver. Pipefitter still owns its links, telemetry, cancellation and shutdown. The external loop calls `recv()` and `send()`, plus `acquire_output()` when it has reusable outputs. For a GPU, a [device node](#device-nodes) is an external node with the loop already written.
 
-`piper.join()` waits until every handle to an external node has been dropped, so a failure the loop reports while it drains at shutdown still reaches `join`. Drop each handle when its loop ends; one still held by the thread that calls `join` makes `join` wait for ever. An external stage that reads the pipeline's input sees `Closed` once `shutdown()` was called and the input is empty, as an ordinary node does. A loop that catches a panic reports it with `fail_panicked(message)` (`join` returns `NodePanicked`), and a handle dropped while its thread panics reports one by itself. A loop that gives up on work past a time limit reports it with `fail_stuck(message)` (`join` returns `NodeStuck`). The budget deadlock watch counts a pipeline worker inside `process` as computing, but cannot see into an external loop: hold `let _busy = node.busy();` around long work that sends nothing, so a full budget upstream is not taken for a deadlock. A guard held forever turns the watch off, so bound that work some other way.
+`pipefitter.join()` waits until every handle to an external node has been dropped, so a failure the loop reports while it drains at shutdown still reaches `join`. Drop each handle when its loop ends; one still held by the thread that calls `join` makes `join` wait for ever. An external stage that reads the pipeline's input sees `Closed` once `shutdown()` was called and the input is empty, as an ordinary node does. A loop that catches a panic reports it with `fail_panicked(message)` (`join` returns `NodePanicked`), and a handle dropped while its thread panics reports one by itself. A loop that gives up on work past a time limit reports it with `fail_stuck(message)` (`join` returns `NodeStuck`). The budget deadlock watch counts a pipeline worker inside `process` as computing, but cannot see into an external loop: hold `let _busy = node.busy();` around long work that sends nothing, so a full budget upstream is not taken for a deadlock. A guard held forever turns the watch off, so bound that work some other way.
 
-An external node's thread is yours: the scalers do not count it ([threads Piper does not count](#threads-piper-does-not-count)), and the telemetry shows only the rates of its links.
+An external node's thread is yours: the scalers do not count it ([threads Pipefitter does not count](#threads-pipefitter-does-not-count)), and the telemetry shows only the rates of its links.
 
 **Routing.** Forks share work: a link read by two nodes gives each item to one of them. There is no broadcast and no routing by content.
 
@@ -769,7 +769,7 @@ An external node's thread is yours: the scalers do not count it ([threads Piper 
 
 ### Device nodes
 
-Feature `device`. For a GPU, or any device you give work to and check on later, implement `piper::device::Device` and let Piper run the loop. The device code stays in your crate: Piper has no GPU dependency. **[docs/device-nodes.md](docs/device-nodes.md) is the guide**: the contract, how to map CUDA, OpenCL, Vulkan, Metal, wgpu and OpenGL onto it, how to keep the GPU loaded without starving the CPU stages, every setting, the statistics and the risks. Read it before writing one. This section is the outline.
+Feature `device`. For a GPU, or any device you give work to and check on later, implement `pipefitter::device::Device` and let Pipefitter run the loop. The device code stays in your crate: Pipefitter has no GPU dependency. **[docs/device-nodes.md](docs/device-nodes.md) is the guide**: the contract, how to map CUDA, OpenCL, Vulkan, Metal, wgpu and OpenGL onto it, how to keep the GPU loaded without starving the CPU stages, every setting, the statistics and the risks. Read it before writing one. This section is the outline.
 
 **What you write.** A slot is everything one submission in flight needs (buffers, a stream or command buffer, an event or fence). The loop keeps every slot busy.
 
@@ -785,20 +785,20 @@ Feature `device`. For a GPU, or any device you give work to and check on later, 
 
 ```rust
 let (output, token) = builder.add_external_node::<Lease, Partials>(input, "gpu");
-let mut piper = Piper::start(config, builder.finish(output))?;
+let mut pipefitter = Pipefitter::start(config, builder.finish(output))?;
 // One factory per device; each runs on its own device thread.
 let factories: Vec<_> = (0..2).map(|index| move || MyGpu::open(index)).collect();
-let gpus = piper::device::spawn(
-    piper.take_external_node(token),
+let gpus = pipefitter::device::spawn(
+    pipefitter.take_external_node(token),
     factories,
     DeviceConfig { submit_deadline: Some(Duration::from_secs(30)), ..Default::default() },
 );
 // ... feed, shutdown, read the output until it closes ...
-piper.join()?;            // waits for the device threads; returns their errors and panics
+pipefitter.join()?;            // waits for the device threads; returns their errors and panics
 let stats = gpus.join();  // per device: fill, idle time, waits, handed back, error
 ```
 
-[`examples/device_node.rs`](examples/device_node.rs) is a complete device node on a simulated accelerator, with a failed device, a stuck device and run-time tuning. [`tools/gpu-devices`](tools/gpu-devices) and [`tools/gpu-bench`](tools/gpu-bench) hold device nodes on real GPUs; they are separate crates, so Piper's own build needs no GPU.
+[`examples/device_node.rs`](examples/device_node.rs) is a complete device node on a simulated accelerator, with a failed device, a stuck device and run-time tuning. [`tools/gpu-devices`](tools/gpu-devices) and [`tools/gpu-bench`](tools/gpu-bench) hold device nodes on real GPUs; they are separate crates, so Pipefitter's own build needs no GPU.
 
 **What the loop does for you.**
 
@@ -828,9 +828,9 @@ For a device call that simply blocks until it is done, a plain node with a few w
 
 ### Errors, panics and cancellation
 
-`join()` (and `run_all`, `parallel_map`) return `PiperError<E>`: the first failure of the run. What follows from it, such as the error of a wait that the stop cut short, is not reported. When a node failed, `error.user_error()` / `error.into_user_error()` gives back the node's own `E`, and `error.source_name()` names where it came from (`"score/piper-worker-3"`). Other variants cover an invalid graph, a panic (`NodePanicked`, with the node and the epoch), an external or device node stuck past its time limit (`NodeStuck`), and `BudgetDeadlock`.
+`join()` (and `run_all`, `parallel_map`) return `PipefitterError<E>`: the first failure of the run. What follows from it, such as the error of a wait that the stop cut short, is not reported. When a node failed, `error.user_error()` / `error.into_user_error()` gives back the node's own `E`, and `error.source_name()` names where it came from (`"score/pipe-worker-3"`). Other variants cover an invalid graph, a panic (`NodePanicked`, with the node and the epoch), an external or device node stuck past its time limit (`NodeStuck`), and `BudgetDeadlock`.
 
-The first error stops the pipeline, unless the node has an error policy (feature `error-policy`): `node(..).on_error(OnError::Skip)` drops an item whose `process` returned an error and carries on, and `OnError::Report` also sends a `NodeError { node, worker, epoch, error }` to `piper.errors()`, a receiver that ends when the run has. For a keyed node the policy covers `end_key` too, also for the keys that end at shutdown. `.error_limit(n)` stops the pipeline at the error after the first `n` (a count, not a rate: for "stop above 5 % bad" on a stream of unknown length, count in your own node). `join` then returns that item's own error and does not mention the limit, so print your own line if the reader should know. After such a stop the count can read a few above `n`, one for each worker that failed before the stop took effect. Also, `piper.error_counts()` returns a `piper::ErrorCount { node, skipped, unreported }` per node. Read the counts before `join`, which consumes the pipeline; they are final once the output has closed. A skipped item in epoch mode still closes its epoch. Panics, and errors from `init`, `cleanup` or a merge, always stop the pipeline, and ordered nodes refuse a policy. Without the policy, the usual way to keep going is an output type of `Result<T, E>` that every later node passes on; the policy saves that plumbing and counts the errors in one place.
+The first error stops the pipeline, unless the node has an error policy (feature `error-policy`): `node(..).on_error(OnError::Skip)` drops an item whose `process` returned an error and carries on, and `OnError::Report` also sends a `NodeError { node, worker, epoch, error }` to `pipefitter.errors()`, a receiver that ends when the run has. For a keyed node the policy covers `end_key` too, also for the keys that end at shutdown. `.error_limit(n)` stops the pipeline at the error after the first `n` (a count, not a rate: for "stop above 5 % bad" on a stream of unknown length, count in your own node). `join` then returns that item's own error and does not mention the limit, so print your own line if the reader should know. After such a stop the count can read a few above `n`, one for each worker that failed before the stop took effect. Also, `pipefitter.error_counts()` returns a `pipefitter::ErrorCount { node, skipped, unreported }` per node. Read the counts before `join`, which consumes the pipeline; they are final once the output has closed. A skipped item in epoch mode still closes its epoch. Panics, and errors from `init`, `cleanup` or a merge, always stop the pipeline, and ordered nodes refuse a policy. Without the policy, the usual way to keep going is an output type of `Result<T, E>` that every later node passes on; the policy saves that plumbing and counts the errors in one place.
 
 Every `process`, `init`, `cleanup` and merge call runs under `catch_unwind`, so a panicking node fails the pipeline instead of hanging it.
 
@@ -840,10 +840,10 @@ Every `process`, `init`, `cleanup` and merge call runs under `catch_unwind`, so 
 
 ### Telemetry
 
-`piper.get_telemetry()` returns a `PiperSnapshot`, refreshed once per sample interval:
+`pipefitter.get_telemetry()` returns a `PipefitterSnapshot`, refreshed once per sample interval:
 
 ```rust
-let snapshot = piper.get_telemetry();
+let snapshot = pipefitter.get_telemetry();
 if let Some(score) = snapshot.node("score") {
     println!("{} workers, busy {:.0}%, {:?} in process, {:?} waiting for input",
         score.active_threads, 100.0 * score.busy_ratio,
@@ -869,20 +869,20 @@ if let Some(score) = snapshot.node("score") {
 | `snapshot.total_active_workers`, `global_worker_cap` | Workers over all nodes, and the cap. |
 | `snapshot.process_rss_bytes` | The process's resident memory. |
 
-`PiperConfig::default().csv_telemetry(TelemetryLogConfig::new("run.csv"))` writes the same data to a CSV file. The file must not exist yet: `Piper::start` fails with `PiperError::Telemetry` rather than overwrite an earlier run's, so give each run a name of its own. It starts with a version line (`# piper-telemetry-log-v2`) and a JSON manifest that names every column's node or link and metric. `piper::telemetry_log::TelemetryLog::read("run.csv")` reads it back: `log.node_column("score", "active_threads")` finds a column and `log.numbers(column)` gives its values. To look at a log, open [`tools/csv-viewer.html`](tools/csv-viewer.html) in a browser and choose the file; the page loads its plotting library from a CDN.
+`PipefitterConfig::default().csv_telemetry(TelemetryLogConfig::new("run.csv"))` writes the same data to a CSV file. The file must not exist yet: `Pipefitter::start` fails with `PipefitterError::Telemetry` rather than overwrite an earlier run's, so give each run a name of its own. It starts with a version line (`# pipefitter-telemetry-log-v2`) and a JSON manifest that names every column's node or link and metric. `pipefitter::telemetry_log::TelemetryLog::read("run.csv")` reads it back: `log.node_column("score", "active_threads")` finds a column and `log.numbers(column)` gives its values. To look at a log, open [`tools/csv-viewer.html`](tools/csv-viewer.html) in a browser and choose the file; the page loads its plotting library from a CDN.
 
 ### Channel backends
 
-Links use crossbeam channels by default. Switch to kanal with `--no-default-features --features channel-kanal`. Idle workers sleep with either; only a kanal channel of capacity 0 makes a receiver that waits with a timeout spin. The `feeder` feature adds `builder.feeder_link(link, FeederLinkConfig { .. })`, an MPMC queue from the [feeder](https://github.com/alexipeck/feeder) crate, for single links ([`examples/scaling_pipeline_feeder.rs`](examples/scaling_pipeline_feeder.rs)). Its workers fetch items several at a time, and one that runs out takes over what a busy one holds. It has no bound, so what waits in it is limited only by a budget or an in-flight limit elsewhere in the graph. In [`examples/feeder_bench.rs`](examples/feeder_bench.rs) a feeder link took between half the time of a standard link and the same (on a 10-core Mac 0.45 to 1.07 times, on a Linux laptop 0.50 to 1.00 times), and the longer the work per item, the smaller the difference. Measure your own graph before you choose.
+Links use crossbeam channels by default. Switch to kanal with `--no-default-features --features channel-kanal`. Idle workers sleep with either; only a kanal channel of capacity 0 makes a receiver that waits with a timeout spin. The `flowline` feature adds `builder.flowline_link(link, FlowlineLinkConfig { .. })`, an MPMC queue from the [flowline](https://github.com/alexipeck/feeder) crate, for single links ([`examples/scaling_pipeline_flowline.rs`](examples/scaling_pipeline_flowline.rs)). Its workers fetch items several at a time, and one that runs out takes over what a busy one holds. It has no bound, so what waits in it is limited only by a budget or an in-flight limit elsewhere in the graph. In [`examples/flowline_bench.rs`](examples/flowline_bench.rs) a flowline link took between half the time of a standard link and the same (on a 10-core Mac 0.45 to 1.07 times, on a Linux laptop 0.50 to 1.00 times), and the longer the work per item, the smaller the difference. Measure your own graph before you choose.
 
 `Pipe` is a smaller, separate primitive: a fixed number of workers, each folding the messages it receives into its own storage and returning it at the end.
 
 ## Checking memory in your own tests
 
-`piper::testing` counts the heap exactly, so a test can check that a pipeline stays within its budget on any operating system:
+`pipefitter::testing` counts the heap exactly, so a test can check that a pipeline stays within its budget on any operating system:
 
 ```rust
-use piper::testing::{CountingAllocator, HeapWatch};
+use pipefitter::testing::{CountingAllocator, HeapWatch};
 
 #[global_allocator]
 static HEAP: CountingAllocator = CountingAllocator::new();
@@ -934,17 +934,17 @@ These were measured on one 10-core Apple machine in November and December 2026. 
 
 - **Overhead per item:** 40–50 ns through a one-stage graph (two link hops) with items streaming as fast as they can, at 1×1, 4×1 and 1×4 producers × consumers (`channel_bench`, crossbeam, 2 Dec 2026). Budgets, weights and keys have their own link types, so graphs that do not use them do not pay for them.
 - **Budgets:** `large_items` at 150 groups of 10 × 25 MiB items. With no budget it ran at 459 items/s and peaked at 659 MiB resident. Budgets of 256 + 256 MiB gave 367 items/s and 317 MiB. Budgets of 64 + 64 MiB gave 50 items/s and 77 MiB, with no deadlock.
-- **Small items:** below about 1 µs of work per item, Piper's own cost per item dominates; send items in batches instead. With three near-empty stages, one `u64` per item ran at 50 ns per item, a `Vec` of 64 at 2.4 ns and a `Vec` of 1,024 at 0.5 ns. Fusing the three stages into one node saved 18 % at 1 worker and 29 % at 4, much less than batching, and it costs each stage its own scaling (`batching_bench`, medians of 5 runs). Piper does not fuse stages, and a graph made with the builder does not batch by itself. A described pipeline of plain functions does ([batching](#batching-in-a-described-pipeline)), and with that batching fusing its stages gains nothing clear ([measured](#stage-fusion-measured-not-built)).
+- **Small items:** below about 1 µs of work per item, Pipefitter's own cost per item dominates; send items in batches instead. With three near-empty stages, one `u64` per item ran at 50 ns per item, a `Vec` of 64 at 2.4 ns and a `Vec` of 1,024 at 0.5 ns. Fusing the three stages into one node saved 18 % at 1 worker and 29 % at 4, much less than batching, and it costs each stage its own scaling (`batching_bench`, medians of 5 runs). Pipefitter does not fuse stages, and a graph made with the builder does not batch by itself. A described pipeline of plain functions does ([batching](#batching-in-a-described-pipeline)), and with that batching fusing its stages gains nothing clear ([measured](#stage-fusion-measured-not-built)).
 - **Routing by content:** forks share work, so a link cannot send one kind of item to one node and another kind to another. Put both kinds in an enum and let each stage pass through the kinds it does not handle; an extra hop costs little next to the ends of the pipeline (three stages ran about as fast as one fused stage above). To split between a GPU node and CPU workers by load, use the weighted branch.
 - **Epochs:** `epoch_bench` reports throughput and round-trip p50/p99 for tagged and untagged items at 1 and 8 workers.
 
 ### What each optional feature costs
 
-A feature you do not enable is not compiled. The tables show what enabling one costs per item, on graphs whose nodes do no work, so Piper's own cost is all there is to see (`overhead_bench`, ns per item on default features, then the change in the median over 20 interleaved rounds). The A/A column runs the default build against itself: its spread, up to about ±5 % here and more on the multi-threaded cases, is the noise. Regenerate both tables with `scripts/feature_matrix.sh`.
+A feature you do not enable is not compiled. The tables show what enabling one costs per item, on graphs whose nodes do no work, so Pipefitter's own cost is all there is to see (`overhead_bench`, ns per item on default features, then the change in the median over 20 interleaved rounds). The A/A column runs the default build against itself: its spread, up to about ±5 % here and more on the multi-threaded cases, is the noise. Regenerate both tables with `scripts/feature_matrix.sh`.
 
 Compiled in and not used, against default features:
 
-| Case | Default | A/A | `error-policy` | `control` | `epoch-data` | All three | `feeder` | kanal backend |
+| Case | Default | A/A | `error-policy` | `control` | `epoch-data` | All three | `flowline` | kanal backend |
 |---|---|---|---|---|---|---|---|---|
 | `chain1` (one node) | 45 ns | +0 % | +3 % | +1 % | +1 % | +1 % | +4 % | +118 % |
 | `chain3` (three nodes) | 53 ns | +0 % | +0 % | +4 % | +1 % | −1 % | +2 % | +161 % |
@@ -973,14 +973,14 @@ What the tables say:
 - The three optional features cost nothing measurable while unused, alone or together. That held only once `emit` was kept small enough to stay inlined: before, with all three compiled in, `epoch1` was 19 % slower and `wide4` 9 % slower, because the extra code made the compiler stop inlining `emit` into `process`. A program's own code, several node types calling `emit` for example, could tip the same decision, so `emit` now keeps only the untagged send inline and calls out for the rest.
 - In use, only reading epoch data for every item shows, at about 3.5 ns per item; setting an error policy or worker limits costs nothing per item.
 - `weigh1` moves by up to 20 % between builds that run the same code, in both directions, and `keyed4` by up to 8 %: those cases are sensitive to where the compiler places code, so read their columns as noise.
-- `feeder` compiled in costs epoch mode about 12 %, though no feeder link is used.
+- `flowline` compiled in costs epoch mode about 12 %, though no flowline link is used.
 - The kanal backend is 2 to 5 times slower than crossbeam on these near-empty graphs, most of all in epoch mode. With a few microseconds of work per item, the difference would be a few percent (arithmetic, not measured).
 
-**One codegen unit is slower.** `codegen-units = 1` (with or without `lto = "fat"`) made the node cases about 4 to 30 % slower (the weighted and charged links, whose cost is elsewhere, about 2 %). What matters is the setting for the package that holds Piper and the benchmark (the generic worker loop is compiled into the benchmark): setting it for crossbeam alone changed nothing, and `lto = "fat"` with the default 16 units changed nothing. The two binaries differ in what is inlined, for example `LinkSender::send` stays a call. They also differ in timing: in profiles of `chain1`, the one-unit build spent about twice as many samples in crossbeam's `read`, which spins while a slot is still being written. My reading of those two profiles is that the worker catches up with the producer more often, so the cost is in how the two threads hand items over more than in instructions; I did not find a change in Piper that removes it. It is a few nanoseconds per item, so with a microsecond of work per item it would be under 1 % (arithmetic, not measured).
+**One codegen unit is slower.** `codegen-units = 1` (with or without `lto = "fat"`) made the node cases about 4 to 30 % slower (the weighted and charged links, whose cost is elsewhere, about 2 %). What matters is the setting for the package that holds Pipefitter and the benchmark (the generic worker loop is compiled into the benchmark): setting it for crossbeam alone changed nothing, and `lto = "fat"` with the default 16 units changed nothing. The two binaries differ in what is inlined, for example `LinkSender::send` stays a call. They also differ in timing: in profiles of `chain1`, the one-unit build spent about twice as many samples in crossbeam's `read`, which spins while a slot is still being written. My reading of those two profiles is that the worker catches up with the producer more often, so the cost is in how the two threads hand items over more than in instructions; I did not find a change in Pipefitter that removes it. It is a few nanoseconds per item, so with a microsecond of work per item it would be under 1 % (arithmetic, not measured).
 
 ## Traps and limits
 
-Piper is at 0.1. Its API can still change, and changes are listed in [CHANGELOG.md](CHANGELOG.md). Tested with crossbeam, kanal and feeder links on macOS and Linux (Arch, x86_64), and in CI on Ubuntu and macOS (the `device` feature there with a simulated device; the real GPUs are tested by hand).
+Pipefitter is at 0.1. Its API can still change, and changes are listed in [CHANGELOG.md](CHANGELOG.md). Tested with crossbeam, kanal and flowline links on macOS and Linux (Arch, x86_64), and in CI on Ubuntu and macOS (the `device` feature there with a simulated device; the real GPUs are tested by hand).
 
 **Traps.** Each of these compiles and runs, and gives a worse result than you expect.
 
@@ -1008,7 +1008,7 @@ Piper is at 0.1. Its API can still change, and changes are listed in [CHANGELOG.
 | A described pipeline's `Outputs` left unread while the feed is still sending, as in a loop that sends everything and reads afterwards: the feed waits for ever. With `ordered` or `in_flight` it waits at the in-flight limit (dropping `Outputs` ends the wait with an error); without them at the backlog limit, about 8,000 inputs by default (dropping `Outputs` lifts it) | Read `Outputs` on one thread and feed on another, or use `run(inputs)`; for a source that must never wait on its consumer, `BacklogLimit::Unbounded` |
 | A small `in_flight` limit makes an ordered run many times slower on a busy machine, and not on an idle one | [Let an ordered run size its own limit](#a-pipeline-from-a-description); set one only for large items |
 | A profile file named in a description is not written when the run fails | Check `Finished::profile_saved`; train with `train(sample)` |
-| `use piper::*` brings in `piper::Result`, which shadows `std::result::Result` | Import the names you use |
+| `use pipefitter::*` brings in `pipefitter::Result`, which shadows `std::result::Result` | Import the names you use |
 
 **Not built.**
 
@@ -1025,6 +1025,6 @@ Piper is at 0.1. Its API can still change, and changes are listed in [CHANGELOG.
 
 ## Licence
 
-Piper is available under either the [Apache License 2.0](LICENSE-APACHE) or the [MIT licence](LICENSE-MIT), at your choice.
+Pipefitter is available under either the [Apache License 2.0](LICENSE-APACHE) or the [MIT licence](LICENSE-MIT), at your choice.
 
-Unless you state otherwise, any contribution you intentionally submit for inclusion in Piper, as defined in the Apache-2.0 licence, is licensed under both as above, without additional terms or conditions.
+Unless you state otherwise, any contribution you intentionally submit for inclusion in Pipefitter, as defined in the Apache-2.0 licence, is licensed under both as above, without additional terms or conditions.

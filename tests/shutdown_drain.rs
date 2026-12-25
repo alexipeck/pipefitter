@@ -1,7 +1,7 @@
 //! A graceful shutdown drains the queued work; scaling keeps working while it
 //! does, so a batch sent and shut down at once still spreads over workers.
 
-use piper::{IntoNodeSpec, NodeContext, PipelineGraphBuilder, Piper, PiperConfig, anchor, inline_node};
+use pipefitter::{IntoNodeSpec, NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig, anchor, inline_node};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -44,19 +44,19 @@ fn send_then_shutdown(scaler: Scaler, items: u64) -> (usize, usize) {
     };
     let input = builder.input();
     let output = builder.add_node(input, work);
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    let sender = piper.sender();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    let sender = pipefitter.sender();
     for x in 0..items {
         sender.send(x).unwrap();
     }
     drop(sender);
-    piper.shutdown();
-    let receiver = piper.receiver();
+    pipefitter.shutdown();
+    let receiver = pipefitter.receiver();
     let mut outputs = 0;
     while receiver.recv().is_ok() {
         outputs += 1;
     }
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
     (outputs, most.load(Ordering::SeqCst))
 }
 
@@ -86,14 +86,14 @@ fn abort_still_stops_without_draining() {
     .scalable_threads(1, 4);
     let input = builder.input();
     let output = builder.add_node(input, work);
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    let sender = piper.sender();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    let sender = pipefitter.sender();
     for x in 0..20_000u64 {
         sender.send(x).unwrap();
     }
     let started = Instant::now();
-    piper.abort();
-    piper.join().expect("an abort that was asked for is not a failure");
+    pipefitter.abort();
+    pipefitter.join().expect("an abort that was asked for is not a failure");
     assert!(started.elapsed() < Duration::from_secs(2), "abort took {:?}", started.elapsed());
 }
 
@@ -104,7 +104,7 @@ fn spin(time: Duration) {
     }
 }
 
-fn spin_node(name: &'static str, micros: u64, running: Option<(Arc<AtomicUsize>, Arc<AtomicUsize>)>) -> piper::NodeSpec<u64, u64, String> {
+fn spin_node(name: &'static str, micros: u64, running: Option<(Arc<AtomicUsize>, Arc<AtomicUsize>)>) -> pipefitter::NodeSpec<u64, u64, String> {
     work_node(name, micros, spin, running)
 }
 
@@ -114,7 +114,7 @@ fn work_node(
     micros: u64,
     work: fn(Duration),
     running: Option<(Arc<AtomicUsize>, Arc<AtomicUsize>)>,
-) -> piper::NodeSpec<u64, u64, String> {
+) -> pipefitter::NodeSpec<u64, u64, String> {
     inline_node(
         name,
         || -> Result<(), String> { Ok(()) },
@@ -158,19 +158,19 @@ fn multi_stage_graph_drains_completely_and_scales() {
             builder.add_node_to(a, b1, joined);
             builder.add_node_to(a, spin_node("b2", 300, None).fixed_threads(1), joined);
             let output = builder.add_node(joined, spin_node("c", 10, None).scalable_threads(1, 2));
-            let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-            let sender = piper.sender();
+            let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+            let sender = pipefitter.sender();
             for x in 0..3_000u64 {
                 sender.send(x).unwrap();
             }
             drop(sender);
-            piper.shutdown();
-            let receiver = piper.receiver();
+            pipefitter.shutdown();
+            let receiver = pipefitter.receiver();
             let mut seen = vec![false; 3_000];
             while let Ok(x) = receiver.recv() {
                 assert!(!std::mem::replace(&mut seen[x as usize], true), "item {x} came out twice");
             }
-            piper.join().unwrap();
+            pipefitter.join().unwrap();
             assert!(seen.iter().all(|s| *s), "flow {flow}: items were lost in the drain");
             assert!(most.load(Ordering::SeqCst) >= 2, "flow {flow}: b1 never grew during the drain");
         }
@@ -192,19 +192,19 @@ fn growth_continues_after_an_upstream_stage_has_finished() {
         // so every machine has to get to the same count.
         let expensive = work_node("expensive", 1_000, std::thread::sleep, Some((Arc::clone(&running), Arc::clone(&most))));
         let output = builder.add_node(cheap, expensive.scalable_threads(1, 8));
-        let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-        let sender = piper.sender();
+        let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+        let sender = pipefitter.sender();
         for x in 0..4_000u64 {
             sender.send(x).unwrap();
         }
         drop(sender);
-        piper.shutdown();
-        let receiver = piper.receiver();
+        pipefitter.shutdown();
+        let receiver = pipefitter.receiver();
         let mut outputs = 0;
         while receiver.recv().is_ok() {
             outputs += 1;
         }
-        piper.join().unwrap();
+        pipefitter.join().unwrap();
         assert_eq!(outputs, 4_000);
         // Four thousand waits of a millisecond are queued, so all eight are
         // wanted. Without the fix it stopped at 4 of 8.

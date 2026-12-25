@@ -1,8 +1,8 @@
 //! Data attached to an epoch (feature `epoch-data`).
 #![cfg(feature = "epoch-data")]
 
-use piper::{
-    EpochDataError, Node, NodeContext, PipelineGraphBuilder, Piper, PiperConfig, inline_node,
+use pipefitter::{
+    EpochDataError, Node, NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig, inline_node,
     ordered_node,
 };
 use std::sync::Arc;
@@ -43,7 +43,7 @@ impl Node for Fold {
     }
 }
 
-fn pipeline(workers: usize, window: usize) -> Piper<u64, (u64, u64), String> {
+fn pipeline(workers: usize, window: usize) -> Pipefitter<u64, (u64, u64), String> {
     let mut builder = PipelineGraphBuilder::<u64, String>::new();
     builder.enable_epochs().epoch_window(window);
     let input = builder.input();
@@ -65,7 +65,7 @@ fn pipeline(workers: usize, window: usize) -> Piper<u64, (u64, u64), String> {
         .scalable_threads(workers, workers),
     );
     let folded = builder.add_node(scaled, ordered_node("fold", Fold));
-    Piper::start(PiperConfig::default(), builder.finish(folded)).unwrap()
+    Pipefitter::start(PipefitterConfig::default(), builder.finish(folded)).unwrap()
 }
 
 fn expected(epoch: u64) -> (u64, u64) {
@@ -79,9 +79,9 @@ fn expected(epoch: u64) -> (u64, u64) {
 #[test]
 fn every_item_sees_its_own_epochs_data() {
     for (workers, window) in [(1, 64), (8, 64), (8, 4)] {
-        let piper = pipeline(workers, window);
-        let mut sender = piper.epoch_sender().unwrap();
-        let mut receiver = piper.epoch_receiver();
+        let pipefitter = pipeline(workers, window);
+        let mut sender = pipefitter.epoch_sender().unwrap();
+        let mut receiver = pipefitter.epoch_receiver();
         const EPOCHS: u64 = 300;
         let feeder = thread::spawn(move || {
             for epoch in 0..EPOCHS {
@@ -104,17 +104,17 @@ fn every_item_sees_its_own_epochs_data() {
             assert_eq!(step.unwrap().offset, epoch * 10, "the receiver gets the data too");
         }
         feeder.join().unwrap();
-        piper.shutdown();
-        piper.join().unwrap();
+        pipefitter.shutdown();
+        pipefitter.join().unwrap();
     }
 }
 
 /// The data is held only while its epoch is in flight.
 #[test]
 fn data_is_released_after_its_epoch() {
-    let piper = pipeline(4, 8);
-    let mut sender = piper.epoch_sender().unwrap();
-    let mut receiver = piper.epoch_receiver();
+    let pipefitter = pipeline(4, 8);
+    let mut sender = pipefitter.epoch_sender().unwrap();
+    let mut receiver = pipefitter.epoch_receiver();
     let shared: Vec<Arc<Step>> = (0..50)
         .map(|epoch| Arc::new(Step { gain: 1, offset: epoch }))
         .collect();
@@ -131,8 +131,8 @@ fn data_is_released_after_its_epoch() {
     let held: Vec<usize> = shared.iter().map(Arc::strong_count).collect();
     assert!(held[..49].iter().all(|&n| n == 1), "{held:?}");
     assert!(held[49] <= 2);
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
 }
 
 #[test]
@@ -155,9 +155,9 @@ fn misuse_is_refused_and_missing_data_is_none() {
         )
         .fixed_threads(2),
     );
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
-    let mut receiver = piper.epoch_receiver();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
+    let mut receiver = pipefitter.epoch_receiver();
 
     sender.send(1).unwrap();
     assert_eq!(sender.set_epoch_data(Step { gain: 1, offset: 0 }), Err(EpochDataError::ItemsAlreadySent));
@@ -173,13 +173,13 @@ fn misuse_is_refused_and_missing_data_is_none() {
     assert_eq!(receiver.last_epoch_data::<String>().as_deref().map(String::as_str), Some("only text"));
 
     // Untagged items have no epoch, so no data.
-    piper.sender().send(3).unwrap();
-    piper.shutdown();
+    pipefitter.sender().send(3).unwrap();
+    pipefitter.shutdown();
     assert_eq!(
         sender.set_epoch_data(Step { gain: 1, offset: 0 }),
         Err(EpochDataError::Closed)
     );
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
 }
 
 /// With several sources, one sets the data and the others see it.
@@ -200,10 +200,10 @@ fn one_source_sets_data_for_all() {
         )
         .fixed_threads(3),
     );
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    let mut a = piper.epoch_sender().unwrap();
-    let mut b = piper.epoch_sender().unwrap();
-    let mut receiver = piper.epoch_receiver();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    let mut a = pipefitter.epoch_sender().unwrap();
+    let mut b = pipefitter.epoch_sender().unwrap();
+    let mut receiver = pipefitter.epoch_receiver();
     for epoch in 0..20u64 {
         a.set_epoch_data(Step { gain: 1, offset: epoch * 1_000 }).unwrap();
         a.send(1).unwrap();
@@ -213,8 +213,8 @@ fn one_source_sets_data_for_all() {
         let (_, values) = receiver.recv_epoch().unwrap();
         assert_eq!(values, vec![epoch * 1_000 + 1, epoch * 1_000 + 2]);
     }
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
 }
 
 /// Data of epochs still in flight when the pipeline stops is dropped with
@@ -222,8 +222,8 @@ fn one_source_sets_data_for_all() {
 #[test]
 fn data_in_flight_is_dropped_when_the_pipeline_stops() {
     for abort in [false, true] {
-        let piper = pipeline(2, 8);
-        let mut sender = piper.epoch_sender().unwrap();
+        let pipefitter = pipeline(2, 8);
+        let mut sender = pipefitter.epoch_sender().unwrap();
         let steps: Vec<Arc<Step>> = (0..6).map(|epoch| Arc::new(Step { gain: 1, offset: epoch })).collect();
         for (epoch, step) in steps.iter().enumerate() {
             sender.set_epoch_data_arc(Arc::clone(step)).unwrap();
@@ -236,11 +236,11 @@ fn data_in_flight_is_dropped_when_the_pipeline_stops() {
             }
         }
         if abort {
-            piper.abort();
-            piper.join().unwrap();
+            pipefitter.abort();
+            pipefitter.join().unwrap();
         } else {
-            piper.shutdown();
-            piper.join().unwrap();
+            pipefitter.shutdown();
+            pipefitter.join().unwrap();
         }
         drop(sender);
         let held: Vec<usize> = steps.iter().map(Arc::strong_count).collect();

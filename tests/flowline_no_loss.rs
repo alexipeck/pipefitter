@@ -1,16 +1,16 @@
-//! Every item sent through a graph with a feeder link comes out, whether the
+//! Every item sent through a graph with a flowline link comes out, whether the
 //! batch is drained by `run_all` or by `shutdown()` and reading to the end.
-//! The feeder crate's own shutdown refuses sends at once, so the link must
+//! The flowline crate's own shutdown refuses sends at once, so the link must
 //! not be shut down before its last writer has finished: 68,786 of 200,000
 //! items came out at 1x1 when it was, and `join()` still returned Ok.
-#![cfg(feature = "feeder")]
+#![cfg(feature = "flowline")]
 
-use piper::{
-    FeederLinkConfig, IntoNodeSpec, NodeContext, PipelineGraphBuilder, Piper, PiperConfig,
+use pipefitter::{
+    FlowlineLinkConfig, IntoNodeSpec, NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig,
     inline_node,
 };
 
-fn start(producers: usize, consumers: usize, fixed: bool) -> Piper<u64, u64, String> {
+fn start(producers: usize, consumers: usize, fixed: bool) -> Pipefitter<u64, u64, String> {
     let mut builder = PipelineGraphBuilder::<u64, String>::new();
     let input = builder.input();
     let middle = builder.link();
@@ -36,11 +36,11 @@ fn start(producers: usize, consumers: usize, fixed: bool) -> Piper<u64, u64, Str
     .fixed_threads(consumers);
     builder.add_node_to(input, produce, middle);
     let output = builder.add_node(middle, consume);
-    builder.feeder_link(middle, FeederLinkConfig::default());
+    builder.flowline_link(middle, FlowlineLinkConfig::default());
     if fixed {
         builder.fixed_mode();
     }
-    Piper::start(PiperConfig::default(), builder.finish(output)).unwrap()
+    Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap()
 }
 
 const ITEMS: u64 = 200_000;
@@ -53,7 +53,7 @@ fn check(outputs: Vec<u64>, how: &str) {
 }
 
 #[test]
-fn run_all_through_a_feeder_link_loses_nothing() {
+fn run_all_through_a_flowline_link_loses_nothing() {
     for (producers, consumers) in [(1, 1), (4, 4)] {
         for fixed in [true, false] {
             let outputs = start(producers, consumers, fixed).run_all(0..ITEMS).unwrap();
@@ -63,11 +63,11 @@ fn run_all_through_a_feeder_link_loses_nothing() {
 }
 
 #[test]
-fn shutdown_and_drain_through_a_feeder_link_loses_nothing() {
+fn shutdown_and_drain_through_a_flowline_link_loses_nothing() {
     for (producers, consumers) in [(1, 1), (4, 4)] {
         for fixed in [true, false] {
-            let piper = start(producers, consumers, fixed);
-            let receiver = piper.receiver();
+            let pipefitter = start(producers, consumers, fixed);
+            let receiver = pipefitter.receiver();
             let collector = std::thread::spawn(move || {
                 let mut out = Vec::new();
                 while let Ok(x) = receiver.recv() {
@@ -75,14 +75,14 @@ fn shutdown_and_drain_through_a_feeder_link_loses_nothing() {
                 }
                 out
             });
-            let sender = piper.sender();
+            let sender = pipefitter.sender();
             for x in 0..ITEMS {
                 sender.send(x).unwrap();
             }
             drop(sender);
-            piper.shutdown();
+            pipefitter.shutdown();
             let outputs = collector.join().unwrap();
-            piper.join().unwrap();
+            pipefitter.join().unwrap();
             check(outputs, &format!("shutdown {producers}x{consumers} fixed={fixed}"));
         }
     }

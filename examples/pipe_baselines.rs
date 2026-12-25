@@ -6,7 +6,7 @@
 //! ```
 
 use anyhow::{Context, Result, anyhow};
-use piper::{Pipe, PipeConfig, panic_payload_to_string};
+use pipefitter::{Pipe, PipeConfig, panic_payload_to_string};
 use rand::RngExt;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -60,8 +60,8 @@ const DEFAULT_BUFFER_POOL_MULTIPLIER: usize = 2;
 
 type Sample = (u8, f32);
 type Msg = Vec<Sample>;
-type BufferSender = piper::channel::Sender<Msg>;
-type BufferReceiver = piper::channel::Receiver<Msg>;
+type BufferSender = pipefitter::channel::Sender<Msg>;
+type BufferReceiver = pipefitter::channel::Receiver<Msg>;
 
 fn main() -> Result<()> {
     let max_batch_size = configured_max_batch_size();
@@ -244,7 +244,7 @@ fn create_buffer_pool(
     max_batch_size: usize,
     buffer_pool_size: usize,
 ) -> Result<(BufferSender, BufferReceiver)> {
-    let (sender, receiver) = piper::channel::unbounded::<Msg>();
+    let (sender, receiver) = pipefitter::channel::unbounded::<Msg>();
     for _ in 0..buffer_pool_size {
         sender
             .send(Vec::with_capacity(max_batch_size))
@@ -259,7 +259,7 @@ fn return_buffer(sender: &BufferSender, mut buffer: Msg) {
 }
 
 fn send_sample_batches(
-    sender: piper::channel::Sender<Msg>,
+    sender: pipefitter::channel::Sender<Msg>,
     samples: Arc<Vec<Sample>>,
     buffer_receiver: BufferReceiver,
     max_batch_size: usize,

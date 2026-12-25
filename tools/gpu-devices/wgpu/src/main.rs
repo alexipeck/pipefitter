@@ -1,4 +1,4 @@
-//! A Piper device node on wgpu (the native Rust WebGPU implementation), with
+//! A Pipefitter device node on wgpu (the native Rust WebGPU implementation), with
 //! a WGSL compute shader. wgpu runs on Metal, Vulkan, Direct3D 12 and OpenGL,
 //! so this one device node covers several systems.
 //!
@@ -10,7 +10,7 @@
 //! Written against wgpu 31.0.1, pinned in Cargo.toml: `Device::poll`, the
 //! mapping calls and the descriptors have changed shape between versions.
 //!
-//! How wgpu maps onto [`piper::device::Device`]:
+//! How wgpu maps onto [`pipefitter::device::Device`]:
 //!
 //! - **Shared by the device threads:** one `wgpu::Device`, its `Queue` and
 //!   the compute pipeline. They are `Send + Sync` handles, cheap to clone.
@@ -40,7 +40,7 @@
 //! `buffers=direct`, `device=own`. Each is explained where it is read.
 
 use gpu_harness::{Backend, Out, Spec, Unit, pack};
-use piper::device::{Device, Emit, Units};
+use pipefitter::device::{Device, Emit, Units};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -119,7 +119,7 @@ impl Gpu {
             return Err("wgpu: buffers=direct needs MAPPABLE_PRIMARY_BUFFERS, which this adapter does not have".into());
         }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("piper device node"),
+            label: Some("pipefitter device node"),
             required_features: features,
             required_limits: limits,
             ..Default::default()
@@ -127,7 +127,7 @@ impl Gpu {
         .map_err(|error| format!("wgpu: no device: {error}"))?;
 
         // Without a handler wgpu panics on the first refused call, and a
-        // panic in device code fails a Piper run whatever its error policy.
+        // panic in device code fails a Pipefitter run whatever its error policy.
         // The handler runs on the thread that made the call, before the call
         // returns, so the error is there to read straight after.
         let failed = Arc::new(OnceLock::new());
@@ -252,7 +252,7 @@ impl Wgpu {
     }
 
     /// Whether the slot's submission has finished, from the slot alone and
-    /// not from the device's error state: Piper waits for every slot in
+    /// not from the device's error state: Pipefitter waits for every slot in
     /// flight before it drops them, also after another call has failed, and
     /// leaks the slots and the device if that wait does not say "finished".
     fn finished(&self, slot: &Slot) -> Result<bool, String> {

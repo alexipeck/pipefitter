@@ -5,7 +5,7 @@
 //! - The source keeps its schedule (2,000 events/s for 4 s, 10,000 events/s during
 //!   the second second) because it sends with `try_send` into a bounded input:
 //!   when the input is full the event comes straight back and the source drops it.
-//! - `decode` skips the events it cannot decode (`OnError::Skip`); Piper counts them.
+//! - `decode` skips the events it cannot decode (`OnError::Skip`); Pipefitter counts them.
 //! - Flow scaling chooses the worker counts; a monitor thread prints them once a
 //!   second, with each node's queue and where its workers' time went.
 //! - Two ways to stop. `graceful` (the default) lets the queued work finish and
@@ -28,9 +28,9 @@
 //! `abort() to join(): 14.4 ms; join() returned Ok(())` (cancel), and one `ok:` line
 //! per check. A failed check prints `FAILED:` and the program exits with status 1.
 
-use piper::{
-    ErrorCount, NodeContext, NodeTimeSplit, OnError, PipelineGraphBuilder, Piper, PiperConfig,
-    PiperSender, TrySendInputError, inline_node,
+use pipefitter::{
+    ErrorCount, NodeContext, NodeTimeSplit, OnError, PipelineGraphBuilder, Pipefitter, PipefitterConfig,
+    PipefitterSender, TrySendInputError, inline_node,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -77,7 +77,7 @@ fn busy(micros: u64) -> u64 {
 
 /// The source thread; nothing in it waits for the pipeline. Returns how many events
 /// it offered, how many of those it dropped, and its largest lateness.
-fn run_source(sender: PiperSender<Event>, started: Instant) -> (u64, u64, Duration) {
+fn run_source(sender: PipefitterSender<Event>, started: Instant) -> (u64, u64, Duration) {
     let (mut produced, mut dropped, mut max_late) = (0, 0, Duration::ZERO);
     for id in 0..EVENTS {
         // A real source waits on its device. This one spins, because `thread::sleep`
@@ -102,7 +102,7 @@ fn run_source(sender: PiperSender<Event>, started: Instant) -> (u64, u64, Durati
 }
 
 /// The monitor thread: one line per node at each whole second, `reports` times.
-fn monitor(piper: &Piper<Event, (), String>, started: Instant, reports: u64) {
+fn monitor(pipefitter: &Pipefitter<Event, (), String>, started: Instant, reports: u64) {
     println!(" t  node    workers  queued  computing  waiting for input  blocked on output");
     // `time` in the snapshot is cumulative since the pipeline started, so the
     // monitor keeps each node's previous value and subtracts it: the three times
@@ -112,7 +112,7 @@ fn monitor(piper: &Piper<Event, (), String>, started: Instant, reports: u64) {
     for second in 1..=reports {
         thread::sleep(Duration::from_secs(second).saturating_sub(started.elapsed()));
         // A copy of the telemetry, refreshed once per sample interval (10 ms).
-        let snapshot = piper.get_telemetry();
+        let snapshot = pipefitter.get_telemetry();
         for (node, before) in snapshot.nodes.iter().zip(&mut previous) {
             // `time.computing` is wall-clock time inside `process`, not processor
             // time: a stage that sleeps or blocks on I/O there reads as computing.
@@ -192,17 +192,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // and the input fills, instead of the backlog growing here out of sight.
     builder.bounded_link(decoded, DECODED_BOUND);
     let output = builder.add_node(decoded, store);
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output))?;
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output))?;
 
     let started = Instant::now();
-    let sender = piper.sender();
+    let sender = pipefitter.sender();
     let source = thread::spawn(move || run_source(sender, started));
 
-    // The monitor reads telemetry through `&piper`, and `join()` consumes the
+    // The monitor reads telemetry through `&pipefitter`, and `join()` consumes the
     // pipeline, so the monitor is a scoped thread: the scope ends when it has made
     // its last report. (One that runs until told to stop needs a stop flag.)
     thread::scope(|scope| {
-        scope.spawn(|| monitor(&piper, started, if cancel { 2 } else { 4 }));
+        scope.spawn(|| monitor(&pipefitter, started, if cancel { 2 } else { 4 }));
     });
 
     if cancel {
@@ -210,10 +210,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let aborted = Instant::now();
         // `abort()` stops at once: a worker finishes the event it holds, and what
         // is still queued is not processed.
-        piper.abort();
+        pipefitter.abort();
         // After an abort `join()` returns `Ok(())` when no node failed: an abort is
         // not an error, so the caller has to remember that it aborted.
-        let joined = piper.join();
+        let joined = pipefitter.join();
         let took = aborted.elapsed();
         // The source needs no stop flag: its next `try_send` returned `Closed`.
         let (produced, dropped, late) = source.join().unwrap();
@@ -238,23 +238,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // the shutdown (one that did would get its event back in `Closed`).
         let (produced, dropped, late) = source.join().unwrap();
         // `shutdown()` closes the input and lets the queued work finish.
-        piper.shutdown();
+        pipefitter.shutdown();
         // `store` emits nothing, so nothing arrives here: `recv` fails with
         // `Closed` once the pipeline has drained, which is what this waits for.
-        let receiver = piper.receiver();
+        let receiver = pipefitter.receiver();
         while receiver.recv().is_ok() {}
         // One entry per node with an error policy: here only `decode`. Read them
         // now: they are final once the output has closed, and `join()` consumes
         // the pipeline.
-        let counts: Vec<ErrorCount> = piper.error_counts();
+        let counts: Vec<ErrorCount> = pipefitter.error_counts();
         let skipped: u64 = counts.iter().map(|count| count.skipped).sum();
-        piper.join()?;
+        pipefitter.join()?;
         let stored = stored.load(Ordering::Relaxed);
         println!("the source offered {produced} events, at most {late:.1?} late");
         println!("produced {produced} = dropped {dropped} + skipped {skipped} + stored {stored}");
         verdict(&[
             (produced == EVENTS, "the source ran its whole schedule"),
-            // Three independent counts: the source's, Piper's and `store`'s.
+            // Three independent counts: the source's, Pipefitter's and `store`'s.
             (
                 produced == dropped + skipped + stored,
                 "the accounting closes",

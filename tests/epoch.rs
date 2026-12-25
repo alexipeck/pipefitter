@@ -1,8 +1,8 @@
 //! Epoch mode, panics, bounded links, fixed mode and affinity.
 
-use piper::{
-    EpochEvent, IntoNodeSpec, Node, NodeContext, NodeScalePolicy, PipelineGraphBuilder, Piper,
-    PiperConfig, PiperError, PiperWithState, epoch_join, inline_node, node, ordered_node,
+use pipefitter::{
+    EpochEvent, IntoNodeSpec, Node, NodeContext, NodeScalePolicy, PipelineGraphBuilder, Pipefitter,
+    PipefitterConfig, PipefitterError, PipefitterWithState, epoch_join, inline_node, node, ordered_node,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,8 +16,8 @@ enum TestError {
     Test,
 }
 
-fn config() -> PiperConfig {
-    PiperConfig {
+fn config() -> PipefitterConfig {
+    PipefitterConfig {
         sample_interval: Duration::from_millis(1),
         poll_interval: Duration::from_millis(1),
         global_worker_cap: Some(32),
@@ -118,11 +118,11 @@ fn run_fork_join_with(workers: usize, flow_scaling: bool) -> (Vec<u64>, usize) {
     builder.add_node_to(prepared, node("right", Transform).with_scale_policy(scaling(workers)), joined);
     let resequenced = builder.add_node(joined, epoch_join::<f64, TestError>("join"));
     let sums = builder.add_node(resequenced, ordered_node("sum", EpochSum).with_scale_policy(scaling(workers)));
-    let piper = Piper::start(config(), builder.finish(sums)).unwrap();
+    let pipefitter = Pipefitter::start(config(), builder.finish(sums)).unwrap();
     let mut max_threads = 0;
 
-    let mut sender = piper.epoch_sender().unwrap();
-    let mut receiver = piper.epoch_receiver();
+    let mut sender = pipefitter.epoch_sender().unwrap();
+    let mut receiver = pipefitter.epoch_receiver();
     for epoch in 0..EPOCHS {
         for i in 0..ITEMS {
             sender.send(value(epoch, i)).unwrap();
@@ -135,12 +135,12 @@ fn run_fork_join_with(workers: usize, flow_scaling: bool) -> (Vec<u64>, usize) {
         assert_eq!(epoch, expected);
         assert_eq!(items.len(), 1);
         bits.push(items[0].to_bits());
-        let telemetry = piper.get_telemetry();
+        let telemetry = pipefitter.get_telemetry();
         for node in &telemetry.nodes[..3] {
             max_threads = max_threads.max(node.active_threads);
         }
     }
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
     (bits, max_threads)
 }
 
@@ -205,9 +205,9 @@ fn stoppers_release_whole_epochs_in_order_with_several_in_flight() {
     builder.enable_epochs();
     let input = builder.input();
     let output = builder.add_node(input, node("slow", SlowTag).fixed_threads(4));
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
-    let mut receiver = piper.epoch_receiver();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
+    let mut receiver = pipefitter.epoch_receiver();
 
     const PER_EPOCH: u64 = 25;
     let mut max_open = 0;
@@ -216,7 +216,7 @@ fn stoppers_release_whole_epochs_in_order_with_several_in_flight() {
             sender.send(epoch * 1_000 + i).unwrap();
         }
         sender.close_epoch(epoch).unwrap();
-        max_open = max_open.max(piper.open_epochs());
+        max_open = max_open.max(pipefitter.open_epochs());
     }
     assert!(max_open > 1, "several epochs should be in flight, saw {max_open}");
 
@@ -239,7 +239,7 @@ fn stoppers_release_whole_epochs_in_order_with_several_in_flight() {
         assert_eq!(seen, (0..PER_EPOCH).collect::<Vec<_>>(), "all items, in seq order");
     }
     let started = Instant::now();
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
     assert!(started.elapsed() < Duration::from_secs(1));
 }
 
@@ -249,13 +249,13 @@ fn close_out_of_order_is_rejected() {
     builder.enable_epochs();
     let input = builder.input();
     let output = builder.add_node(input, node("slow", SlowTag));
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
-    assert!(piper.epoch_sender().is_err(), "only one epoch sender");
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
+    assert!(pipefitter.epoch_sender().is_err(), "only one epoch sender");
     assert!(sender.close_epoch(3).is_err());
     sender.close_epoch(0).unwrap();
     assert_eq!(sender.current_epoch(), 1);
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
 }
 
 #[test]
@@ -264,17 +264,17 @@ fn untagged_items_still_flow_in_epoch_mode() {
     builder.enable_epochs();
     let input = builder.input();
     let output = builder.add_node(input, node("slow", SlowTag));
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let plain = piper.sender();
-    let receiver = piper.receiver();
-    let mut epochs = piper.epoch_sender().unwrap();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let plain = pipefitter.sender();
+    let receiver = pipefitter.receiver();
+    let mut epochs = pipefitter.epoch_sender().unwrap();
     epochs.send(5).unwrap();
     epochs.close_epoch(0).unwrap();
     plain.send(7).unwrap();
     let mut got = vec![receiver.recv().unwrap().1, receiver.recv().unwrap().1];
     got.sort();
     assert_eq!(got, vec![5, 7], "plain receiver skips the end-of-epoch marker");
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
 }
 
 /// Emits its epoch number at the end of each epoch.
@@ -332,9 +332,9 @@ fn zip_by_epoch_pairs_one_result_from_each_input() {
     let numbers = builder.add_node(input, ordered_node("numbers", EpochNumber).fixed_threads(2));
     let labels = builder.add_node(input, ordered_node("labels", EpochLabel).fixed_threads(2));
     let zipped = builder.add_epoch_zip2(numbers, labels, "zip");
-    let piper = Piper::start(config(), builder.finish(zipped)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
-    let mut receiver = piper.epoch_receiver();
+    let pipefitter = Pipefitter::start(config(), builder.finish(zipped)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
+    let mut receiver = pipefitter.epoch_receiver();
     for epoch in 0..20u64 {
         for i in 0..(epoch as u32 % 4) {
             sender.send(i).unwrap();
@@ -346,7 +346,7 @@ fn zip_by_epoch_pairs_one_result_from_each_input() {
         assert_eq!(epoch, expected);
         assert_eq!(pairs, vec![(expected, format!("e{expected}"))]);
     }
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
 }
 
 #[test]
@@ -357,9 +357,9 @@ fn zip3_pairs_three_inputs() {
     let b = builder.add_node(input, ordered_node("b", EpochLabel));
     let c = builder.add_node(input, ordered_node("c", EpochNumber));
     let zipped = builder.add_epoch_zip3(a, b, c, "zip3");
-    let piper = Piper::start(config(), builder.finish(zipped)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
-    let mut receiver = piper.epoch_receiver();
+    let pipefitter = Pipefitter::start(config(), builder.finish(zipped)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
+    let mut receiver = pipefitter.epoch_receiver();
     for epoch in 0..5u64 {
         sender.send(1).unwrap();
         sender.close_epoch(epoch).unwrap();
@@ -368,7 +368,7 @@ fn zip3_pairs_three_inputs() {
         let (_, triples) = receiver.recv_epoch().unwrap();
         assert_eq!(triples, vec![(expected, format!("e{expected}"), expected)]);
     }
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
 }
 
 #[test]
@@ -403,8 +403,8 @@ fn ordered_node_applies_epochs_and_seqs_in_order() {
         .into_node_spec_fixed(4),
     );
     let recorded = builder.add_node(jittered, ordered_node("record", Record).fixed_threads(4));
-    let piper = PiperWithState::start(config(), builder.finish_with_state::<_, Vec<(u64, u64)>>(recorded)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
+    let pipefitter = PipefitterWithState::start(config(), builder.finish_with_state::<_, Vec<(u64, u64)>>(recorded)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
     for epoch in 0..6u64 {
         for i in 0..40u64 {
             sender.send(i).unwrap();
@@ -412,25 +412,25 @@ fn ordered_node_applies_epochs_and_seqs_in_order() {
         sender.close_epoch(epoch).unwrap();
     }
     let since = Instant::now();
-    while piper.open_epochs() > 0 {
-        assert!(since.elapsed() < Duration::from_secs(30), "{} epochs stay open", piper.open_epochs());
+    while pipefitter.open_epochs() > 0 {
+        assert!(since.elapsed() < Duration::from_secs(30), "{} epochs stay open", pipefitter.open_epochs());
         std::thread::sleep(Duration::from_millis(2));
     }
-    let states = piper.join().unwrap();
+    let states = pipefitter.join().unwrap();
     assert_eq!(states.len(), 1, "an ordered node has one shared state");
     let expected: Vec<(u64, u64)> = (0..6u64).flat_map(|e| (0..40u64).map(move |i| (e, i))).collect();
     assert_eq!(states[0], expected);
 }
 
 trait FixedSpec {
-    fn into_node_spec_fixed(self, n: usize) -> piper::NodeSpec<u64, u64, TestError>;
+    fn into_node_spec_fixed(self, n: usize) -> pipefitter::NodeSpec<u64, u64, TestError>;
 }
 
 impl<T> FixedSpec for T
 where
     T: IntoNodeSpec<TestError, Input = u64, Output = u64>,
 {
-    fn into_node_spec_fixed(self, n: usize) -> piper::NodeSpec<u64, u64, TestError> {
+    fn into_node_spec_fixed(self, n: usize) -> pipefitter::NodeSpec<u64, u64, TestError> {
         self.into_node_spec().fixed_threads(n)
     }
 }
@@ -457,9 +457,9 @@ fn fanout_outputs_get_derived_seqs_and_overflowing_fanout_fails() {
     builder.enable_epochs();
     let input = builder.input();
     let output = builder.add_node(input, node("split", Split).max_outputs_per_item(3).fixed_threads(3));
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
-    let mut receiver = piper.epoch_receiver();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
+    let mut receiver = pipefitter.epoch_receiver();
     for x in 0..5 {
         sender.send(x).unwrap();
     }
@@ -467,20 +467,20 @@ fn fanout_outputs_get_derived_seqs_and_overflowing_fanout_fails() {
     let (_, values) = receiver.recv_epoch().unwrap();
     let expected: Vec<u64> = (0..5).flat_map(|x| (0..3).map(move |k| x * 10 + k)).collect();
     assert_eq!(values, expected);
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
 
     // Without max_outputs_per_item, a 1:3 node is an epoch error.
     let mut builder = PipelineGraphBuilder::<u64, TestError>::new();
     builder.enable_epochs();
     let input = builder.input();
     let output = builder.add_node(input, node("split", Split));
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
     sender.send(1).unwrap();
     let _ = sender.close_epoch(0);
     std::thread::sleep(Duration::from_millis(50));
-    let error = piper.join().expect_err("fanout above the declared maximum must fail");
-    assert!(matches!(error, PiperError::Epoch { .. }), "{error}");
+    let error = pipefitter.join().expect_err("fanout above the declared maximum must fail");
+    assert!(matches!(error, PipefitterError::Epoch { .. }), "{error}");
 }
 
 struct PanicOn(u64);
@@ -511,9 +511,9 @@ fn panic_in_tagged_process_fails_join_within_one_second() {
     let input = builder.input();
     let output = builder.add_node(input, node("panicky", PanicOn(7)).scalable_threads(2, 4));
     let joined = builder.add_node(output, epoch_join::<u64, TestError>("join"));
-    let piper = Piper::start(config(), builder.finish(joined)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
-    let mut receiver = piper.epoch_receiver();
+    let pipefitter = Pipefitter::start(config(), builder.finish(joined)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
+    let mut receiver = pipefitter.epoch_receiver();
     for epoch in 0..3u64 {
         for i in 0..5 {
             sender.send(epoch * 5 + i).unwrap();
@@ -522,10 +522,10 @@ fn panic_in_tagged_process_fails_join_within_one_second() {
     }
     std::thread::sleep(Duration::from_millis(50));
     let started = Instant::now();
-    let error = piper.join().expect_err("panic must fail join");
+    let error = pipefitter.join().expect_err("panic must fail join");
     assert!(started.elapsed() < Duration::from_secs(1), "join took {:?}", started.elapsed());
     match error {
-        PiperError::NodePanicked { node, epoch, message, .. } => {
+        PipefitterError::NodePanicked { node, epoch, message, .. } => {
             assert_eq!(node, "panicky");
             assert_eq!(epoch, Some(1));
             assert!(message.contains("boom on 7"), "{message}");
@@ -536,7 +536,7 @@ fn panic_in_tagged_process_fails_join_within_one_second() {
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
         match receiver.recv_timeout(Duration::from_millis(100)) {
-            Err(piper::RecvOutputError::Closed) => break,
+            Err(pipefitter::RecvOutputError::Closed) => break,
             Ok(_) => {}
             Err(other) => panic!("receiver should close, got {other}"),
         }
@@ -549,16 +549,16 @@ fn panic_in_untagged_pipeline_no_longer_hangs() {
     let mut builder = PipelineGraphBuilder::<u64, TestError>::new();
     let input = builder.input();
     let output = builder.add_node(input, node("panicky", PanicOn(3)));
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let sender = piper.sender();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let sender = pipefitter.sender();
     for i in 0..5 {
         let _ = sender.send(i);
     }
     std::thread::sleep(Duration::from_millis(20));
     let started = Instant::now();
-    let error = piper.join().expect_err("panic must fail join");
+    let error = pipefitter.join().expect_err("panic must fail join");
     assert!(started.elapsed() < Duration::from_secs(1));
-    assert!(matches!(error, PiperError::NodePanicked { epoch: None, .. }), "{error}");
+    assert!(matches!(error, PipefitterError::NodePanicked { epoch: None, .. }), "{error}");
 }
 
 #[test]
@@ -580,25 +580,25 @@ fn panic_in_init_and_in_ordered_release_are_reported() {
     let input = builder.input();
     let output = builder.add_node(input, node("init", PanicInit));
     let started = Instant::now();
-    let result = Piper::start(config(), builder.finish(output)).and_then(|piper| piper.join());
-    assert!(matches!(result, Err(PiperError::NodePanicked { .. })), "{result:?}");
+    let result = Pipefitter::start(config(), builder.finish(output)).and_then(|pipefitter| pipefitter.join());
+    assert!(matches!(result, Err(PipefitterError::NodePanicked { .. })), "{result:?}");
     assert!(started.elapsed() < Duration::from_secs(1));
 
     // A panic inside an ordered node's release (run outside the worker loop).
     let mut builder = PipelineGraphBuilder::<u64, TestError>::new();
     let input = builder.input();
     let output = builder.add_node(input, ordered_node("ordered", PanicOn(2)));
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
     for i in 0..4 {
         sender.send(i).unwrap();
     }
     sender.close_epoch(0).unwrap();
     std::thread::sleep(Duration::from_millis(30));
     let started = Instant::now();
-    let error = piper.join().expect_err("panic must fail join");
+    let error = pipefitter.join().expect_err("panic must fail join");
     assert!(started.elapsed() < Duration::from_secs(1));
-    assert!(matches!(error, PiperError::NodePanicked { epoch: Some(0), .. }), "{error}");
+    assert!(matches!(error, PipefitterError::NodePanicked { epoch: Some(0), .. }), "{error}");
 }
 
 #[test]
@@ -616,10 +616,10 @@ fn a_node_scales_down_while_an_epoch_is_open() {
     builder.enable_epochs();
     let input = builder.input();
     let output = builder.add_node(input, node("idle", SlowTag).with_scale_policy(policy));
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    assert_eq!(piper.get_telemetry().nodes[0].active_threads, 4);
-    let mut sender = piper.epoch_sender().unwrap();
-    let mut receiver = piper.epoch_receiver();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    assert_eq!(pipefitter.get_telemetry().nodes[0].active_threads, 4);
+    let mut sender = pipefitter.epoch_sender().unwrap();
+    let mut receiver = pipefitter.epoch_receiver();
     // Drain the output as it arrives so output growth does not block scaling.
     let drained = std::thread::spawn(move || receiver.recv_epoch());
 
@@ -635,8 +635,8 @@ fn a_node_scales_down_while_an_epoch_is_open() {
             sender.send(i).unwrap();
         }
         i += 1;
-        assert_eq!(piper.open_epochs(), 1);
-        let threads = piper.get_telemetry().nodes[0].active_threads;
+        assert_eq!(pipefitter.open_epochs(), 1);
+        let threads = pipefitter.get_telemetry().nodes[0].active_threads;
         min_threads = min_threads.min(threads);
         assert!(threads >= 1, "node dropped to zero workers with an open epoch");
         std::thread::sleep(Duration::from_millis(2));
@@ -646,7 +646,7 @@ fn a_node_scales_down_while_an_epoch_is_open() {
     let (epoch, items) = drained.join().unwrap().unwrap();
     assert_eq!(epoch, 0);
     assert_eq!(items.len() as u64, i.div_ceil(4));
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
 }
 
 #[test]
@@ -667,27 +667,27 @@ fn bounded_link_applies_backpressure_and_abort_unblocks() {
     let input = builder.input();
     builder.bounded_link(input, 2);
     let output = builder.add_node(input, slow());
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     let started = Instant::now();
     for i in 0..10 {
         sender.send(i).unwrap();
-        assert!(piper.get_telemetry().links[0].len <= 2);
+        assert!(pipefitter.get_telemetry().links[0].len <= 2);
     }
     // 10 items, capacity 2, one in service: at least 7 waits of ~20 ms.
     assert!(started.elapsed() >= Duration::from_millis(120), "{:?}", started.elapsed());
     let got: Vec<u64> = (0..10).map(|_| receiver.recv().unwrap()).collect();
     assert_eq!(got, (0..10).collect::<Vec<_>>());
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
 
     // A sender blocked on a full link wakes on abort.
     let mut builder = PipelineGraphBuilder::<u64, TestError>::new();
     let input = builder.input();
     builder.bounded_link(input, 1);
     let output = builder.add_node(input, slow());
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let sender = piper.sender();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let sender = pipefitter.sender();
     let blocked = std::thread::spawn(move || {
         let mut sent = 0;
         while sender.send(sent).is_ok() {
@@ -696,9 +696,9 @@ fn bounded_link_applies_backpressure_and_abort_unblocks() {
         sent
     });
     std::thread::sleep(Duration::from_millis(50));
-    piper.abort();
+    pipefitter.abort();
     let started = Instant::now();
-    piper.join().expect("an abort that was asked for is not a failure");
+    pipefitter.join().expect("an abort that was asked for is not a failure");
     let sent = blocked.join().unwrap();
     assert!((1..=6).contains(&sent), "{sent} sends went into a link of one");
     assert!(started.elapsed() < Duration::from_secs(1));
@@ -711,8 +711,8 @@ fn bounded_link_capacity_zero_is_rejected() {
     builder.bounded_link(input, 0);
     let output = builder.add_node(input, node("slow", PanicOn(u64::MAX)));
     assert!(matches!(
-        Piper::start(config(), builder.finish(output)),
-        Err(PiperError::InvalidGraph { .. })
+        Pipefitter::start(config(), builder.finish(output)),
+        Err(PipefitterError::InvalidGraph { .. })
     ));
 }
 
@@ -749,20 +749,20 @@ fn fixed_mode_runs_without_scaling_and_shuts_down_promptly() {
         .scalable_threads(3, 8)
         .core_affinity([0]),
     );
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     for i in 0..1_000 {
         sender.send(i).unwrap();
     }
     let mut got: Vec<u64> = (0..1_000).map(|_| receiver.recv().unwrap()).collect();
     got.sort();
     assert_eq!(got, (0..1_000).collect::<Vec<_>>());
-    let telemetry = piper.get_telemetry();
+    let telemetry = pipefitter.get_telemetry();
     assert_eq!(telemetry.parked_threads, 0, "fixed mode keeps no spare workers");
     assert_eq!(telemetry.nodes[0].active_threads, 3);
     let started = Instant::now();
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(processed.load(Ordering::Relaxed), 1_000);
 }
@@ -776,9 +776,9 @@ fn graceful_join_with_epoch_join_does_not_hang() {
     builder.add_node_to(input, node("b", PanicOn(u64::MAX)), a);
     let joined = builder.add_node(a, epoch_join::<u64, TestError>("join"));
     let doubled = builder.add_node(joined, node("c", PanicOn(u64::MAX)));
-    let piper = Piper::start(config(), builder.finish(doubled)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
-    let mut receiver = piper.epoch_receiver();
+    let pipefitter = Pipefitter::start(config(), builder.finish(doubled)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
+    let mut receiver = pipefitter.epoch_receiver();
     for epoch in 0..4u64 {
         for i in 0..10 {
             sender.send(i).unwrap();
@@ -791,11 +791,11 @@ fn graceful_join_with_epoch_join_does_not_hang() {
         assert_eq!(values.len(), 10);
     }
     let started = Instant::now();
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
     assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
     assert!(matches!(
         receiver.recv_timeout(Duration::from_millis(200)),
-        Err(piper::RecvOutputError::Closed)
+        Err(pipefitter::RecvOutputError::Closed)
     ));
 }
 
@@ -806,8 +806,8 @@ fn epoch_mode_rejects_external_nodes() {
     let input = builder.input();
     let (output, _token) = builder.add_external_node::<u64, u64>(input, "ext");
     assert!(matches!(
-        Piper::start(config(), builder.finish(output)),
-        Err(PiperError::InvalidGraph { .. })
+        Pipefitter::start(config(), builder.finish(output)),
+        Err(PipefitterError::InvalidGraph { .. })
     ));
 }
 
@@ -816,9 +816,9 @@ fn epoch_sender_requires_epoch_mode() {
     let mut builder = PipelineGraphBuilder::<u64, TestError>::new();
     let input = builder.input();
     let output = builder.add_node(input, node("plain", PanicOn(u64::MAX)));
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    assert!(piper.epoch_sender().is_err());
-    piper.join().unwrap();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    assert!(pipefitter.epoch_sender().is_err());
+    pipefitter.join().unwrap();
 }
 
 
@@ -840,10 +840,10 @@ fn epoch_join_by_input_orders_by_producer_then_seq() {
     let joined = builder.link::<u64>();
     builder.add_node_to(input, offset("first", 1_000), joined);
     builder.add_node_to(input, offset("second", 2_000), joined);
-    let ordered = builder.add_node(joined, piper::epoch_join_by_input::<u64, TestError>("join"));
-    let piper = Piper::start(config(), builder.finish(ordered)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
-    let mut receiver = piper.epoch_receiver();
+    let ordered = builder.add_node(joined, pipefitter::epoch_join_by_input::<u64, TestError>("join"));
+    let pipefitter = Pipefitter::start(config(), builder.finish(ordered)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
+    let mut receiver = pipefitter.epoch_receiver();
     for epoch in 0..5u64 {
         for i in 0..50 {
             sender.send(i).unwrap();
@@ -859,7 +859,7 @@ fn epoch_join_by_input_orders_by_producer_then_seq() {
         assert!(values[..split].windows(2).all(|w| w[0] < w[1]), "seq order within input 0");
         assert!(values[split..].windows(2).all(|w| w[0] < w[1]), "seq order within input 1");
     }
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
 }
 
 #[test]
@@ -889,9 +889,9 @@ fn commutative_ordered_node_still_applies_epochs_in_order() {
     let input = builder.input();
     let jittered = builder.add_node(input, node("prepare", Transform2).fixed_threads(4));
     let sums = builder.add_node(jittered, ordered_node("sum", Sum).commutative().fixed_threads(4));
-    let piper = Piper::start(config(), builder.finish(sums)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
-    let mut receiver = piper.epoch_receiver();
+    let pipefitter = Pipefitter::start(config(), builder.finish(sums)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
+    let mut receiver = pipefitter.epoch_receiver();
     for epoch in 0..10u64 {
         for i in 0..100 {
             sender.send(epoch * 100 + i).unwrap();
@@ -903,7 +903,7 @@ fn commutative_ordered_node_still_applies_epochs_in_order() {
         let want: u64 = (0..100).map(|i| expected * 100 + i).sum();
         assert_eq!(sums, vec![(expected, want)]);
     }
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
 }
 
 /// u64 pass-through with jitter.
@@ -934,9 +934,9 @@ fn weighted_branch_forwards_tags_and_stoppers() {
     builder.add_node_to(arms.left, node("left", Transform2).fixed_threads(2), joined);
     builder.add_node_to(arms.right, node("right", Transform2).fixed_threads(2), joined);
     let ordered = builder.add_node(joined, epoch_join::<u64, TestError>("join"));
-    let piper = Piper::start(config(), builder.finish(ordered)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
-    let mut receiver = piper.epoch_receiver();
+    let pipefitter = Pipefitter::start(config(), builder.finish(ordered)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
+    let mut receiver = pipefitter.epoch_receiver();
     for epoch in 0..6u64 {
         for i in 0..30 {
             sender.send(epoch * 100 + i).unwrap();
@@ -948,7 +948,7 @@ fn weighted_branch_forwards_tags_and_stoppers() {
         assert_eq!(epoch, expected);
         assert_eq!(values, (0..30).map(|i| expected * 100 + i).collect::<Vec<_>>());
     }
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
 }
 
 #[test]
@@ -957,9 +957,9 @@ fn epoch_window_limits_epochs_in_flight_and_reuses_slots() {
     builder.enable_epochs().epoch_window(2);
     let input = builder.input();
     let output = builder.add_node(input, node("slow", Transform2).fixed_threads(2));
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
-    let mut receiver = piper.epoch_receiver();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
+    let mut receiver = pipefitter.epoch_receiver();
     let drained = std::thread::spawn(move || {
         (0..25u64)
             .map(|_| receiver.recv_epoch().unwrap())
@@ -969,10 +969,10 @@ fn epoch_window_limits_epochs_in_flight_and_reuses_slots() {
     for epoch in 0..25u64 {
         for i in 0..3 {
             sender.send(epoch * 10 + i).unwrap();
-            max_open = max_open.max(piper.open_epochs());
+            max_open = max_open.max(pipefitter.open_epochs());
         }
         sender.close_epoch(epoch).unwrap();
-        max_open = max_open.max(piper.open_epochs());
+        max_open = max_open.max(pipefitter.open_epochs());
     }
     assert!(max_open <= 2, "window of 2, saw {max_open} open");
     let epochs = drained.join().unwrap();
@@ -980,7 +980,7 @@ fn epoch_window_limits_epochs_in_flight_and_reuses_slots() {
         assert_eq!(epoch, expected as u64);
         assert_eq!(values, (0..3).map(|i| expected as u64 * 10 + i).collect::<Vec<_>>());
     }
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
 }
 
 #[test]
@@ -1004,9 +1004,9 @@ fn explicit_seqs_order_the_output() {
     builder.enable_epochs();
     let input = builder.input();
     let output = builder.add_node(input, node("twice", Twice).fixed_threads(3));
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
-    let mut receiver = piper.epoch_receiver();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
+    let mut receiver = pipefitter.epoch_receiver();
     for i in 0..20u64 {
         // Sent in increasing value, numbered in decreasing seq.
         sender.send_with_seq(100 - i, i).unwrap();
@@ -1026,7 +1026,7 @@ fn explicit_seqs_order_the_output() {
     }
     assert_eq!(values, (0..20u64).rev().collect::<Vec<_>>());
     assert_eq!(tags, (81..=100u64).map(|s| s * 2).collect::<Vec<_>>());
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
 }
 
 #[test]
@@ -1035,9 +1035,9 @@ fn panic_while_blocked_in_recv_epoch_closes_the_receiver() {
     builder.enable_epochs();
     let input = builder.input();
     let output = builder.add_node(input, node("panicky", PanicOn(13)).fixed_threads(2));
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
-    let mut receiver = piper.epoch_receiver();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
+    let mut receiver = pipefitter.epoch_receiver();
     for i in 0..10 {
         sender.send(i).unwrap();
     }
@@ -1048,8 +1048,8 @@ fn panic_while_blocked_in_recv_epoch_closes_the_receiver() {
     }
     sender.close_epoch(1).unwrap();
     let started = Instant::now();
-    assert!(matches!(receiver.recv_epoch(), Err(piper::RecvOutputError::Closed)));
+    assert!(matches!(receiver.recv_epoch(), Err(pipefitter::RecvOutputError::Closed)));
     assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
-    let error = piper.join().expect_err("panic must fail join");
-    assert!(matches!(error, PiperError::NodePanicked { epoch: Some(1), .. }), "{error}");
+    let error = pipefitter.join().expect_err("panic must fail join");
+    assert!(matches!(error, PipefitterError::NodePanicked { epoch: Some(1), .. }), "{error}");
 }

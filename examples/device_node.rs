@@ -17,7 +17,7 @@
 //! - `retire`: device 1 returns an error from `submit` after its 200th
 //!   submission. Device 0 takes over its units; every item still arrives once.
 //! - `stuck`: one submission on device 1 never completes. After the 1 s
-//!   `submit_deadline` the run ends with `PiperError::NodeStuck`, in about 2 s.
+//!   `submit_deadline` the run ends with `PipefitterError::NodeStuck`, in about 2 s.
 //! - `tune`: a device on which batches of about 90 units are the fastest. Each
 //!   device's tuner tries smaller targets while it runs and moves from 256 to
 //!   181, 128 and 91, in about 15 s. Prints every change of target and the
@@ -26,8 +26,8 @@
 //! Every mode checks its own result (each item exactly once and correct, or
 //! the expected error) and exits non-zero if the check fails.
 
-use piper::device::{self, Device, DeviceConfig, Emit, OnDeviceError, Sizing, TuneConfig, Units};
-use piper::{IntoNodeSpec, NodeContext, PipelineGraphBuilder, Piper, PiperConfig, PiperError, inline_node};
+use pipefitter::device::{self, Device, DeviceConfig, Emit, OnDeviceError, Sizing, TuneConfig, Units};
+use pipefitter::{IntoNodeSpec, NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig, PipefitterError, inline_node};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -232,7 +232,7 @@ fn run(mode: Mode) -> Result<bool, Box<dyn std::error::Error>> {
     builder.weigh_link(results, |batch| batch.len() as u64 * PAYLOAD_BYTES);
     builder.charge_link(results, &results_budget);
     let output = builder.add_node(results, finish);
-    let mut piper = Piper::start(PiperConfig::default(), builder.finish(output))?;
+    let mut pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output))?;
 
     let mut config = DeviceConfig {
         // A slot that stays the oldest in flight for this long is a device
@@ -265,9 +265,9 @@ fn run(mode: Mode) -> Result<bool, Box<dyn std::error::Error>> {
     let factories = (0..DEVICES)
         .map(|id| move || Ok::<_, String>(Accelerator { mode, id, sent: 0 }))
         .collect::<Vec<_>>();
-    let devices = device::spawn(piper.take_external_node(token), factories, config);
+    let devices = device::spawn(pipefitter.take_external_node(token), factories, config);
 
-    let (sender, receiver) = (piper.sender(), piper.receiver());
+    let (sender, receiver) = (pipefitter.sender(), pipefitter.receiver());
     let started = Instant::now();
     // The output closes when the run is over, also after a failure.
     let collector = std::thread::spawn(move || {
@@ -288,7 +288,7 @@ fn run(mode: Mode) -> Result<bool, Box<dyn std::error::Error>> {
         }
         // Worker counts and the tuner's target are sampled while the
         // pipeline runs: afterwards the telemetry shows no workers.
-        let snapshot = piper.get_telemetry();
+        let snapshot = pipefitter.get_telemetry();
         let workers = |name| snapshot.node(name).map_or(0, |node| node.active_threads);
         most_prepare = most_prepare.max(workers("prepare"));
         most_finish = most_finish.max(workers("finish"));
@@ -301,10 +301,10 @@ fn run(mode: Mode) -> Result<bool, Box<dyn std::error::Error>> {
         }
     }
     // Stops input; everything queued and in flight still finishes.
-    piper.shutdown();
+    pipefitter.shutdown();
     let (seen, seconds) = collector.join().unwrap();
     // `join` waits for the device threads and returns their errors.
-    let joined = piper.join();
+    let joined = pipefitter.join();
     let stats = devices.join();
 
     let arrived = seen.iter().filter(|&&count| count > 0).count();
@@ -352,7 +352,7 @@ fn run(mode: Mode) -> Result<bool, Box<dyn std::error::Error>> {
     }
     let once = seen.iter().all(|&count| count == 1);
     Ok(match mode {
-        Mode::Stuck => matches!(joined, Err(PiperError::NodeStuck { .. })),
+        Mode::Stuck => matches!(joined, Err(PipefitterError::NodeStuck { .. })),
         Mode::Retire => joined.is_ok() && once && stats[1].failed && stats[1].handed_back > 0,
         Mode::Base | Mode::Tune => joined.is_ok() && once,
     })

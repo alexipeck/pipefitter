@@ -8,9 +8,9 @@
 
 mod support;
 
-use piper::device::{self, Device, DeviceConfig, DeviceStats, Emit, OnDeviceError, Units};
-use piper::{
-    BufferLease, IntoNodeSpec, NodeContext, PipelineGraphBuilder, Piper, PiperConfig, PiperError,
+use pipefitter::device::{self, Device, DeviceConfig, DeviceStats, Emit, OnDeviceError, Units};
+use pipefitter::{
+    BufferLease, IntoNodeSpec, NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig, PipefitterError,
     RecvOutputError, SingleThreadWeightedBranchConfig, inline_node,
 };
 use std::collections::HashSet;
@@ -358,7 +358,7 @@ fn boxed(f: Fake) -> Factory {
 }
 
 struct Run {
-    piper: Piper<u64, u64, String>,
+    pipefitter: Pipefitter<u64, u64, String>,
     handle: device::DeviceNodeHandle,
 }
 
@@ -374,31 +374,31 @@ fn start(shape: Shape, factories: Vec<Factory>, config: DeviceConfig) -> Run {
         Shape::BeforeNode => builder.add_node(device_out, relay()),
         _ => device_out,
     };
-    let mut piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    let node = piper.take_external_node(token);
+    let mut pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    let node = pipefitter.take_external_node(token);
     let handle = device::spawn(node, factories, config);
-    Run { piper, handle }
+    Run { pipefitter, handle }
 }
 
 struct Outcome {
     got: Vec<u64>,
-    joined: Result<(), PiperError<String>>,
+    joined: Result<(), PipefitterError<String>>,
     stats: Vec<DeviceStats>,
 }
 
 /// Feeds `n` items, calls `shutdown` (then `after_shutdown`), reads the
 /// output until it closes, then joins.
 fn run(run: Run, n: u64, after_shutdown: impl FnOnce()) -> Outcome {
-    let Run { piper, handle } = run;
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+    let Run { pipefitter, handle } = run;
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     for x in 0..n {
         if sender.send(x).is_err() {
             break;
         }
     }
     drop(sender);
-    piper.shutdown();
+    pipefitter.shutdown();
     after_shutdown();
     let started = Instant::now();
     let mut got = Vec::new();
@@ -410,7 +410,7 @@ fn run(run: Run, n: u64, after_shutdown: impl FnOnce()) -> Outcome {
         }
     }
     assert!(started.elapsed() < Duration::from_secs(15), "drain took {:?}", started.elapsed());
-    let joined = piper.join();
+    let joined = pipefitter.join();
     let stats = handle.join();
     Outcome { got, joined, stats }
 }
@@ -482,7 +482,7 @@ fn linger_fills_batches_from_a_trickling_source() {
     (0..20).for_each(|_| source.sleep(step));
     let linger = Duration::from_secs_f64(25.0 * source.mean_secs()).max(Duration::from_millis(5));
     let mean_batch = |linger: Duration| {
-        let Run { piper, handle } = start(
+        let Run { pipefitter, handle } = start(
             Shape::Alone,
             vec![boxed(Fake::new(2, 64, Duration::from_micros(100)))],
             DeviceConfig {
@@ -490,19 +490,19 @@ fn linger_fills_batches_from_a_trickling_source() {
                 ..DeviceConfig::default()
             },
         );
-        let sender = piper.sender();
-        let receiver = piper.receiver();
+        let sender = pipefitter.sender();
+        let receiver = pipefitter.receiver();
         for x in 0..500u64 {
             sender.send(x).unwrap();
             source.sleep(step);
         }
         drop(sender);
-        piper.shutdown();
+        pipefitter.shutdown();
         let mut got = Vec::new();
         while let Ok(x) = receiver.recv() {
             got.push(x);
         }
-        piper.join().unwrap();
+        pipefitter.join().unwrap();
         let stats = handle.join();
         assert_eq!(got.len(), 500);
         stats[0].submitted as f64 / stats[0].submissions as f64
@@ -527,7 +527,7 @@ fn a_panic_fails_the_run_in_every_shape() {
         let outcome = run(start(shape, vec![boxed(fake)], DeviceConfig::default()), 2_000, || {});
         check(&outcome, 2_000);
         match &outcome.joined {
-            Err(PiperError::NodePanicked { node, message, .. }) => {
+            Err(PipefitterError::NodePanicked { node, message, .. }) => {
                 assert_eq!(node, "fake-gpu");
                 assert!(message.contains("collect 5 panicked"), "{message}");
             }
@@ -548,7 +548,7 @@ fn a_panic_fails_the_run_in_every_shape() {
         });
         check(&outcome, 2_000);
         assert!(
-            matches!(outcome.joined, Err(PiperError::NodePanicked { .. })),
+            matches!(outcome.joined, Err(PipefitterError::NodePanicked { .. })),
             "{shape:?}: {:?}",
             outcome.joined
         );
@@ -569,7 +569,7 @@ fn a_late_error_is_reported_in_every_shape() {
         });
         check(&outcome, 500);
         match &outcome.joined {
-            Err(PiperError::ExternalNode { node, error }) => {
+            Err(PipefitterError::ExternalNode { node, error }) => {
                 assert_eq!(node, "fake-gpu");
                 assert!(error.contains("failed"), "{error}");
             }
@@ -648,7 +648,7 @@ fn a_panic_fails_the_run_even_under_retire() {
         let outcome = run(start(shape, vec![boxed(a), late(), late()], retire()), 5_000, || {});
         check(&outcome, 5_000);
         assert!(
-            matches!(outcome.joined, Err(PiperError::NodePanicked { .. })),
+            matches!(outcome.joined, Err(PipefitterError::NodePanicked { .. })),
             "{shape:?}: {:?}",
             outcome.joined
         );
@@ -706,7 +706,7 @@ fn retire_with_a_device_that_cannot_start() {
     let outcome = run(start(Shape::AfterNode, factories, retire()), 3_000, || {});
     check(&outcome, 3_000);
     match &outcome.joined {
-        Err(PiperError::NodePanicked { message, .. }) => {
+        Err(PipefitterError::NodePanicked { message, .. }) => {
             assert!(message.contains("driver missing"), "{message}")
         }
         other => panic!("expected a panic failure, got {other:?}"),
@@ -726,7 +726,7 @@ fn one_bad_item_retires_at_most_one_device_then_fails_the_run() {
         let outcome = run(start(shape, factories, retire()), 2_000, || {});
         check(&outcome, 2_000);
         match &outcome.joined {
-            Err(PiperError::ExternalNode { error, .. }) => assert!(error.contains("poison")),
+            Err(PipefitterError::ExternalNode { error, .. }) => assert!(error.contains("poison")),
             other => panic!("{shape:?}: expected the poison error, got {other:?}"),
         }
         let failed = outcome.stats.iter().filter(|s| s.failed).count();
@@ -743,18 +743,18 @@ fn fail_is_the_default_and_spawn_with_names_the_device() {
     let mut builder = PipelineGraphBuilder::<u64, String>::new();
     let input = builder.input();
     let (output, token) = builder.add_external_node::<u64, u64>(input, "fake-gpu");
-    let mut piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
+    let mut pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
     let factories = vec![boxed(Fake::new(2, 16, Duration::from_micros(100))), boxed(bad)];
     let handle = device::spawn_with(
-        piper.take_external_node(token),
+        pipefitter.take_external_node(token),
         factories,
         DeviceConfig::default(),
         |index, error| format!("gpu {index}: {error}"),
     );
-    let outcome = run(Run { piper, handle }, 5_000, || {});
+    let outcome = run(Run { pipefitter, handle }, 5_000, || {});
     check(&outcome, 5_000);
     match outcome.joined {
-        Err(PiperError::ExternalNode { node, error }) => {
+        Err(PipefitterError::ExternalNode { node, error }) => {
             assert_eq!(node, "fake-gpu");
             assert_eq!(error, "gpu 1: submit 3 failed");
         }
@@ -788,7 +788,7 @@ fn abort_with_a_stuck_device_ends_and_leaks_its_slots() {
             ..Faults::default()
         });
         let busy = Arc::clone(&fake.dropped_busy);
-        let Run { piper, handle } = start(
+        let Run { pipefitter, handle } = start(
             shape,
             vec![boxed(fake)],
             DeviceConfig {
@@ -796,14 +796,14 @@ fn abort_with_a_stuck_device_ends_and_leaks_its_slots() {
                 ..DeviceConfig::default()
             },
         );
-        let sender = piper.sender();
+        let sender = pipefitter.sender();
         for x in 0..1_000 {
             sender.send(x).unwrap();
         }
         std::thread::sleep(Duration::from_millis(50));
         let started = Instant::now();
-        piper.abort();
-        let _ = piper.join();
+        pipefitter.abort();
+        let _ = pipefitter.join();
         let stats = handle.join();
         assert!(started.elapsed() < Duration::from_secs(2), "{shape:?}: abort took {:?}", started.elapsed());
         assert_eq!(stats[0].leaked_slots, 4, "{shape:?}");
@@ -819,15 +819,15 @@ fn a_fast_slot_is_refilled_while_a_slow_one_runs() {
             slow_at: Some((1, Duration::from_millis(400))),
             ..Faults::default()
         });
-        let Run { piper, handle } = start(Shape::Alone, vec![boxed(fake)], DeviceConfig::default());
-        let sender = piper.sender();
+        let Run { pipefitter, handle } = start(Shape::Alone, vec![boxed(fake)], DeviceConfig::default());
+        let sender = pipefitter.sender();
         for x in 0..4_000 {
             sender.send(x).unwrap();
         }
         std::thread::sleep(Duration::from_millis(300));
         let submissions = handle.stats()[0].submissions;
-        piper.abort();
-        let _ = piper.join();
+        pipefitter.abort();
+        let _ = pipefitter.join();
         handle.join();
         // A look every 20 ms makes about 15.
         support::expect(submissions > 60, || format!("{submissions} submissions in 300 ms"))
@@ -847,7 +847,7 @@ fn a_failed_device_may_be_given_for_ever_to_settle() {
             ..DeviceConfig::default()
         };
         let outcome = run(start(shape, vec![boxed(fake)], config), 200, || {});
-        assert!(matches!(outcome.joined, Err(PiperError::ExternalNode { .. })), "{shape:?}: {:?}", outcome.joined);
+        assert!(matches!(outcome.joined, Err(PipefitterError::ExternalNode { .. })), "{shape:?}: {:?}", outcome.joined);
         assert_eq!(outcome.stats[0].leaked_slots, 0, "{shape:?}");
         assert_eq!(busy.load(Ordering::SeqCst), 0, "{shape:?}: a busy slot was dropped");
     }
@@ -899,25 +899,25 @@ fn reusable_outputs_through_emit_acquire() {
         .add_external_node_with_reusable_output::<u64, BufferLease<Vec<u64>>, _, _>(input, "batched", || {
             Vec::with_capacity(50)
         });
-    let mut piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
+    let mut pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
     let handle = device::spawn(
-        piper.take_external_node(token),
+        pipefitter.take_external_node(token),
         vec![|| Ok::<_, String>(Batched)],
         DeviceConfig::default(),
     );
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     for x in 0..5_000 {
         sender.send(x).unwrap();
     }
     drop(sender);
-    piper.shutdown();
+    pipefitter.shutdown();
     let mut got = Vec::new();
     while let Ok(lease) = receiver.recv() {
         assert!(!lease.is_empty() && lease.len() <= 50);
         got.extend_from_slice(&lease);
     }
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
     handle.join();
     got.sort_unstable();
     assert_eq!(got, (0..5_000u64).map(|x| x * 3 + 1).collect::<Vec<_>>());
@@ -951,13 +951,13 @@ fn beside_cpu_workers_on_a_weighted_branch() {
     .scalable_threads(1, 2);
     builder.add_node_to(branch.left, cpu, merged);
     let token = builder.add_external_node_to::<u64, u64>(branch.right, "gpu", merged);
-    let mut piper = Piper::start(PiperConfig::default(), builder.finish(merged)).unwrap();
+    let mut pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(merged)).unwrap();
     let handle = device::spawn(
-        piper.take_external_node(token),
+        pipefitter.take_external_node(token),
         vec![boxed(Fake::new(4, 128, Duration::from_micros(300)))],
         DeviceConfig::default(),
     );
-    let outcome = run(Run { piper, handle }, n, || {});
+    let outcome = run(Run { pipefitter, handle }, n, || {});
     assert!(outcome.joined.is_ok(), "{:?}", outcome.joined);
     check(&outcome, n);
     let device = outcome.stats[0].completed;
@@ -1079,9 +1079,9 @@ fn a_panic_anywhere_waits_for_the_busy_slots_and_says_what_it_was() {
             let mut builder = PipelineGraphBuilder::<u64, String>::new();
             let input = builder.input();
             let (output, token) = builder.add_external_node::<u64, u64>(input, "fake-gpu");
-            let mut piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
+            let mut pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
             let handle = device::spawn_with(
-                piper.take_external_node(token),
+                pipefitter.take_external_node(token),
                 vec![move || Ok(RudeDevice(rude, fake))],
                 DeviceConfig { on_error, ..DeviceConfig::default() },
                 move |_, error| {
@@ -1089,10 +1089,10 @@ fn a_panic_anywhere_waits_for_the_busy_slots_and_says_what_it_was() {
                     format!("{error:?}")
                 },
             );
-            let outcome = run(Run { piper, handle }, 40, || {});
+            let outcome = run(Run { pipefitter, handle }, 40, || {});
             let wanted = format!("rude {rude:?}");
             assert!(
-                matches!(&outcome.joined, Err(PiperError::NodePanicked { message, .. }) if message.contains(&wanted)),
+                matches!(&outcome.joined, Err(PipefitterError::NodePanicked { message, .. }) if message.contains(&wanted)),
                 "{rude:?} {on_error:?}: {:?}",
                 outcome.joined
             );
@@ -1154,16 +1154,16 @@ fn units_that_all_panic_when_dropped_fail_the_run_and_not_the_process() {
     let mut builder = PipelineGraphBuilder::<Vec<RudeUnit>, String>::new();
     let input = builder.input();
     let (output, token) = builder.add_external_node::<Vec<RudeUnit>, u64>(input, "fake-gpu");
-    let mut piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
+    let mut pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
     let device = RudeUnitDevice(Arc::clone(&rude));
     let handle = device::spawn(
-        piper.take_external_node(token),
+        pipefitter.take_external_node(token),
         vec![move || Ok(device)],
         DeviceConfig::default(),
     );
     let units = (0..32).map(|_| RudeUnit(Arc::clone(&rude))).collect();
-    assert!(piper.sender().send(units).is_ok());
-    let joined = piper.join();
+    assert!(pipefitter.sender().send(units).is_ok());
+    let joined = pipefitter.join();
     assert!(joined.is_err(), "{joined:?}");
     let stats = &handle.join()[0];
     assert!(stats.failed && stats.error.is_some(), "{stats:?}");
@@ -1182,30 +1182,30 @@ fn lease_boxed(f: Fake<Vec<u64>>) -> LeaseFactory {
 fn start_leases(
     factories: Vec<LeaseFactory>,
     config: DeviceConfig,
-) -> (Piper<Vec<u64>, u64, String>, device::DeviceNodeHandle) {
+) -> (Pipefitter<Vec<u64>, u64, String>, device::DeviceNodeHandle) {
     let mut builder = PipelineGraphBuilder::<Vec<u64>, String>::new();
     let input = builder.input();
     let (output, token) = builder.add_external_node::<Vec<u64>, u64>(input, "fake-gpu");
-    let mut piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    let node = piper.take_external_node(token);
+    let mut pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    let node = pipefitter.take_external_node(token);
     let handle = device::spawn(node, factories, config);
-    (piper, handle)
+    (pipefitter, handle)
 }
 
 /// Sends `leases`, shuts down, reads until closed, joins.
 fn run_leases(
-    (piper, handle): (Piper<Vec<u64>, u64, String>, device::DeviceNodeHandle),
+    (pipefitter, handle): (Pipefitter<Vec<u64>, u64, String>, device::DeviceNodeHandle),
     leases: Vec<Vec<u64>>,
 ) -> Outcome {
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     for lease in leases {
         if sender.send(lease).is_err() {
             break;
         }
     }
     drop(sender);
-    piper.shutdown();
+    pipefitter.shutdown();
     let mut got = Vec::new();
     loop {
         match receiver.recv_timeout(Duration::from_secs(20)) {
@@ -1214,7 +1214,7 @@ fn run_leases(
             Err(e) => panic!("output did not close ({e}) after {} units", got.len()),
         }
     }
-    let joined = piper.join();
+    let joined = pipefitter.join();
     let stats = handle.join();
     Outcome { got, joined, stats }
 }
@@ -1253,12 +1253,12 @@ fn units_pack_across_inputs_to_capacity() {
 fn a_free_slot_is_not_held_to_fill() {
     // One small input with the default linger goes out at once, well before
     // shutdown.
-    let (piper, handle) = start_leases(
+    let (pipefitter, handle) = start_leases(
         vec![lease_boxed(Fake::new(2, 512, Duration::from_micros(100)))],
         DeviceConfig::default(),
     );
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     let started = Instant::now();
     sender.send((0..10).collect()).unwrap();
     for _ in 0..10 {
@@ -1266,9 +1266,9 @@ fn a_free_slot_is_not_held_to_fill() {
     }
     assert!(started.elapsed() < Duration::from_millis(500));
     drop(sender);
-    piper.shutdown();
+    pipefitter.shutdown();
     while receiver.recv().is_ok() {}
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
     let s = &handle.join()[0];
     assert_eq!((s.submissions, s.fill[0]), (1, 1));
 }
@@ -1344,8 +1344,8 @@ fn only_the_failing_batch_counts_against_max_failures() {
         let a = failing_on(0, &gates[0]);
         let b = failing_on(15, &gates[1]);
         let c = Fake::new(4, 4, Duration::from_micros(100)).opened_by(&gates[2]);
-        let Run { piper, handle } = start(Shape::Alone, vec![boxed(a), boxed(b), boxed(c)], retire());
-        let sender = piper.sender();
+        let Run { pipefitter, handle } = start(Shape::Alone, vec![boxed(a), boxed(b), boxed(c)], retire());
+        let sender = pipefitter.sender();
         for x in 0..400 {
             sender.send(x).unwrap();
         }
@@ -1359,7 +1359,7 @@ fn only_the_failing_batch_counts_against_max_failures() {
             });
             gates[failed + 1].store(true, Ordering::SeqCst);
         }
-        let outcome = run(Run { piper, handle }, 0, || {});
+        let outcome = run(Run { pipefitter, handle }, 0, || {});
         assert!(outcome.joined.is_ok(), "{:?}", outcome.joined);
         assert_eq!(outcome.got.len(), 400);
         assert!(outcome.stats[0].handed_back >= 16 && outcome.stats[1].handed_back > 0, "{:?}", outcome.stats);
@@ -1382,9 +1382,9 @@ fn units_are_handed_on_before_a_stuck_slot_is_settled() {
         settle_timeout: Duration::from_secs(2),
         ..retire()
     };
-    let Run { piper, handle } = start(Shape::Alone, vec![boxed(a), b], config);
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+    let Run { pipefitter, handle } = start(Shape::Alone, vec![boxed(a), b], config);
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     let started = Instant::now();
     for x in 0..200 {
         sender.send(x).unwrap();
@@ -1395,8 +1395,8 @@ fn units_are_handed_on_before_a_stuck_slot_is_settled() {
     }
     assert!(started.elapsed() < Duration::from_secs(1), "took {:?}", started.elapsed());
     drop(sender);
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
     let stats = handle.join();
     assert_eq!(stats[0].leaked_slots, 1);
     assert!(stats[0].leaked_device);
@@ -1419,7 +1419,7 @@ fn submit_deadline_ends_a_stuck_device_after_shutdown() {
     let outcome = run(start(Shape::Alone, vec![boxed(fake)], config.clone()), 100, || {});
     assert!(started.elapsed() < Duration::from_secs(2));
     match &outcome.joined {
-        Err(PiperError::NodeStuck { node, message }) => {
+        Err(PipefitterError::NodeStuck { node, message }) => {
             assert_eq!(node, "fake-gpu");
             assert!(message.contains("submit_deadline"), "{message}")
         }
@@ -1476,7 +1476,7 @@ fn a_unit_that_hangs_every_device_fails_the_run_after_max_failures() {
     let outcome = run(start(Shape::Alone, factories, config), 1_000, || {});
     assert!(started.elapsed() < Duration::from_secs(3));
     check(&outcome, 1_000);
-    assert!(matches!(outcome.joined, Err(PiperError::NodeStuck { .. })), "{:?}", outcome.joined);
+    assert!(matches!(outcome.joined, Err(PipefitterError::NodeStuck { .. })), "{:?}", outcome.joined);
     assert_eq!(outcome.stats.iter().filter(|s| s.failed).count(), 2);
 }
 
@@ -1530,23 +1530,23 @@ type CountedFactory = Box<dyn FnOnce() -> Result<Fake<Counted>, String> + Send>;
 fn start_counted(
     factories: Vec<CountedFactory>,
     config: DeviceConfig,
-) -> (Piper<Counted, u64, String>, device::DeviceNodeHandle) {
+) -> (Pipefitter<Counted, u64, String>, device::DeviceNodeHandle) {
     let mut builder = PipelineGraphBuilder::<Counted, String>::new();
     let input = builder.input();
     let (output, token) = builder.add_external_node::<Counted, u64>(input, "fake-gpu");
-    let mut piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    let node = piper.take_external_node(token);
+    let mut pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    let node = pipefitter.take_external_node(token);
     let handle = device::spawn(node, factories, config);
-    (piper, handle)
+    (pipefitter, handle)
 }
 
 #[test]
 fn an_input_is_recycled_once_unpacked_while_its_units_are_in_flight() {
     let alive = Arc::new(AtomicUsize::new(0));
     let fake: Fake<Counted> = Fake::new(2, 64, Duration::from_millis(300));
-    let (piper, handle) = start_counted(vec![Box::new(move || Ok(fake))], DeviceConfig::default());
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+    let (pipefitter, handle) = start_counted(vec![Box::new(move || Ok(fake))], DeviceConfig::default());
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     for lease in leases(100, 50) {
         alive.fetch_add(1, Ordering::SeqCst);
         sender.send(Counted { units: lease, alive: Arc::clone(&alive) }).unwrap();
@@ -1555,12 +1555,12 @@ fn an_input_is_recycled_once_unpacked_while_its_units_are_in_flight() {
     assert_eq!(alive.load(Ordering::SeqCst), 0, "inputs held after unpack");
     assert!(handle.stats()[0].in_flight > 0, "units should still be in flight");
     drop(sender);
-    piper.shutdown();
+    pipefitter.shutdown();
     let mut got = 0;
     while receiver.recv().is_ok() {
         got += 1;
     }
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
     handle.join();
     assert_eq!(got, 100);
 }
@@ -1574,9 +1574,9 @@ fn a_panic_in_unpack_fails_the_run_even_under_retire() {
             Box::new(move || Ok(fake)) as CountedFactory
         })
         .collect();
-    let (piper, handle) = start_counted(factories, retire());
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+    let (pipefitter, handle) = start_counted(factories, retire());
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     for lease in leases(10_000, 100) {
         alive.fetch_add(1, Ordering::SeqCst);
         if sender.send(Counted { units: lease, alive: Arc::clone(&alive) }).is_err() {
@@ -1584,10 +1584,10 @@ fn a_panic_in_unpack_fails_the_run_even_under_retire() {
         }
     }
     drop(sender);
-    piper.shutdown();
+    pipefitter.shutdown();
     while receiver.recv().is_ok() {}
-    match piper.join() {
-        Err(PiperError::NodePanicked { message, .. }) => assert!(message.contains("bomb"), "{message}"),
+    match pipefitter.join() {
+        Err(PipefitterError::NodePanicked { message, .. }) => assert!(message.contains("bomb"), "{message}"),
         other => panic!("expected the unpack panic, got {other:?}"),
     }
     let stats = handle.join();
@@ -1620,18 +1620,18 @@ fn measure_staging() {
         );
         builder.bounded_link(made, depth);
         let (output, token) = builder.add_external_node::<Vec<u64>, u64>(made, "fake-gpu");
-        let mut piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
+        let mut pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
         let factories: Vec<LeaseFactory> = devices
             .into_iter()
             .map(|(slots, latency)| lease_boxed(Fake::new(slots, 256, latency).serial()))
             .collect();
         let handle = device::spawn(
-            piper.take_external_node(token),
+            pipefitter.take_external_node(token),
             factories,
             DeviceConfig { stage: Some(stage), ..DeviceConfig::default() },
         );
         let started = Instant::now();
-        let outcome = run_leases((piper, handle), leases(200_000, 64));
+        let outcome = run_leases((pipefitter, handle), leases(200_000, 64));
         assert!(outcome.joined.is_ok());
         check(&outcome, 200_000);
         (started.elapsed(), outcome.stats)
@@ -1701,13 +1701,13 @@ fn staging_fills_batches_behind_a_shallow_link() {
         );
         builder.bounded_link(made, 1);
         let (output, token) = builder.add_external_node::<Vec<u64>, u64>(made, "fake-gpu");
-        let mut piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
+        let mut pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
         let handle = device::spawn(
-            piper.take_external_node(token),
+            pipefitter.take_external_node(token),
             vec![lease_boxed(Fake::new(1, 256, Duration::from_millis(5)).serial())],
             DeviceConfig { stage, ..DeviceConfig::default() },
         );
-        let outcome = run_leases((piper, handle), leases(50_000, 64));
+        let outcome = run_leases((pipefitter, handle), leases(50_000, 64));
         assert!(outcome.joined.is_ok(), "{:?}", outcome.joined);
         check(&outcome, 50_000);
         let s = &outcome.stats[0];
@@ -1734,12 +1734,12 @@ fn linger_counts_from_when_units_were_staged() {
     const LINGER: Duration = Duration::from_millis(150);
     let fake = Fake::new(1, 1_000, Duration::from_millis(300));
     let log = Arc::clone(&fake.log);
-    let (piper, handle) = start_leases(
+    let (pipefitter, handle) = start_leases(
         vec![lease_boxed(fake)],
         DeviceConfig { linger: LINGER, ..DeviceConfig::default() },
     );
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     sender.send(vec![0]).unwrap();
     wait_until("the first batch is submitted", || log.lock().unwrap().len() == 1);
     sender.send(vec![1]).unwrap();
@@ -1749,9 +1749,9 @@ fn linger_counts_from_when_units_were_staged() {
     let waited = b.submitted.duration_since(a.collected.unwrap());
     assert!(waited < LINGER / 2, "B went out {waited:?} after the slot was free");
     drop(sender);
-    piper.shutdown();
+    pipefitter.shutdown();
     while receiver.recv().is_ok() {}
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
     handle.join();
 }
 
@@ -1770,25 +1770,25 @@ fn the_deadline_is_judged_after_polling_with_a_backed_up_output() {
     let input = builder.input();
     let (output, token) = builder.add_external_node::<u64, u64>(input, "fake-gpu");
     builder.bounded_link(output, 1);
-    let mut piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
+    let mut pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
     let handle = device::spawn(
-        piper.take_external_node(token),
+        pipefitter.take_external_node(token),
         vec![boxed(fake)],
         DeviceConfig { submit_deadline: Some(Duration::from_millis(150)), ..DeviceConfig::default() },
     );
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     for x in 0..24 {
         sender.send(x).unwrap();
     }
     drop(sender);
-    piper.shutdown();
+    pipefitter.shutdown();
     let mut got = Vec::new();
     while let Ok(x) = receiver.recv_timeout(Duration::from_secs(5)) {
         got.push(x);
         std::thread::sleep(Duration::from_millis(100));
     }
-    let joined = piper.join();
+    let joined = pipefitter.join();
     handle.join();
     assert!(joined.is_ok(), "{joined:?}");
     assert_eq!(got.len(), 24);
@@ -1803,17 +1803,17 @@ fn split_inputs_with_a_node_after_the_device() {
         let input = builder.input();
         let (device_out, token) = builder.add_external_node::<Vec<u64>, u64>(input, "fake-gpu");
         let output = builder.add_node(device_out, relay());
-        let mut piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
+        let mut pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
         let bad = Fake::new(2, 512, Duration::from_millis(1)).with(Faults {
             fail_collect_at: Some(3),
             ..Faults::default()
         });
         let handle = device::spawn(
-            piper.take_external_node(token),
+            pipefitter.take_external_node(token),
             vec![lease_boxed(bad), lease_boxed(Fake::new(2, 512, Duration::from_millis(1)))],
             retire(),
         );
-        let outcome = run_leases((piper, handle), leases(30_000, 300));
+        let outcome = run_leases((pipefitter, handle), leases(30_000, 300));
         assert!(outcome.joined.is_ok(), "{:?}", outcome.joined);
         check(&outcome, 30_000);
     }
@@ -1846,24 +1846,24 @@ fn long_work_behind_a_full_budget(factory: Factory) {
     builder.weigh_link(made, |_: &u64| 1);
     builder.charge_link(made, &budget);
     let (output, token) = builder.add_external_node::<u64, u64>(made, "fake-gpu");
-    let mut piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
+    let mut pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
     let handle = device::spawn(
-        piper.take_external_node(token),
+        pipefitter.take_external_node(token),
         vec![factory],
         DeviceConfig::default(),
     );
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     for x in 0..6 {
         sender.send(x).unwrap();
     }
     drop(sender);
-    piper.shutdown();
+    pipefitter.shutdown();
     let mut got = Vec::new();
     while let Ok(x) = receiver.recv_timeout(Duration::from_secs(5)) {
         got.push(x);
     }
-    let joined = piper.join();
+    let joined = pipefitter.join();
     handle.join();
     assert!(joined.is_ok(), "{joined:?}");
     assert_eq!(got.len(), 6);
@@ -1883,13 +1883,13 @@ fn a_real_deadlock_behind_a_blocked_send_is_still_reported() {
         let (output, token) = builder.add_external_node::<u64, u64>(input, "fake-gpu");
         builder.weigh_link(output, |_: &u64| 1);
         builder.charge_link(output, &budget);
-        let mut piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
+        let mut pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
         let handle = device::spawn(
-            piper.take_external_node(token),
+            pipefitter.take_external_node(token),
             vec![boxed(fake)],
             DeviceConfig::default(),
         );
-        let sender = piper.sender();
+        let sender = pipefitter.sender();
         for x in 0..12 {
             if sender.send(x).is_err() {
                 break;
@@ -1897,10 +1897,10 @@ fn a_real_deadlock_behind_a_blocked_send_is_still_reported() {
         }
         drop(sender);
         let started = Instant::now();
-        let joined = piper.join();
+        let joined = pipefitter.join();
         handle.join();
         assert!(
-            matches!(joined, Err(PiperError::BudgetDeadlock { .. })),
+            matches!(joined, Err(PipefitterError::BudgetDeadlock { .. })),
             "slots {slots}: {joined:?}"
         );
         assert!(started.elapsed() < Duration::from_secs(10));
@@ -1995,23 +1995,23 @@ fn run_weighted(
     let mut builder = PipelineGraphBuilder::<Vec<u64>, String>::new();
     let input = builder.input();
     let (output, token) = builder.add_external_node::<Vec<u64>, u64>(input, "fake-gpu");
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    let mut piper = piper;
-    let handle = device::spawn(piper.take_external_node(token), factories, config);
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    let mut pipefitter = pipefitter;
+    let handle = device::spawn(pipefitter.take_external_node(token), factories, config);
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     for x in inputs {
         if sender.send(x).is_err() {
             break;
         }
     }
     drop(sender);
-    piper.shutdown();
+    pipefitter.shutdown();
     let mut got = Vec::new();
     while let Ok(x) = receiver.recv_timeout(Duration::from_secs(10)) {
         got.push(x);
     }
-    let joined = piper.join();
+    let joined = pipefitter.join();
     let stats = handle.join();
     Outcome { got, joined, stats }
 }
@@ -2078,7 +2078,7 @@ fn a_unit_that_cannot_fit_fails_the_run() {
         let inputs = (0..50).chain([bad]).chain(50..100);
         let outcome = run_weighted(factories, retire(), inputs);
         match &outcome.joined {
-            Err(PiperError::NodePanicked { message, .. }) => {
+            Err(PipefitterError::NodePanicked { message, .. }) => {
                 assert!(message.contains("weight"), "{message}")
             }
             other => panic!("bad unit {bad}: expected a failure, got {other:?}"),
@@ -2100,7 +2100,7 @@ fn a_unit_too_heavy_for_a_slow_starting_device_always_fails() {
         });
         let outcome = run_weighted(vec![large, small], retire(), [ENCODED + 30].into_iter().chain(0..50));
         assert!(
-            matches!(&outcome.joined, Err(PiperError::NodePanicked { message, .. }) if message.contains("weight 30")),
+            matches!(&outcome.joined, Err(PipefitterError::NodePanicked { message, .. }) if message.contains("weight 30")),
             "{:?}",
             outcome.joined
         );
@@ -2150,14 +2150,14 @@ fn late_timers() -> u32 {
 /// Sends `bursts` bursts of `burst` units (each burst one input) every
 /// `every`, then shuts down and reads everything.
 fn run_bursts(
-    run: (Piper<Vec<u64>, u64, String>, device::DeviceNodeHandle),
+    run: (Pipefitter<Vec<u64>, u64, String>, device::DeviceNodeHandle),
     bursts: u64,
     burst: u64,
     every: Duration,
 ) -> Outcome {
-    let (piper, handle) = run;
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+    let (pipefitter, handle) = run;
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     let reader = std::thread::spawn(move || {
         let mut got = Vec::new();
         loop {
@@ -2191,9 +2191,9 @@ fn run_bursts(
         }
     }
     drop(sender);
-    piper.shutdown();
+    pipefitter.shutdown();
     let got = reader.join().unwrap();
-    let joined = piper.join();
+    let joined = pipefitter.join();
     let stats = handle.join();
     Outcome { got, joined, stats }
 }
@@ -2481,10 +2481,10 @@ fn an_output_limited_device_never_probes() {
         let input = builder.input();
         let (output, token) = builder.add_external_node::<Vec<u64>, u64>(input, "fake-gpu");
         builder.bounded_link(output, 4);
-        let mut piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-        let handle = device::spawn(piper.take_external_node(token), vec![lease_boxed(fake)], quick_tune(false));
-        let sender = piper.sender();
-        let receiver = piper.receiver();
+        let mut pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+        let handle = device::spawn(pipefitter.take_external_node(token), vec![lease_boxed(fake)], quick_tune(false));
+        let sender = pipefitter.sender();
+        let receiver = pipefitter.receiver();
         let n = 30_000;
         let feeder = std::thread::spawn(move || {
             for lease in leases(n, 64) {
@@ -2503,9 +2503,9 @@ fn an_output_limited_device_never_probes() {
             }
         }
         feeder.join().unwrap();
-        piper.shutdown();
+        pipefitter.shutdown();
         while receiver.recv_timeout(Duration::from_secs(1)).is_ok() {}
-        let joined = piper.join();
+        let joined = pipefitter.join();
         let stats = handle.join();
         assert!(joined.is_ok(), "{joined:?}");
         assert_eq!(got, n);

@@ -14,7 +14,7 @@
 //!
 //! The result line is tab-separated `key=value` pairs.
 
-use piper::{NodeContext, NodeSpec, PipelineGraphBuilder, Piper, PiperConfig, anchor, inline_node};
+use pipefitter::{NodeContext, NodeSpec, PipelineGraphBuilder, Pipefitter, PipefitterConfig, anchor, inline_node};
 use std::hint::black_box;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -222,7 +222,7 @@ static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 type Spec = NodeSpec<Item, Item, String>;
 
 fn stage_spec(stage: Stage, switch_at: u64) -> Spec {
-    use piper::IntoNodeSpec;
+    use pipefitter::IntoNodeSpec;
     inline_node(
         stage.name,
         || -> Result<(), String> { Ok(()) },
@@ -350,18 +350,18 @@ fn main() {
         builder.flow_scaling();
     }
     let graph = builder.finish(link);
-    let config = PiperConfig {
+    let config = PipefitterConfig {
         sample_interval: Duration::from_millis(sample_ms),
         poll_interval: Duration::from_millis(5),
         global_worker_cap: cap,
         csv_telemetry: None,
     };
-    let piper = Piper::start(config, graph).expect("pipeline starts");
-    let piper = Arc::new(piper);
+    let pipefitter = Pipefitter::start(config, graph).expect("pipeline starts");
+    let pipefitter = Arc::new(pipefitter);
 
     let started = Instant::now();
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     let items = work.items;
     let rate = work.rate;
     let producer = {
@@ -404,7 +404,7 @@ fn main() {
     let stop = Arc::new(AtomicBool::new(false));
     let node_count = work.stages.len();
     let sampler = {
-        let piper = Arc::clone(&piper);
+        let pipefitter = Arc::clone(&pipefitter);
         let stop = Arc::clone(&stop);
         thread::spawn(move || {
             let mut worker_seconds = 0.0f64;
@@ -424,7 +424,7 @@ fn main() {
                 let now = Instant::now();
                 let dt = now.duration_since(last).as_secs_f64();
                 last = now;
-                let snap = piper.get_telemetry();
+                let snap = pipefitter.get_telemetry();
                 worker_seconds += snap.total_active_workers as f64 * dt;
                 peak_total = peak_total.max(snap.total_active_workers);
                 samples += 1;
@@ -509,10 +509,10 @@ fn main() {
                 if received == expected {
                     // Scaling stops at shutdown, so only shut down at the end.
                     wall = started.elapsed().as_secs_f64();
-                    piper.shutdown();
+                    pipefitter.shutdown();
                 }
             }
-            Err(piper::RecvOutputError::Timeout) => {}
+            Err(pipefitter::RecvOutputError::Timeout) => {}
             Err(_) => break,
         }
     }
@@ -520,9 +520,9 @@ fn main() {
     producer.join().expect("producer");
     let (worker_seconds, mean_active, peak_active, mean_service, ops, peak_queue, peak_total, trace) =
         sampler.join().expect("sampler");
-    let piper = Arc::try_unwrap(piper).ok();
-    if let Some(piper) = piper {
-        piper.join().expect("pipeline joins");
+    let pipefitter = Arc::try_unwrap(pipefitter).ok();
+    if let Some(pipefitter) = pipefitter {
+        pipefitter.join().expect("pipeline joins");
     }
 
     // Steady rate: median of the full buckets; ramp: first bucket at 90% of it.

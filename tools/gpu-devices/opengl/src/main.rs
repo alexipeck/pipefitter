@@ -1,4 +1,4 @@
-//! A Piper device node on OpenGL compute shaders, in an EGL context with no
+//! A Pipefitter device node on OpenGL compute shaders, in an EGL context with no
 //! window, through the `glow` and `khronos-egl` bindings.
 //!
 //! ```bash
@@ -57,7 +57,7 @@
 use glow::HasContext;
 use gpu_harness::{Backend, Out, Spec, Unit, pack};
 use khronos_egl as egl;
-use piper::device::{Device, Emit, Units};
+use pipefitter::device::{Device, Emit, Units};
 use std::ffi::{CStr, c_char, c_void};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -219,7 +219,7 @@ impl Egl {
 impl Drop for Egl {
     fn drop(&mut self) {
         // Every device holds an `Arc` of this, so every device thread has
-        // released and destroyed its context (a device that Piper leaked
+        // released and destroyed its context (a device that Pipefitter leaked
         // because its work never finished keeps its `Arc`, and this never
         // runs).
         let _ = self.api.terminate(self.display);

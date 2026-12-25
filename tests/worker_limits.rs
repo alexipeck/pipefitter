@@ -3,7 +3,7 @@
 //! `process` (how many calls are running at the same moment), not from the
 //! supervisor's own count of its workers.
 
-use piper::{NodeContext, PipelineGraphBuilder, Piper, PiperConfig, inline_node};
+use pipefitter::{NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig, inline_node};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -44,11 +44,11 @@ fn spin(time: Duration) {
     }
 }
 
-fn config(cap: Option<usize>) -> PiperConfig {
-    PiperConfig {
+fn config(cap: Option<usize>) -> PipefitterConfig {
+    PipefitterConfig {
         sample_interval: Duration::from_millis(5),
         global_worker_cap: cap,
-        ..PiperConfig::default()
+        ..PipefitterConfig::default()
     }
 }
 
@@ -61,7 +61,7 @@ fn two_busy_nodes(
     cap: Option<usize>,
     per_node: [Arc<Concurrency>; 2],
     all: Arc<Concurrency>,
-) -> Piper<u64, u64, String> {
+) -> Pipefitter<u64, u64, String> {
     let mut builder = PipelineGraphBuilder::<u64, String>::new();
     if flow {
         builder.flow_scaling();
@@ -88,12 +88,12 @@ fn two_busy_nodes(
         .scalable_threads(1, max);
         link = builder.add_node(link, spec);
     }
-    Piper::start(config(cap), builder.finish(link)).unwrap()
+    Pipefitter::start(config(cap), builder.finish(link)).unwrap()
 }
 
-fn feed(piper: &Piper<u64, u64, String>, duration: Duration) {
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+fn feed(pipefitter: &Pipefitter<u64, u64, String>, duration: Duration) {
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     let drain = thread::spawn(move || while receiver.recv().is_ok() {});
     let until = Instant::now() + duration;
     let mut x = 0;
@@ -104,7 +104,7 @@ fn feed(piper: &Piper<u64, u64, String>, duration: Duration) {
         }
     }
     drop(sender);
-    piper.shutdown();
+    pipefitter.shutdown();
     drain.join().unwrap();
 }
 
@@ -114,9 +114,9 @@ fn nodes_never_exceed_their_maximum_or_the_global_cap() {
         for (max, cap) in [([3, 2], None), ([8, 8], Some(4)), ([8, 8], Some(2))] {
             let per_node = [Arc::new(Concurrency::default()), Arc::new(Concurrency::default())];
             let all = Arc::new(Concurrency::default());
-            let piper = two_busy_nodes(spin, flow, max, cap, per_node.clone(), Arc::clone(&all));
-            feed(&piper, Duration::from_millis(600));
-            piper.join().unwrap();
+            let pipefitter = two_busy_nodes(spin, flow, max, cap, per_node.clone(), Arc::clone(&all));
+            feed(&pipefitter, Duration::from_millis(600));
+            pipefitter.join().unwrap();
             let most = [per_node[0].most(), per_node[1].most()];
             eprintln!("flow={flow} max={max:?} cap={cap:?}: most at once {most:?}, all {}", all.most());
             assert!(most[0] <= max[0] && most[1] <= max[1], "flow={flow}: {most:?} over {max:?}");
@@ -137,10 +137,10 @@ fn a_lowered_limit_holds_once_workers_have_retired() {
         let per_node = [Arc::new(Concurrency::default()), Arc::new(Concurrency::default())];
         let all = Arc::new(Concurrency::default());
         // Waiting, so that the nodes grow however few cores there are.
-        let piper = two_busy_nodes(thread::sleep, flow, [8, 8], None, per_node.clone(), Arc::clone(&all));
-        let control = piper.control();
-        let sender = piper.sender();
-        let receiver = piper.receiver();
+        let pipefitter = two_busy_nodes(thread::sleep, flow, [8, 8], None, per_node.clone(), Arc::clone(&all));
+        let control = pipefitter.control();
+        let sender = pipefitter.sender();
+        let receiver = pipefitter.receiver();
         let drain = thread::spawn(move || while receiver.recv().is_ok() {});
         let feeder = thread::spawn(move || {
             let until = Instant::now() + Duration::from_millis(1500);
@@ -168,7 +168,7 @@ fn a_lowered_limit_holds_once_workers_have_retired() {
         // busy with other work). From when the workers have left, the
         // limits hold without exception.
         let retired = || {
-            let snapshot = piper.get_telemetry();
+            let snapshot = pipefitter.get_telemetry();
             // The new cap in a sample says that it is from after the change.
             snapshot.global_worker_cap == 3
                 && snapshot.node("work0").unwrap().active_threads <= 2
@@ -184,9 +184,9 @@ fn a_lowered_limit_holds_once_workers_have_retired() {
         thread::sleep(Duration::from_millis(400));
         let after = (per_node[0].most(), all.most());
         feeder.join().unwrap();
-        piper.shutdown();
+        pipefitter.shutdown();
         drain.join().unwrap();
-        piper.join().unwrap();
+        pipefitter.join().unwrap();
         let last_over = all.last_over.lock().unwrap().map(|at| at.duration_since(changed));
         eprintln!(
             "flow={flow}: grew to {grown}, settled in {settled:?}, after lowering: work0 {}, all {}; last over the cap {last_over:?} after the change",

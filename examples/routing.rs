@@ -1,6 +1,6 @@
 //! Routing by kind, two consumers for every item, and items too small to send singly.
 //!
-//! Piper has no broadcast and no routing by content: a link read by two nodes
+//! Pipefitter has no broadcast and no routing by content: a link read by two nodes
 //! is a fork, and each item goes to one of them. Three patterns take their
 //! place, shown here on 8,000,000 small events of kinds A, B and C:
 //!
@@ -23,8 +23,8 @@
 //! aggregator equal: true, archive equal: true, 6398560 events archived
 //! ```
 
-use piper::{Node, NodeContext, PipelineGraphBuilder, PiperConfig, PiperWithState};
-use piper::{inline_node, node_with_state_merge};
+use pipefitter::{Node, NodeContext, PipelineGraphBuilder, PipefitterConfig, PipefitterWithState};
+use pipefitter::{inline_node, node_with_state_merge};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -175,7 +175,7 @@ fn pipeline(events: &[Event]) -> Result<(Totals, Archive), Box<dyn std::error::E
     //
     // The aggregator is not the last node, so the pipeline does not return its
     // state. Each worker fills a table of its own and `cleanup` adds it to a
-    // shared one. For a plain node like this one, Piper calls `cleanup` once
+    // shared one. For a plain node like this one, Pipefitter calls `cleanup` once
     // for each worker's state, on that worker's thread: when scaling retires
     // the worker, and when the worker ends at a graceful shutdown, after the
     // queued input has been processed. All of those calls are over before
@@ -200,7 +200,7 @@ fn pipeline(events: &[Event]) -> Result<(Totals, Archive), Box<dyn std::error::E
     });
 
     // The archive is the last node, so its state comes back from the join. The
-    // merge function makes one state of two: Piper calls it when scaling
+    // merge function makes one state of two: Pipefitter calls it when scaling
     // retires a worker, and at the join to return a single `Archive`.
     let archive_sink = node_with_state_merge("archive", ArchiveSink, |into: &mut Archive, from: Archive| {
         into.count += from.count;
@@ -220,18 +220,18 @@ fn pipeline(events: &[Event]) -> Result<(Totals, Archive), Box<dyn std::error::E
     }
 
     // `finish_with_merged_state` returns the state of the last node only, and
-    // its graph starts as a `PiperWithState`. Nothing checks the state type
+    // its graph starts as a `PipefitterWithState`. Nothing checks the state type
     // named here against the node until the join, where a wrong one is an error.
     let graph = builder.finish_with_merged_state::<(), Archive>(output);
-    let piper = PiperWithState::start(PiperConfig::default(), graph)?;
-    let sender = piper.sender();
+    let pipefitter = PipefitterWithState::start(PipefitterConfig::default(), graph)?;
+    let sender = pipefitter.sender();
     for chunk in events.chunks(BATCH) {
         sender.send(chunk.to_vec())?;
     }
     // Stop taking input and finish what is queued. The archive emits nothing,
     // so there is no output to read.
-    piper.shutdown();
-    let archived = piper.join_merged()?;
+    pipefitter.shutdown();
+    let archived = pipefitter.join_merged()?;
     // Only now is the shared table complete: the last `cleanup` ran in the join.
     let totals = std::mem::take(&mut *totals.lock().unwrap());
     Ok((totals, archived))

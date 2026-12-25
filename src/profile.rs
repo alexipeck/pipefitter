@@ -8,7 +8,7 @@
 //! every start.
 //!
 //! Take one from a run on input that looks like the real input
-//! ([`Piper::profile`](crate::Piper::profile)), keep it ([`Profile::save`]),
+//! ([`Pipefitter::profile`](crate::Pipefitter::profile)), keep it ([`Profile::save`]),
 //! and hand it to a later graph
 //! ([`PipelineGraphBuilder::seed_profile`](crate::PipelineGraphBuilder::seed_profile)).
 //! Under flow scaling a seeded node knows its cost before its first item, so

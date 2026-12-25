@@ -22,8 +22,8 @@
 //!   pipeline finishes what it holds, and [`Outputs`] ends when that is done.
 //!
 //! ```
-//! # fn main() -> Result<(), piper::PiperError<String>> {
-//! let lengths = piper::describe::<String, String>()
+//! # fn main() -> Result<(), pipefitter::PipefitterError<String>> {
+//! let lengths = pipefitter::describe::<String, String>()
 //!     .map("trim", |line: String| Ok(line.trim().to_string()))
 //!     .map("measure", |line: String| Ok(line.len()))
 //!     .ordered()
@@ -36,7 +36,7 @@
 //! `node(..)`, `inline_node(..)`, `keyed_node(..)`, with any thread setter),
 //! or a plain function through [`Description::map`]. For a graph that forks,
 //! joins, or has an external or device node, use the builder;
-//! [`PipelineGraphBuilder::seed_profile`] and [`Piper::profile`] work there
+//! [`PipelineGraphBuilder::seed_profile`] and [`Pipefitter::profile`] work there
 //! too.
 //!
 //! # What to set, and when
@@ -61,8 +61,8 @@
 
 use crate::epoch::{EpochEvent, EpochReceiver, EpochSender};
 use crate::{
-    BacklogFn, Batch, GraphLink, IntoNodeSpec, NodeContext, NodeSpec, PipelineGraphBuilder, Piper,
-    PiperConfig, PiperError, PiperReceiver, PiperSender, PiperSnapshot, Profile, SendInputError,
+    BacklogFn, Batch, GraphLink, IntoNodeSpec, NodeContext, NodeSpec, PipelineGraphBuilder, Pipefitter,
+    PipefitterConfig, PipefitterError, PipefitterReceiver, PipefitterSender, PipefitterSnapshot, Profile, SendInputError,
     UnitScale, inline_node,
 };
 use std::collections::VecDeque;
@@ -134,14 +134,14 @@ const MESSAGE_ALPHA: f64 = 0.125;
 const BACKLOG_PAUSE: Duration = Duration::from_micros(200);
 
 /// `Batching::Auto` sizes a batch as this much work by all the batched
-/// stages together. Piper's own cost for a message on one link is about 50 ns, more
+/// stages together. Pipefitter's own cost for a message on one link is about 50 ns, more
 /// where workers contend, so at this size it is a fraction of a percent of
 /// the work, and a batch is still far too short to matter to how work
 /// spreads over workers.
 const BATCH_WORK: Duration = Duration::from_micros(250);
 
 /// `Batching::Auto` does not batch fewer inputs than this: below it the work
-/// per input is over 30 µs and Piper's cost per message is already under
+/// per input is over 30 µs and Pipefitter's cost per message is already under
 /// half a percent of it.
 const BATCH_LEAST: usize = 8;
 
@@ -163,7 +163,7 @@ const BATCH_FIRST_LOOK: Duration = Duration::from_millis(30);
 ///
 /// # What batching is
 ///
-/// Piper spends about 50 ns handing one message from a stage to the next.
+/// Pipefitter spends about 50 ns handing one message from a stage to the next.
 /// For an input that takes 20 µs of work that is nothing; for one that takes
 /// 100 ns it is most of the run. A pipeline that batches sends several
 /// inputs as one message: each stage's function is called once per input as
@@ -256,7 +256,7 @@ const BATCH_FIRST_LOOK: Duration = Duration::from_millis(30);
 pub enum Batching {
     /// Every input is a message of its own.
     Off,
-    /// Piper decides whether to batch and how many inputs to a batch, from
+    /// Pipefitter decides whether to batch and how many inputs to a batch, from
     /// the work per input it measures at the stages that can be batched,
     /// and changes its mind while the pipeline runs if the work changes. A
     /// batch is about a quarter of a millisecond of those stages' work, at
@@ -562,7 +562,7 @@ where
         batching: Batching::default(),
         backlog_limit: BacklogLimit::default(),
         builder_used: false,
-        config: PiperConfig::default(),
+        config: PipefitterConfig::default(),
         ordered: false,
         in_flight: None,
         in_flight_bytes: None,
@@ -834,9 +834,9 @@ where
     batching: Batching,
     backlog_limit: BacklogLimit,
     /// [`Description::builder`] was called: the graph may hold what a
-    /// description by itself never has (a feeder link, a bounded link).
+    /// description by itself never has (a flowline link, a bounded link).
     builder_used: bool,
-    config: PiperConfig,
+    config: PipefitterConfig,
     ordered: bool,
     in_flight: Option<usize>,
     in_flight_bytes: Option<(u64, WeighInput<In>)>,
@@ -940,7 +940,7 @@ where
     /// [`max_outputs_per_item`](NodeSpec::max_outputs_per_item), as in epoch
     /// mode; the run fails at the first input that emits more. Such outputs
     /// stay together and in the order emitted. What epoch mode refuses, an ordered
-    /// description refuses at start: external and device nodes, feeder
+    /// description refuses at start: external and device nodes, flowline
     /// links, and a keyed node behind a stage with several workers unless it
     /// is marked commutative.
     pub fn ordered(mut self) -> Self {
@@ -985,7 +985,7 @@ where
     /// take them past it. An input heavier than `bytes` is let in when
     /// nothing else is in flight.
     ///
-    /// Piper cannot tell how much memory a value holds, nor what the stages
+    /// Pipefitter cannot tell how much memory a value holds, nor what the stages
     /// will make of it, so `weigh` has to say: return what one input costs
     /// while it is in the pipeline, counting what the stages make from it
     /// (a path that a stage decodes into a 40 MiB frame weighs 40 MiB, not
@@ -1020,7 +1020,7 @@ where
     }
 
     /// Whether the pipeline sends its inputs through the stages in batches,
-    /// and who chooses the size. The default, [`Batching::auto`], lets Piper
+    /// and who chooses the size. The default, [`Batching::auto`], lets Pipefitter
     /// measure and decide, and holds no input longer than about a
     /// millisecond; [`Batching`] says what batching changes and how to
     /// choose.
@@ -1068,8 +1068,8 @@ where
     }
 
     /// The pipeline's configuration (sample interval, worker cap, CSV
-    /// telemetry). The default is `PiperConfig::default()`.
-    pub fn config(mut self, config: PiperConfig) -> Self {
+    /// telemetry). The default is `PipefitterConfig::default()`.
+    pub fn config(mut self, config: PipefitterConfig) -> Self {
         self.config = config;
         self
     }
@@ -1102,8 +1102,8 @@ where
     /// [`Outputs`] to read, and the [`Run`] to finish with:
     ///
     /// ```
-    /// # fn main() -> Result<(), piper::PiperError<String>> {
-    /// let (mut feed, outputs, run) = piper::describe::<u64, String>()
+    /// # fn main() -> Result<(), pipefitter::PipefitterError<String>> {
+    /// let (mut feed, outputs, run) = pipefitter::describe::<u64, String>()
     ///     .map("double", |x: u64| Ok(x * 2))
     ///     .start()?;
     /// let feeder = std::thread::spawn(move || {
@@ -1125,7 +1125,7 @@ where
     /// nothing to say why.
     ///
     /// A description with no stage is refused
-    /// ([`PiperError::InvalidGraph`]), as is anything the graph's own checks
+    /// ([`PipefitterError::InvalidGraph`]), as is anything the graph's own checks
     /// refuse.
     pub fn start(self) -> crate::Result<Started<In, Out, E>, E> {
         let Description {
@@ -1144,7 +1144,7 @@ where
             stages,
         } = self;
         if stages == 0 {
-            return Err(PiperError::InvalidGraph {
+            return Err(PipefitterError::InvalidGraph {
                 message: "a description needs at least one stage".to_string(),
             });
         }
@@ -1177,7 +1177,7 @@ where
                 Ok(chain) => (Some((chain, fixed, hold)), None),
                 Err(why) if fixed.is_none() => (None, Some(why)),
                 Err(why) => {
-                    return Err(PiperError::InvalidGraph {
+                    return Err(PipefitterError::InvalidGraph {
                         message: format!("`Batching::Fixed` was asked for and no stage of this pipeline can be batched: {why}"),
                     });
                 }
@@ -1193,31 +1193,31 @@ where
         let (engine, gate, feed_inner, outputs_inner, batcher, backlog): BatchedParts<In, Out, E> = match batched {
             None => {
                 let gate = wanted.gate(&config);
-                let piper = launch(builder, tail, config, gate.as_deref(), seed.as_ref(), PLAIN_INPUT_BOUND)?;
+                let pipefitter = launch(builder, tail, config, gate.as_deref(), seed.as_ref(), PLAIN_INPUT_BOUND)?;
                 if let Some(gate) = &gate {
-                    let _ = gate.held.set(piper.source_held());
+                    let _ = gate.held.set(pipefitter.source_held());
                 }
                 let backlog = gate
                     .is_none()
-                    .then(|| Arc::new(Backlog::new(piper.backlog_fn(), piper.source_held(), 1, backlog_limit, false, usize::MAX)));
+                    .then(|| Arc::new(Backlog::new(pipefitter.backlog_fn(), pipefitter.source_held(), 1, backlog_limit, false, usize::MAX)));
                 let (feed, outputs) = match &gate {
                     Some(gate) => (
-                        FeedInner::Epochs(piper.epoch_sender()?, Arc::clone(gate), weigh),
-                        OutputsInner::Epochs(Box::new(piper.epoch_receiver()), Arc::clone(gate)),
+                        FeedInner::Epochs(pipefitter.epoch_sender()?, Arc::clone(gate), weigh),
+                        OutputsInner::Epochs(Box::new(pipefitter.epoch_receiver()), Arc::clone(gate)),
                     ),
                     None => (
-                        FeedInner::Plain(piper.sender(), backlog.clone(), 0),
-                        OutputsInner::Plain(piper.receiver()),
+                        FeedInner::Plain(pipefitter.sender(), backlog.clone(), 0),
+                        OutputsInner::Plain(pipefitter.receiver()),
                     ),
                 };
-                (Box::new(piper), gate, feed, outputs, None, backlog)
+                (Box::new(pipefitter), gate, feed, outputs, None, backlog)
             }
             // Batches from end to end: the outputs come as messages.
             Some((BatchedChain::Whole(builder, tail, _), fixed, hold)) => {
-                start_batches(builder, tail, usize::MAX, fixed, hold, backlog_limit, &wanted, config, seed, weigh, |piper, gate| {
+                start_batches(builder, tail, usize::MAX, fixed, hold, backlog_limit, &wanted, config, seed, weigh, |pipefitter, gate| {
                     let source = match gate {
-                        Some(gate) => BatchSource::Epochs(Box::new(piper.epoch_receiver()), Arc::clone(gate)),
-                        None => BatchSource::Plain(piper.receiver()),
+                        Some(gate) => BatchSource::Epochs(Box::new(pipefitter.epoch_receiver()), Arc::clone(gate)),
+                        None => BatchSource::Plain(pipefitter.receiver()),
                     };
                     OutputsInner::Batches(source, Vec::new().into_iter())
                 })?
@@ -1235,9 +1235,9 @@ where
                 config,
                 seed,
                 weigh,
-                |piper, gate| match gate {
-                    Some(gate) => OutputsInner::Epochs(Box::new(piper.epoch_receiver()), Arc::clone(gate)),
-                    None => OutputsInner::Plain(piper.receiver()),
+                |pipefitter, gate| match gate {
+                    Some(gate) => OutputsInner::Epochs(Box::new(pipefitter.epoch_receiver()), Arc::clone(gate)),
+                    None => OutputsInner::Plain(pipefitter.receiver()),
                 },
             )?,
         };
@@ -1247,7 +1247,7 @@ where
         // no longer shrinks a stage, and a keyed stage no longer grows, for
         // work that is still queued. A run with no gate reads the queues
         // themselves for that, which is quicker than waiting for samples to
-        // agree; not when the builder was used, since a feeder link is not
+        // agree; not when the builder was used, since a flowline link is not
         // in that count.
         let live_queues = (gate.is_none() && !builder_used)
             .then(|| backlog.as_ref().map(|backlog| Arc::clone(&backlog.waiting)))
@@ -1261,7 +1261,7 @@ where
             let batcher = batcher.clone();
             let watcher_backlog = backlog.clone();
             thread::Builder::new()
-                .name("piper-described-end".to_string())
+                .name("pipe-described-end".to_string())
                 .spawn(move || {
                     end_of_input(
                         &input_ended,
@@ -1279,8 +1279,8 @@ where
                     }
                     shutdown();
                 })
-                .map_err(|source| PiperError::SpawnFailed {
-                    worker: "piper-described-end".to_string(),
+                .map_err(|source| PipefitterError::SpawnFailed {
+                    worker: "pipe-described-end".to_string(),
                     source,
                 })?
         };
@@ -1305,7 +1305,7 @@ where
                 backlog: backlog.clone(),
             },
             Run {
-                piper: Some(engine),
+                pipefitter: Some(engine),
                 profile_path,
                 run_over,
                 watcher: Some(watcher),
@@ -1362,7 +1362,7 @@ where
     {
         let (mut feed, outputs, run) = self.start()?;
         let collector = thread::Builder::new()
-            .name("piper-collect".to_string())
+            .name("pipe-collect".to_string())
             .spawn(move || {
                 let mut kept = Vec::new();
                 for output in outputs {
@@ -1372,8 +1372,8 @@ where
                 }
                 kept
             })
-            .map_err(|source| PiperError::SpawnFailed {
-                worker: "piper-collect".to_string(),
+            .map_err(|source| PipefitterError::SpawnFailed {
+                worker: "pipe-collect".to_string(),
                 source,
             })?;
         for input in inputs {
@@ -1383,8 +1383,8 @@ where
             }
         }
         drop(feed);
-        let outputs = collector.join().map_err(|payload| PiperError::WorkerPanicked {
-            worker: "piper-collect".to_string(),
+        let outputs = collector.join().map_err(|payload| PipefitterError::WorkerPanicked {
+            worker: "pipe-collect".to_string(),
             message: crate::panic_payload_to_string(payload),
         })?;
         let finished = run.finish()?;
@@ -1416,10 +1416,10 @@ fn start_batches<In, Sent, Out, E>(
     hold: Duration,
     backlog_limit: BacklogLimit,
     wanted: &Wanted,
-    config: PiperConfig,
+    config: PipefitterConfig,
     seed: Option<Profile>,
     weigh: Option<WeighInput<In>>,
-    outputs: impl FnOnce(&Piper<Batch<In>, Sent, E>, Option<&Arc<Gate>>) -> OutputsInner<Out>,
+    outputs: impl FnOnce(&Pipefitter<Batch<In>, Sent, E>, Option<&Arc<Gate>>) -> OutputsInner<Out>,
 ) -> crate::Result<BatchedParts<In, Out, E>, E>
 where
     In: Send + 'static,
@@ -1442,14 +1442,14 @@ where
         _ => size,
     };
     let seed = seed.map(|seed| between_parts(rescaled(seed, first as f64, head), head, first as f64));
-    let piper = launch(builder, tail, config, gate.as_deref(), seed.as_ref(), PLAIN_INPUT_BOUND)?;
+    let pipefitter = launch(builder, tail, config, gate.as_deref(), seed.as_ref(), PLAIN_INPUT_BOUND)?;
     if let Some(gate) = &gate {
-        let _ = gate.held.set(piper.source_held());
+        let _ = gate.held.set(pipefitter.source_held());
     }
     // A profile the pipeline did not take (it is of another graph) says
     // nothing about this one's work: the run is cold, and a cold run starts
     // with single inputs.
-    let size = if fixed.is_none() && !piper.seeded() { 1 } else { size };
+    let size = if fixed.is_none() && !pipefitter.seeded() { 1 } else { size };
     // Large batches: every core a message, and as many again.
     let least = 2 * thread::available_parallelism().map_or(1, |cores| cores.get());
     let backlog = gate
@@ -1460,13 +1460,13 @@ where
             // chain may drop inputs or make several outputs of one, so such
             // a run counts what its links hold.
             let counts_inputs = head == usize::MAX;
-            Arc::new(Backlog::new(piper.backlog_fn(), piper.source_held(), least, backlog_limit, counts_inputs, head))
+            Arc::new(Backlog::new(pipefitter.backlog_fn(), pipefitter.source_held(), least, backlog_limit, counts_inputs, head))
         });
     let link = match &gate {
-        Some(_) => BatchLink::Epochs(piper.epoch_sender()?),
-        None => BatchLink::Plain(piper.sender()),
+        Some(_) => BatchLink::Epochs(pipefitter.epoch_sender()?),
+        None => BatchLink::Plain(pipefitter.sender()),
     };
-    let outputs = outputs(&piper, gate.as_ref());
+    let outputs = outputs(&pipefitter, gate.as_ref());
     let batcher = Arc::new(Batcher {
         state: parking_lot::Mutex::new(BatcherState {
             link,
@@ -1494,8 +1494,8 @@ where
         backlog: backlog.clone(),
         stopped: AtomicBool::new(false),
         closing: AtomicBool::new(false),
-        profile: piper.profile_handle(),
-        unit_scale: piper.unit_scale(),
+        profile: pipefitter.profile_handle(),
+        unit_scale: pipefitter.unit_scale(),
     });
     // The scaler's figures for the stages that take messages are per
     // message: it is told what a message holds now, which is what the seed
@@ -1504,7 +1504,7 @@ where
     batcher.unit_scale.start.store(batcher.size_now().max(1), Ordering::Relaxed);
     batcher.tell_scaler();
     Ok((
-        Box::new(piper),
+        Box::new(pipefitter),
         gate,
         FeedInner::Batches(Arc::clone(&batcher)),
         outputs,
@@ -1523,7 +1523,7 @@ struct Wanted {
 
 impl Wanted {
     /// The gate, for a run that has one.
-    fn gate(&self, config: &PiperConfig) -> Option<Arc<Gate>> {
+    fn gate(&self, config: &PipefitterConfig) -> Option<Arc<Gate>> {
         if !self.ordered {
             return None;
         }
@@ -1548,11 +1548,11 @@ impl Wanted {
 fn launch<I, O, E>(
     mut builder: PipelineGraphBuilder<I, E>,
     tail: GraphLink<O>,
-    config: PiperConfig,
+    config: PipefitterConfig,
     gate: Option<&Gate>,
     seed: Option<&Profile>,
     input_bound: usize,
-) -> crate::Result<Piper<I, O, E>, E>
+) -> crate::Result<Pipefitter<I, O, E>, E>
 where
     I: Send + 'static,
     O: Send + 'static,
@@ -1573,7 +1573,7 @@ where
         let input = builder.input();
         builder.bounded_link(input, input_bound);
     }
-    Piper::start(config, builder.finish(tail))
+    Pipefitter::start(config, builder.finish(tail))
 }
 
 /// The running pipeline, whichever of the two graphs it is.
@@ -1581,49 +1581,49 @@ trait Engine<E>: Send + Sync
 where
     E: Debug + Display + Send + 'static,
 {
-    fn telemetry(&self) -> PiperSnapshot;
+    fn telemetry(&self) -> PipefitterSnapshot;
     fn profile(&self) -> Profile;
     fn profile_handle(&self) -> Arc<parking_lot::Mutex<Profile>>;
     fn seeded(&self) -> bool;
     fn abort(&self);
     fn shutdown(&self);
-    fn snapshot_handle(&self) -> Arc<parking_lot::RwLock<PiperSnapshot>>;
+    fn snapshot_handle(&self) -> Arc<parking_lot::RwLock<PipefitterSnapshot>>;
     fn shutdown_fn(&self) -> Box<dyn Fn() + Send + Sync>;
     fn join(self: Box<Self>) -> crate::Result<(), E>;
 }
 
-impl<I, O, E> Engine<E> for Piper<I, O, E>
+impl<I, O, E> Engine<E> for Pipefitter<I, O, E>
 where
     I: Send + 'static,
     O: Send + 'static,
     E: Debug + Display + Send + 'static,
 {
-    fn telemetry(&self) -> PiperSnapshot {
+    fn telemetry(&self) -> PipefitterSnapshot {
         self.get_telemetry()
     }
     fn profile(&self) -> Profile {
-        Piper::profile(self)
+        Pipefitter::profile(self)
     }
     fn profile_handle(&self) -> Arc<parking_lot::Mutex<Profile>> {
-        Piper::profile_handle(self)
+        Pipefitter::profile_handle(self)
     }
     fn seeded(&self) -> bool {
-        Piper::seeded(self)
+        Pipefitter::seeded(self)
     }
     fn abort(&self) {
-        Piper::abort(self);
+        Pipefitter::abort(self);
     }
     fn shutdown(&self) {
-        Piper::shutdown(self);
+        Pipefitter::shutdown(self);
     }
-    fn snapshot_handle(&self) -> Arc<parking_lot::RwLock<PiperSnapshot>> {
-        Piper::snapshot_handle(self)
+    fn snapshot_handle(&self) -> Arc<parking_lot::RwLock<PipefitterSnapshot>> {
+        Pipefitter::snapshot_handle(self)
     }
     fn shutdown_fn(&self) -> Box<dyn Fn() + Send + Sync> {
-        Piper::shutdown_fn(self)
+        Pipefitter::shutdown_fn(self)
     }
     fn join(self: Box<Self>) -> crate::Result<(), E> {
-        Piper::join(*self)
+        Pipefitter::join(*self)
     }
 }
 
@@ -1660,7 +1660,7 @@ impl Pace {
     /// `unbatched` is for a run whose first stage counts messages and whose
     /// last counts single items: the inputs per message over the whole run,
     /// which is what makes the two totals comparable.
-    fn observe(&mut self, snapshot: &PiperSnapshot, inputs_per_message: f64, unbatched: Option<f64>) -> Option<f64> {
+    fn observe(&mut self, snapshot: &PipefitterSnapshot, inputs_per_message: f64, unbatched: Option<f64>) -> Option<f64> {
         let elapsed = self.since.elapsed();
         if elapsed < PACE_STRETCH {
             return None;
@@ -1704,7 +1704,7 @@ const SETTLE_SAMPLES: u64 = 2;
 fn end_of_input(
     input_ended: &AtomicBool,
     run_over: &AtomicBool,
-    snapshot: &parking_lot::RwLock<PiperSnapshot>,
+    snapshot: &parking_lot::RwLock<PipefitterSnapshot>,
     sample_interval: Duration,
     gate: Option<&Gate>,
     batches: Option<&dyn Batches>,
@@ -1854,7 +1854,7 @@ struct Backlog {
 
 impl Backlog {
     fn new(
-        piper_backlog: Arc<BacklogFn>,
+        pipefitter_backlog: Arc<BacklogFn>,
         held: Arc<AtomicU64>,
         least_messages: usize,
         limit: BacklogLimit,
@@ -1866,7 +1866,7 @@ impl Backlog {
             BacklogLimit::Auto | BacklogLimit::Unbounded => BACKLOG_BOUNDS * PLAIN_INPUT_BOUND,
         };
         Self {
-            waiting: piper_backlog,
+            waiting: pipefitter_backlog,
             message_links,
             most,
             // The input link's own share is never more than the whole.
@@ -1996,7 +1996,7 @@ trait Batches {
 
 /// Where a batcher sends its messages.
 enum BatchLink<In> {
-    Plain(PiperSender<Batch<In>>),
+    Plain(PipefitterSender<Batch<In>>),
     /// One epoch per message.
     Epochs(EpochSender<Batch<In>>),
 }
@@ -2560,7 +2560,7 @@ impl Gate {
 enum FeedInner<In> {
     /// The sender, the limit on what waits in the links, and the sends
     /// since the feed last looked at it.
-    Plain(PiperSender<In>, Option<Arc<Backlog>>, u32),
+    Plain(PipefitterSender<In>, Option<Arc<Backlog>>, u32),
     Epochs(EpochSender<In>, Arc<Gate>, Option<WeighInput<In>>),
     Batches(Arc<Batcher<In>>),
 }
@@ -2647,7 +2647,7 @@ impl<In> Drop for Feed<In> {
 }
 
 enum OutputsInner<Out> {
-    Plain(PiperReceiver<Out>),
+    Plain(PipefitterReceiver<Out>),
     Epochs(Box<EpochReceiver<Out>>, Arc<Gate>),
     /// Messages of a run that batches, and what is left of the one being
     /// read.
@@ -2655,7 +2655,7 @@ enum OutputsInner<Out> {
 }
 
 enum BatchSource<Out> {
-    Plain(PiperReceiver<Batch<Out>>),
+    Plain(PipefitterReceiver<Batch<Out>>),
     Epochs(Box<EpochReceiver<Batch<Out>>>, Arc<Gate>),
 }
 
@@ -2680,7 +2680,7 @@ pub struct Outputs<Out> {
 type Discard = Box<dyn FnOnce() + Send + Sync>;
 
 /// What `Outputs` leaves behind when it is dropped before the end.
-fn discard_rest<T: Send + 'static>(receiver: &PiperReceiver<T>) -> Option<Discard> {
+fn discard_rest<T: Send + 'static>(receiver: &PipefitterReceiver<T>) -> Option<Discard> {
     let receiver = receiver.clone();
     Some(Box::new(move || while receiver.recv().is_ok() {}))
 }
@@ -2771,7 +2771,7 @@ impl<Out> Drop for Outputs<Out> {
         // If no thread can be had the outputs stay queued until the run ends.
         if let Some(discard) = self.discard.take() {
             let _ = thread::Builder::new()
-                .name("piper-discard-outputs".to_string())
+                .name("pipe-discard-outputs".to_string())
                 .spawn(discard);
         }
     }
@@ -2796,9 +2796,9 @@ pub type Started<In, Out, E = String> = (Feed<In>, Outputs<Out>, Run<In, Out, E>
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Finished {
-    /// What the run measured about its stages ([`Piper::profile`]).
+    /// What the run measured about its stages ([`Pipefitter::profile`]).
     pub profile: Profile,
-    /// Whether the run started from a profile ([`Piper::seeded`]).
+    /// Whether the run started from a profile ([`Pipefitter::seeded`]).
     pub seeded: bool,
     /// Whether the profile file ([`Description::profile`]) was written:
     /// `None` when no file was asked for or the run measured nothing,
@@ -2837,7 +2837,7 @@ where
     Out: Send + 'static,
     E: Debug + Display + Send + 'static,
 {
-    piper: Option<Box<dyn Engine<E>>>,
+    pipefitter: Option<Box<dyn Engine<E>>>,
     profile_path: Option<PathBuf>,
     run_over: Arc<AtomicBool>,
     watcher: Option<thread::JoinHandle<()>>,
@@ -2856,23 +2856,23 @@ where
     Out: Send + 'static,
     E: Debug + Display + Send + 'static,
 {
-    fn piper(&self) -> &dyn Engine<E> {
-        self.piper.as_deref().expect("the pipeline is there until `finish`")
+    fn pipefitter(&self) -> &dyn Engine<E> {
+        self.pipefitter.as_deref().expect("the pipeline is there until `finish`")
     }
 
-    /// The pipeline's telemetry ([`Piper::get_telemetry`]). In a run that
+    /// The pipeline's telemetry ([`Pipefitter::get_telemetry`]). In a run that
     /// batches ([`Batching`]), what it counts per item it counts per
     /// message at the stages that take messages
     /// ([`Run::batched_stages`]) and on the links they read:
     /// `processed_count`, `service_time`, queue lengths.
-    pub fn telemetry(&self) -> PiperSnapshot {
-        self.piper().telemetry()
+    pub fn telemetry(&self) -> PipefitterSnapshot {
+        self.pipefitter().telemetry()
     }
 
-    /// What the run has measured so far ([`Piper::profile`]), per input
+    /// What the run has measured so far ([`Pipefitter::profile`]), per input
     /// whether or not the run batches.
     pub fn profile(&self) -> Profile {
-        self.per_input(self.piper().profile())
+        self.per_input(self.pipefitter().profile())
     }
 
     /// A profile of the pipeline, whose figures are per message at the
@@ -2911,12 +2911,12 @@ where
         self.batching_ended_by.as_deref()
     }
 
-    /// Whether the run started from a profile ([`Piper::seeded`]).
+    /// Whether the run started from a profile ([`Pipefitter::seeded`]).
     pub fn seeded(&self) -> bool {
-        self.piper().seeded()
+        self.pipefitter().seeded()
     }
 
-    /// Stops the run at once and discards queued work ([`Piper::abort`]).
+    /// Stops the run at once and discards queued work ([`Pipefitter::abort`]).
     /// [`Feed::send`] then fails and [`Outputs`] ends. As with the pipeline
     /// itself, [`Run::finish`] after an abort returns `Ok` unless a stage
     /// had failed.
@@ -2930,7 +2930,7 @@ where
         if let Some(backlog) = &self.backlog {
             backlog.end();
         }
-        self.piper().abort();
+        self.pipefitter().abort();
     }
 
     /// Inputs in flight now and the limit on them, for a run with an
@@ -2952,7 +2952,7 @@ where
     /// Ends the run and returns its report, or the error that stopped it.
     ///
     /// Call it after [`Outputs`] has ended. Called earlier, it stops the
-    /// input first (as [`Piper::shutdown`] does: what is queued still
+    /// input first (as [`Pipefitter::shutdown`] does: what is queued still
     /// finishes, and sends through the [`Feed`] fail from then on) and waits
     /// for the work to finish, which needs the outputs to be read, or
     /// dropped, by then.
@@ -2960,9 +2960,9 @@ where
     /// When the run measured its stages and a profile file was asked for
     /// ([`Description::profile`]), the file is written here.
     pub fn finish(mut self) -> crate::Result<Finished, E> {
-        let piper = self.piper.take().expect("the pipeline is there until `finish`");
-        let profile_cell = piper.profile_handle();
-        let seeded = piper.seeded();
+        let pipefitter = self.pipefitter.take().expect("the pipeline is there until `finish`");
+        let profile_cell = pipefitter.profile_handle();
+        let seeded = pipefitter.seeded();
         if let Some(gate) = &self.gate {
             gate.close();
         }
@@ -2982,11 +2982,11 @@ where
                 // more can be sent.
                 batcher.stop(true);
                 self.run_over.store(true, Ordering::Release);
-                piper.shutdown();
+                pipefitter.shutdown();
             }
             None => {
                 self.run_over.store(true, Ordering::Release);
-                piper.shutdown();
+                pipefitter.shutdown();
                 // After the shutdown: a feed that was waiting then finds
                 // its send refused, where it would have sent freely.
                 if let Some(backlog) = &self.backlog {
@@ -2997,7 +2997,7 @@ where
         if let Some(watcher) = self.watcher.take() {
             let _ = watcher.join();
         }
-        piper.join()?;
+        pipefitter.join()?;
         // After the threads have gone: the last workers' measurements are
         // published as the supervisor ends.
         let profile = self.per_input(profile_cell.lock().clone());
@@ -3038,12 +3038,12 @@ where
         if let Some(backlog) = &self.backlog {
             backlog.end();
         }
-        if let Some(piper) = self.piper.take() {
-            piper.abort();
+        if let Some(pipefitter) = self.pipefitter.take() {
+            pipefitter.abort();
             if let Some(watcher) = self.watcher.take() {
                 let _ = watcher.join();
             }
-            let _ = piper.join();
+            let _ = pipefitter.join();
         }
     }
 }
@@ -3221,7 +3221,7 @@ mod tests {
                     Ok(x)
                 })
                 .batching(Batching::fixed(4))
-                .config(PiperConfig::default().global_worker_cap(48))
+                .config(PipefitterConfig::default().global_worker_cap(48))
         };
         let profile = chain().train(0..12_000u64).unwrap();
         let wait = profile.node("wait").unwrap();

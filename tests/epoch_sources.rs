@@ -1,7 +1,7 @@
 //! Several epoch senders feeding the same epochs (`epoch_sources`).
 
-use piper::{
-    EpochEvent, Node, NodeContext, PipelineGraphBuilder, Piper, PiperConfig, inline_node,
+use pipefitter::{
+    EpochEvent, Node, NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig, inline_node,
     ordered_node,
 };
 use std::thread;
@@ -34,7 +34,7 @@ impl Node for FloatSum {
     }
 }
 
-fn pipeline(workers: usize, window: usize) -> Piper<f64, f64, String> {
+fn pipeline(workers: usize, window: usize) -> Pipefitter<f64, f64, String> {
     let mut builder = PipelineGraphBuilder::<f64, String>::new();
     builder.epoch_sources(SOURCES as usize).epoch_window(window);
     let input = builder.input();
@@ -55,15 +55,15 @@ fn pipeline(workers: usize, window: usize) -> Piper<f64, f64, String> {
         .fixed_threads(workers),
     );
     let sums = builder.add_node(scaled, ordered_node("sum", FloatSum));
-    Piper::start(PiperConfig::default(), builder.finish(sums)).unwrap()
+    Pipefitter::start(PipefitterConfig::default(), builder.finish(sums)).unwrap()
 }
 
 /// Each source runs on its own thread at its own pace; `lag` slows one down.
 fn run(workers: usize, window: usize, epochs: u64, lag: bool) -> Vec<(u64, Vec<u64>)> {
-    let piper = pipeline(workers, window);
+    let pipefitter = pipeline(workers, window);
     let feeders: Vec<_> = (0..SOURCES)
         .map(|source| {
-            let mut sender = piper.epoch_sender().unwrap();
+            let mut sender = pipefitter.epoch_sender().unwrap();
             thread::spawn(move || {
                 for epoch in 0..epochs {
                     // Different counts per source and per epoch, some empty.
@@ -79,8 +79,8 @@ fn run(workers: usize, window: usize, epochs: u64, lag: bool) -> Vec<(u64, Vec<u
             })
         })
         .collect();
-    assert!(piper.epoch_sender().is_err(), "only {SOURCES} senders");
-    let mut receiver = piper.epoch_receiver();
+    assert!(pipefitter.epoch_sender().is_err(), "only {SOURCES} senders");
+    let mut receiver = pipefitter.epoch_receiver();
     let mut out = Vec::new();
     for _ in 0..epochs {
         let (epoch, sums) = receiver.recv_epoch().unwrap();
@@ -89,8 +89,8 @@ fn run(workers: usize, window: usize, epochs: u64, lag: bool) -> Vec<(u64, Vec<u
     for feeder in feeders {
         feeder.join().unwrap();
     }
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
     out
 }
 
@@ -129,15 +129,15 @@ fn items_interleave_by_seq_then_source() {
         )
         .fixed_threads(4),
     );
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    let mut senders: Vec<_> = (0..SOURCES).map(|_| piper.epoch_sender().unwrap()).collect();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    let mut senders: Vec<_> = (0..SOURCES).map(|_| pipefitter.epoch_sender().unwrap()).collect();
     for (source, sender) in senders.iter_mut().enumerate() {
         for i in 0..3u64 {
             sender.send(source as u64 * 10 + i).unwrap();
         }
         sender.close_epoch(0).unwrap();
     }
-    let mut receiver = piper.epoch_receiver();
+    let mut receiver = pipefitter.epoch_receiver();
     let mut items = Vec::new();
     loop {
         match receiver.recv().unwrap() {
@@ -150,21 +150,21 @@ fn items_interleave_by_seq_then_source() {
         }
     }
     assert_eq!(items, vec![0, 10, 20, 1, 11, 21, 2, 12, 22]);
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
 }
 
 /// An epoch is not released until every source closed it.
 #[test]
 fn an_epoch_waits_for_every_source() {
-    let piper = pipeline(2, 8);
-    let mut a = piper.epoch_sender().unwrap();
-    let mut b = piper.epoch_sender().unwrap();
-    let mut c = piper.epoch_sender().unwrap();
+    let pipefitter = pipeline(2, 8);
+    let mut a = pipefitter.epoch_sender().unwrap();
+    let mut b = pipefitter.epoch_sender().unwrap();
+    let mut c = pipefitter.epoch_sender().unwrap();
     a.send(4.0).unwrap();
     a.close_epoch(0).unwrap();
     b.close_epoch(0).unwrap();
-    let mut receiver = piper.epoch_receiver();
+    let mut receiver = pipefitter.epoch_receiver();
     assert!(
         receiver.recv_timeout(Duration::from_millis(200)).is_err(),
         "released before the third source closed"
@@ -176,8 +176,8 @@ fn an_epoch_waits_for_every_source() {
         events.push(receiver.recv_timeout(Duration::from_secs(2)).unwrap());
     }
     assert!(matches!(events[1], EpochEvent::EndOfEpoch { epoch: 0 }));
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
 }
 
 #[test]
@@ -186,5 +186,5 @@ fn zero_sources_is_refused() {
     builder.epoch_sources(0);
     let input = builder.input();
     let sums = builder.add_node(input, ordered_node("sum", FloatSum));
-    assert!(Piper::start(PiperConfig::default(), builder.finish(sums)).is_err());
+    assert!(Pipefitter::start(PipefitterConfig::default(), builder.finish(sums)).is_err());
 }

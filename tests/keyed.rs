@@ -1,16 +1,16 @@
 //! Keyed routing: partitioned links, per-key state, rebalancing.
 
-use piper::{
-    Budget, Charge, KeyStep, KeyedNode, NodeContext, PipelineGraphBuilder, Piper, PiperConfig,
-    PiperError, keyed_node,
+use pipefitter::{
+    Budget, Charge, KeyStep, KeyedNode, NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig,
+    PipefitterError, keyed_node,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
-fn config() -> PiperConfig {
-    PiperConfig {
+fn config() -> PipefitterConfig {
+    PipefitterConfig {
         sample_interval: Duration::from_millis(2),
         poll_interval: Duration::from_millis(1),
         global_worker_cap: None,
@@ -152,8 +152,8 @@ fn every_key_reaches_exactly_one_worker() {
         input,
         keyed_node("reduce", reducer.clone()).fixed_threads(8),
     );
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let sender = piper.sender();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let sender = pipefitter.sender();
     for round in 0..4u64 {
         for key in 0..KEYS {
             sender
@@ -165,7 +165,7 @@ fn every_key_reaches_exactly_one_worker() {
                 .unwrap();
         }
     }
-    let receiver = piper.receiver();
+    let receiver = pipefitter.receiver();
     let mut results = Vec::new();
     for _ in 0..KEYS {
         results.push(receiver.recv().unwrap());
@@ -179,8 +179,8 @@ fn every_key_reaches_exactly_one_worker() {
     workers.dedup();
     assert_eq!(workers.len(), 8, "all eight workers got keys");
     drop(seen);
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
 }
 
 /// Exactly one start and one end per key, and everything a key held
@@ -198,8 +198,8 @@ fn one_start_and_one_end_per_key_and_memory_is_freed() {
         input,
         keyed_node("reduce", reducer.clone()).fixed_threads(4),
     );
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let sender = piper.sender();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let sender = pipefitter.sender();
     // Every key gets three items; only the even keys are told they ended.
     for round in 0..3u64 {
         for key in 0..KEYS {
@@ -212,7 +212,7 @@ fn one_start_and_one_end_per_key_and_memory_is_freed() {
                 .unwrap();
         }
     }
-    let receiver = piper.receiver();
+    let receiver = pipefitter.receiver();
     let mut ended = Vec::new();
     for _ in 0..KEYS / 2 {
         ended.push(receiver.recv().unwrap().key);
@@ -225,7 +225,7 @@ fn one_start_and_one_end_per_key_and_memory_is_freed() {
         thread::sleep(Duration::from_millis(1));
     }
     loop {
-        let snapshot = piper.get_telemetry();
+        let snapshot = pipefitter.get_telemetry();
         let keys = snapshot.nodes[0].keys.clone().unwrap();
         if keys.keys_open == KEYS as u64 / 2 {
             assert_eq!(keys.keys_started, KEYS as u64);
@@ -236,12 +236,12 @@ fn one_start_and_one_end_per_key_and_memory_is_freed() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(1));
     }
-    piper.shutdown();
+    pipefitter.shutdown();
     let mut at_shutdown = Vec::new();
     while let Ok(result) = receiver.recv() {
         at_shutdown.push(result.key);
     }
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
     assert_eq!(at_shutdown.len(), KEYS as usize / 2);
     assert!(at_shutdown.iter().all(|key| key % 2 == 1));
     let starts = reducer.starts.lock().unwrap();
@@ -295,16 +295,16 @@ fn run_reduce(scaling: bool) -> ScalingRun {
     };
     let input = builder.input();
     let output = builder.add_node(input, spec);
-    let piper = Piper::start(
-        PiperConfig {
+    let pipefitter = Pipefitter::start(
+        PipefitterConfig {
             global_worker_cap: Some(12),
             ..config()
         },
         builder.finish(output),
     )
     .unwrap();
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     let feeder = {
         let items = items.clone();
         thread::spawn(move || {
@@ -328,23 +328,23 @@ fn run_reduce(scaling: bool) -> ScalingRun {
     while results.len() < 400 {
         match receiver.recv_timeout(Duration::from_millis(5)) {
             Ok(result) => results.push(result),
-            Err(piper::RecvOutputError::Timeout) => {}
+            Err(pipefitter::RecvOutputError::Timeout) => {}
             Err(error) => {
                 // The pipeline stopped: say why.
-                piper.shutdown();
-                panic!("{error}: {:?}", piper.join().err());
+                pipefitter.shutdown();
+                panic!("{error}: {:?}", pipefitter.join().err());
             }
         }
-        let threads = piper.get_telemetry().nodes[0].active_threads;
+        let threads = pipefitter.get_telemetry().nodes[0].active_threads;
         peak = peak.max(threads);
         shrank |= threads < last;
         last = threads;
     }
     feeder.join().unwrap();
-    let snapshot = piper.get_telemetry();
+    let snapshot = pipefitter.get_telemetry();
     let keys = snapshot.nodes[0].keys.clone().unwrap();
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
     results.sort();
     ScalingRun {
         results,
@@ -382,7 +382,7 @@ fn keyed_node_graph_rules() {
     let output = builder.add_node(input, keyed_node("a", reducer.clone()));
     builder.add_node_to(input, keyed_node("b", reducer), output);
     assert!(matches!(
-        Piper::start(config(), builder.finish(output)),
-        Err(PiperError::InvalidGraph { .. })
+        Pipefitter::start(config(), builder.finish(output)),
+        Err(PipefitterError::InvalidGraph { .. })
     ));
 }

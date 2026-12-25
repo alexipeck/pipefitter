@@ -7,7 +7,7 @@
 //! memory anyway.
 //!
 //! The run is done twice, without and with the budget, and prints the heap's
-//! peak for each (counted exactly by `piper::testing::CountingAllocator`).
+//! peak for each (counted exactly by `pipefitter::testing::CountingAllocator`).
 //!
 //! ```bash
 //! cargo run --release --example memory_budget
@@ -16,8 +16,8 @@
 //! For a larger graph with reservations, a cache and a keyed stage, see
 //! `examples/large_items.rs`.
 
-use piper::testing::{CountingAllocator, HeapWatch};
-use piper::{IntoNodeSpec, NodeContext, PipelineGraphBuilder, Piper, PiperConfig, inline_node};
+use pipefitter::testing::{CountingAllocator, HeapWatch};
+use pipefitter::{IntoNodeSpec, NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig, inline_node};
 use std::time::{Duration, Instant};
 
 #[global_allocator]
@@ -67,8 +67,8 @@ fn run(budget_mib: Option<u64>) -> Result<(), Box<dyn std::error::Error>> {
 
     let watch = HeapWatch::start();
     let started = Instant::now();
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output))?;
-    let results = piper.run_all(0..ITEMS)?;
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output))?;
+    let results = pipefitter.run_all(0..ITEMS)?;
     let report = watch.finish();
     println!(
         "{:<18} {} items in {:.2} s, heap peak {:>4} MiB{}",

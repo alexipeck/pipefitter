@@ -1,4 +1,4 @@
-//! Piper runs a graph of processing stages on threads, and decides while it
+//! Pipefitter runs a graph of processing stages on threads, and decides while it
 //! runs how many workers each stage gets and how much memory each may hold.
 //!
 //! - **Scaling:** [`PipelineGraphBuilder::flow_scaling`] sizes every node from
@@ -12,11 +12,11 @@
 //!   worker.
 //! - **Pipelines from a description:** [`describe()`] and `describe!` build
 //!   a chain of stages from what each does, with flow scaling and batching.
-//! - **Profiles:** [`Piper::profile`] keeps what a run measured, for the next
+//! - **Profiles:** [`Pipefitter::profile`] keeps what a run measured, for the next
 //!   run to start from.
 //! - **Devices:** the `device` module (feature `device`) runs a GPU or other
 //!   submit-and-poll device as a stage.
-//! - **Telemetry:** [`Piper::get_telemetry`] and a CSV log say where each
+//! - **Telemetry:** [`Pipefitter::get_telemetry`] and a CSV log say where each
 //!   node's time goes.
 //!
 //! The README has the full guide and a table of which features combine.
@@ -24,10 +24,10 @@
 //! # Example
 //!
 //! ```
-//! use piper::{IntoNodeSpec, NodeContext, PipelineGraphBuilder, Piper, PiperConfig, inline_node};
+//! use pipefitter::{IntoNodeSpec, NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig, inline_node};
 //!
 //! // A parallel map, results in input order.
-//! let squares = piper::parallel_map(0..100u64, 4, |x| Ok::<_, String>(x * x)).unwrap();
+//! let squares = pipefitter::parallel_map(0..100u64, 4, |x| Ok::<_, String>(x * x)).unwrap();
 //! assert_eq!(squares[9], 81);
 //!
 //! // A two-stage pipeline, sized from measured cost.
@@ -56,8 +56,8 @@
 //! let doubled = builder.add_node(input, double);
 //! let output = builder.add_node(doubled, describe);
 //!
-//! let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-//! let mut outputs = piper.run_all(0..10u64).unwrap(); // arrival order
+//! let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+//! let mut outputs = pipefitter.run_all(0..10u64).unwrap(); // arrival order
 //! outputs.sort_by_key(|s| s.parse::<u64>().unwrap());
 //! assert_eq!(outputs.first().map(String::as_str), Some("0"));
 //! assert_eq!(outputs.last().map(String::as_str), Some("18"));
@@ -71,13 +71,13 @@ compile_error!("enable `channel-kanal` or `channel-crossbeam`");
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use std::any::Any;
-#[cfg(feature = "feeder")]
+#[cfg(feature = "flowline")]
 use std::collections::HashMap;
 use std::fmt::{Debug, Display};
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
 use std::marker::PhantomData;
-#[cfg(feature = "feeder")]
+#[cfg(feature = "flowline")]
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -120,7 +120,7 @@ pub use convenience::{VERSION, parallel_map};
 #[cfg(feature = "epoch-data")]
 pub use epoch_data::EpochDataError;
 #[cfg(feature = "control")]
-pub use control::{ControlError, PiperControl};
+pub use control::{ControlError, PipefitterControl};
 #[cfg(feature = "error-policy")]
 pub use error_policy::{ErrorCount, ErrorReceiver, NodeError, OnError, REPORT_QUEUE};
 pub use resources::available_memory_bytes;
@@ -142,9 +142,9 @@ pub use parking_lot;
 /// settings, shared tables, thread limits worked out at run time.
 ///
 /// ```
-/// use piper::{Node, NodeContext, map_stage};
+/// use pipefitter::{Node, NodeContext, map_stage};
 ///
-/// piper::describe! {
+/// pipefitter::describe! {
 ///     /// Counts the words of each line.
 ///     pub struct WordCounts {
 ///         type Error = String;          // optional; `String` when left out
@@ -170,7 +170,7 @@ pub use parking_lot;
 ///     }
 /// }
 ///
-/// # fn main() -> Result<(), piper::PiperError<String>> {
+/// # fn main() -> Result<(), pipefitter::PipefitterError<String>> {
 /// let separator = ' ';                  // known only at run time
 /// let counts = WordCounts {
 ///     split: Split { separator },
@@ -193,10 +193,10 @@ pub use parking_lot;
 ///   ([`Description::in_flight`]).
 /// - `profile = "file.json";`: keep a profile in this file
 ///   ([`Description::profile`]).
-/// - `batching = piper::Batching::Off;`: whether inputs go through the
+/// - `batching = pipefitter::Batching::Off;`: whether inputs go through the
 ///   stages in batches and who chooses the size ([`Description::batching`]).
-///   Left out, Piper measures and decides; [`Batching`] says when to set it.
-/// - `backlog_limit = piper::BacklogLimit::Unbounded;`: how many inputs may
+///   Left out, Pipefitter measures and decides; [`Batching`] says when to set it.
+/// - `backlog_limit = pipefitter::BacklogLimit::Unbounded;`: how many inputs may
 ///   wait in the queues before the feed waits
 ///   ([`Description::backlog_limit`]). Left out, the feed waits at a
 ///   default count; [`BacklogLimit`] says when to set it.
@@ -234,10 +234,10 @@ pub use parking_lot;
 /// bare name is enough:
 ///
 /// ```
-/// piper::describe! { struct Lengths { measure: String => usize } }
+/// pipefitter::describe! { struct Lengths { measure: String => usize } }
 ///
 /// fn lengths(unit: usize) -> Lengths {
-///     Lengths { measure: piper::map_stage(move |line: String| Ok(line.len() / unit)) }
+///     Lengths { measure: pipefitter::map_stage(move |line: String| Ok(line.len() / unit)) }
 /// }
 /// assert_eq!(lengths(2).run(["abcd".to_string()]).unwrap(), [2]);
 /// ```
@@ -250,27 +250,27 @@ pub use parking_lot;
 /// A stage that gives the wrong type does not compile:
 ///
 /// ```compile_fail
-/// piper::describe! {
+/// pipefitter::describe! {
 ///     struct Lengths {
 ///         measure: String => usize,
 ///     }
 /// }
 /// // `measure` is declared to give `usize`; this gives a `String`.
-/// let _ = Lengths { measure: piper::map_stage(|line: String| Ok::<_, String>(line)) }.describe();
+/// let _ = Lengths { measure: pipefitter::map_stage(|line: String| Ok::<_, String>(line)) }.describe();
 /// ```
 ///
 /// Nor does a chain whose types do not meet:
 ///
 /// ```compile_fail
-/// piper::describe! {
+/// pipefitter::describe! {
 ///     struct Broken {
 ///         first: u8 => u16,
 ///         second: u32 => u64,   // takes `u32`, but `first` gives `u16`
 ///     }
 /// }
 /// let _ = Broken {
-///     first: piper::map_stage(|x: u8| Ok::<_, String>(x as u16)),
-///     second: piper::map_stage(|x: u32| Ok::<_, String>(x as u64)),
+///     first: pipefitter::map_stage(|x: u8| Ok::<_, String>(x as u16)),
+///     second: pipefitter::map_stage(|x: u32| Ok::<_, String>(x as u64)),
 /// }
 /// .describe();
 /// ```
@@ -288,7 +288,7 @@ macro_rules! describe {
 }
 
 #[doc(hidden)]
-pub use piper_macros::describe as __describe;
+pub use pipefitter_macros::describe as __describe;
 
 /// Counts the items waiting in a pipeline's links at the moment it is
 /// called: those sent into a link and not yet taken from it, the output link
@@ -319,62 +319,62 @@ type BoxedAny = Box<dyn Any + Send>;
 type DynAcquire = Arc<dyn Any + Send + Sync>;
 type AcquireFn<Out> = dyn Fn() -> Out + Send + Sync + 'static;
 
-/// The result type of Piper's own calls: `Ok(T)` or a [`PiperError`]. `E` is
+/// The result type of Pipefitter's own calls: `Ok(T)` or a [`PipefitterError`]. `E` is
 /// the error type of the pipeline's nodes (`String` by default), not the whole
 /// error.
-pub type Result<T, E = String> = std::result::Result<T, PiperError<E>>;
+pub type Result<T, E = String> = std::result::Result<T, PipefitterError<E>>;
 
-/// Every error Piper returns: from [`Piper::start`] when a graph is refused,
-/// from [`Piper::join`] when a run stopped on a failure, and from [`Pipe`].
+/// Every error Pipefitter returns: from [`Pipefitter::start`] when a graph is refused,
+/// from [`Pipefitter::join`] when a run stopped on a failure, and from [`Pipe`].
 ///
 /// `E` is the error type of the pipeline's nodes (`String` by default). The
 /// variants that carry an `E` hold an error a node returned;
-/// [`PiperError::user_error`] and [`PiperError::into_user_error`] give it
-/// back, and [`PiperError::source_name`] names the node or worker it came
+/// [`PipefitterError::user_error`] and [`PipefitterError::into_user_error`] give it
+/// back, and [`PipefitterError::source_name`] names the node or worker it came
 /// from. The enum is `#[non_exhaustive]`: a `match` on it needs a wildcard
 /// arm.
 ///
 /// In the variants below, `worker` is the name of the thread that failed. For
-/// a pipeline node it reads `node/piper-worker-N` (worker threads are pooled
+/// a pipeline node it reads `node/pipe-worker-N` (worker threads are pooled
 /// and numbered, so the node's name is put in front); for [`Pipe`] it reads
-/// `pipe-worker-N`; for Piper's own threads it is `piper-supervisor`,
-/// `piper-telemetry-log` or `piper-collect` (the collecting thread of
-/// [`Piper::run_all`] and [`parallel_map`]). In a few places it is a bare
-/// `piper-worker-N` or the node's name alone.
+/// `pipe-worker-N`; for Pipefitter's own threads it is `pipe-supervisor`,
+/// `pipe-telemetry-log` or `pipe-collect` (the collecting thread of
+/// [`Pipefitter::run_all`] and [`parallel_map`]). In a few places it is a bare
+/// `pipe-worker-N` or the node's name alone.
 #[derive(Debug, Error)]
 #[non_exhaustive]
-pub enum PiperError<E: Debug + Display = String> {
+pub enum PipefitterError<E: Debug + Display = String> {
     /// [`Pipe::new`] was asked for zero workers (`PipeConfig::num_workers`).
     /// Only `Pipe` returns this.
     #[error("worker count must be greater than 0")]
     ZeroWorkers,
 
-    /// [`Piper::start`] was given a graph with no nodes.
-    #[error("Piper requires at least one node")]
+    /// [`Pipefitter::start`] was given a graph with no nodes.
+    #[error("Pipefitter requires at least one node")]
     NoNodes,
 
-    /// The graph or its settings break one of Piper's rules; `message` says
-    /// which. Returned by [`Piper::start`], which is where a graph is checked:
+    /// The graph or its settings break one of Pipefitter's rules; `message` says
+    /// which. Returned by [`Pipefitter::start`], which is where a graph is checked:
     /// a node naming a link outside the graph, a cycle, a bounded link of
     /// capacity 0, a byte bound or budget on a link with no weight, a keyed
     /// node that is not the only reader of its link, a budget smaller than one
     /// declared item, a feature that epoch mode does not support, and so on.
-    /// [`Piper::epoch_sender`] also returns it, when epoch mode is off or
+    /// [`Pipefitter::epoch_sender`] also returns it, when epoch mode is off or
     /// every epoch sender has been taken.
-    #[error("Piper graph is invalid: {message}")]
+    #[error("Pipefitter graph is invalid: {message}")]
     InvalidGraph {
         /// Which rule was broken.
         message: String,
     },
 
     /// A node asked for zero threads where at least one is needed, as with
-    /// `fixed_threads(0)`. Returned by [`Piper::start`].
+    /// `fixed_threads(0)`. Returned by [`Pipefitter::start`].
     #[error("node thread count must be greater than 0")]
     InvalidThreadCount,
 
     /// The settings of the weighted branch named `branch` are invalid;
     /// `message` says how (`target_queue_seconds` must be positive and finite,
-    /// `ewma_half_life` must be above zero). Returned by [`Piper::start`].
+    /// `ewma_half_life` must be above zero). Returned by [`Pipefitter::start`].
     #[error("invalid weighted branch `{branch}` config: {message}")]
     InvalidWeightedBranchConfig {
         /// The weighted branch's name.
@@ -383,12 +383,12 @@ pub enum PiperError<E: Debug + Display = String> {
         message: String,
     },
 
-    /// An output link of the weighted branch named `branch` was made a feeder
-    /// link (feature `feeder`), which a weighted branch cannot write to.
+    /// An output link of the weighted branch named `branch` was made a flowline
+    /// link (feature `flowline`), which a weighted branch cannot write to.
     /// `link` is 0 for the branch's left output and 1 for its right, not a
-    /// graph link index. Returned by [`Piper::start`].
-    #[error("weighted branch `{branch}` output link {link} cannot use feeder")]
-    UnsupportedWeightedBranchFeederOutput {
+    /// graph link index. Returned by [`Pipefitter::start`].
+    #[error("weighted branch `{branch}` output link {link} cannot use flowline")]
+    UnsupportedWeightedBranchFlowlineOutput {
         /// The weighted branch's name.
         branch: String,
         /// 0 for the branch's left output, 1 for its right.
@@ -396,15 +396,15 @@ pub enum PiperError<E: Debug + Display = String> {
     },
 
     /// The operating system refused to start a thread. Returned by
-    /// [`Pipe::new`], by [`Piper::start`] for the supervisor or the telemetry
-    /// log thread, by [`Piper::run_all`] and [`parallel_map`] for their
-    /// collecting thread, and by [`Piper::join`] when a worker could not be
+    /// [`Pipe::new`], by [`Pipefitter::start`] for the supervisor or the telemetry
+    /// log thread, by [`Pipefitter::run_all`] and [`parallel_map`] for their
+    /// collecting thread, and by [`Pipefitter::join`] when a worker could not be
     /// added while the pipeline ran. (A starting worker that cannot be started makes
-    /// `start` fail with [`PiperError::Internal`].)
+    /// `start` fail with [`PipefitterError::Internal`].)
     #[error("failed to spawn worker thread `{worker}`")]
     SpawnFailed {
-        /// The name the thread was to have, such as `piper-supervisor` or
-        /// `piper-worker-3`.
+        /// The name the thread was to have, such as `pipe-supervisor` or
+        /// `pipe-worker-3`.
         worker: String,
         /// The error from the operating system.
         #[source]
@@ -416,7 +416,7 @@ pub enum PiperError<E: Debug + Display = String> {
     /// `message` is the panic's message. For [`Pipe`], whose closures run
     /// uncaught, a panic in `init`, `process` or `finalize` is reported this
     /// way by [`Pipe::join`]. A panic inside a pipeline node is
-    /// [`PiperError::NodePanicked`] instead.
+    /// [`PipefitterError::NodePanicked`] instead.
     #[error("worker thread `{worker}` panicked: {message}")]
     WorkerPanicked {
         /// The thread's name.
@@ -427,7 +427,7 @@ pub enum PiperError<E: Debug + Display = String> {
 
     /// [`Node::init`] (or the `init` closure of [`inline_node`] or
     /// [`Pipe::new`]) returned `error` in the thread `worker`. For a pipeline
-    /// this comes from [`Piper::join`], not from `start`, because `init` runs
+    /// this comes from [`Pipefitter::join`], not from `start`, because `init` runs
     /// on the worker after `start` has returned; an [`ordered_node`] is the
     /// exception.
     #[error("init closure failed in worker `{worker}`: {error}")]
@@ -462,7 +462,7 @@ pub enum PiperError<E: Debug + Display = String> {
 
     /// The merge function of [`node_with_state_merge`] returned `error`, while
     /// a retired worker's state was merged in the thread `worker`, or in
-    /// [`PiperWithState::join_merged`] (then `worker` is `piper-supervisor`).
+    /// [`PipefitterWithState::join_merged`] (then `worker` is `pipe-supervisor`).
     #[error("merge closure failed in worker `{worker}`: {error}")]
     UserMerge {
         /// The thread the closure ran in.
@@ -500,12 +500,12 @@ pub enum PiperError<E: Debug + Display = String> {
         error: E,
     },
 
-    /// Piper itself failed or was put in a state it cannot continue from;
+    /// Pipefitter itself failed or was put in a state it cannot continue from;
     /// `message` says what and `worker` names the thread (often
-    /// `piper-supervisor`). Examples: a link closed while the pipeline was
+    /// `pipe-supervisor`). Examples: a link closed while the pipeline was
     /// still running, the workers did not start within 10 s, or the `State`
     /// type given to `finish_with_state` is not the last node's state type.
-    #[error("internal Piper failure in worker `{worker}`: {message}")]
+    #[error("internal Pipefitter failure in worker `{worker}`: {message}")]
     Internal {
         /// The thread that found the failure.
         worker: String,
@@ -515,9 +515,9 @@ pub enum PiperError<E: Debug + Display = String> {
 
     /// The CSV telemetry log could not be created (which includes a file that
     /// already exists at its path) or written; `message` has the path and the
-    /// cause. Creating fails at [`Piper::start`]; a failed write aborts the
-    /// run and is returned by [`Piper::join`].
-    #[error("Piper telemetry failure: {message}")]
+    /// cause. Creating fails at [`Pipefitter::start`]; a failed write aborts the
+    /// run and is returned by [`Pipefitter::join`].
+    #[error("Pipefitter telemetry failure: {message}")]
     Telemetry {
         /// The path and the cause.
         message: String,
@@ -529,7 +529,7 @@ pub enum PiperError<E: Debug + Display = String> {
     NodePanicked {
         /// The node's name.
         node: String,
-        /// The worker thread, as `node/piper-worker-N`. For an external node
+        /// The worker thread, as `node/pipe-worker-N`. For an external node
         /// it repeats the node's name.
         worker: String,
         /// The epoch of the item being processed, when the item was tagged.
@@ -575,7 +575,7 @@ pub enum PiperError<E: Debug + Display = String> {
 #[derive(Clone)]
 pub struct PipeConfig {
     /// How many worker threads to start. 0 is refused with
-    /// [`PiperError::ZeroWorkers`].
+    /// [`PipefitterError::ZeroWorkers`].
     pub num_workers: usize,
     /// How long an idle worker waits for a message before it looks at `cancel`
     /// again. It bounds how quickly an idle worker notices a cancel.
@@ -589,7 +589,7 @@ pub struct PipeConfig {
 }
 
 /// A fixed set of worker threads that fold messages into per-worker storage.
-/// It is a smaller primitive than [`Piper`] and separate from it: one stage,
+/// It is a smaller primitive than [`Pipefitter`] and separate from it: one stage,
 /// no graph, no scaling, no telemetry.
 ///
 /// All workers read one unbounded queue, so each message goes to exactly one
@@ -606,7 +606,7 @@ where
     sender: channel::Sender<Msg>,
     workers: Vec<(
         String,
-        JoinHandle<std::result::Result<Output, PiperError<UserErr>>>,
+        JoinHandle<std::result::Result<Output, PipefitterError<UserErr>>>,
     )>,
 }
 
@@ -629,10 +629,10 @@ where
     /// The closures are shared by all workers, hence `Fn + Send + Sync`. An
     /// error from `init` or `process` ends that worker only: the others carry
     /// on, and [`Pipe::join`] reports the error. Panics in the closures are
-    /// not caught here; `join` reports them as [`PiperError::WorkerPanicked`].
+    /// not caught here; `join` reports them as [`PipefitterError::WorkerPanicked`].
     ///
-    /// Fails with [`PiperError::ZeroWorkers`] for 0 workers and
-    /// [`PiperError::SpawnFailed`] if a thread cannot be started.
+    /// Fails with [`PipefitterError::ZeroWorkers`] for 0 workers and
+    /// [`PipefitterError::SpawnFailed`] if a thread cannot be started.
     pub fn new<Storage, Init, Process, Finalize>(
         config: PipeConfig,
         init: Init,
@@ -646,7 +646,7 @@ where
         Finalize: Fn(Storage) -> std::result::Result<Output, UserErr> + Send + Sync + 'static,
     {
         if config.num_workers == 0 {
-            return Err(PiperError::ZeroWorkers);
+            return Err(PipefitterError::ZeroWorkers);
         }
 
         let (sender, receiver) = channel::unbounded::<Msg>();
@@ -668,8 +668,8 @@ where
             let worker = thread::Builder::new()
                 .name(name.clone())
                 .spawn(
-                    move || -> std::result::Result<Output, PiperError<UserErr>> {
-                        let mut storage = init().map_err(|error| PiperError::UserInit {
+                    move || -> std::result::Result<Output, PipefitterError<UserErr>> {
+                        let mut storage = init().map_err(|error| PipefitterError::UserInit {
                             worker: thread_name.clone(),
                             error,
                         })?;
@@ -679,7 +679,7 @@ where
                             }
                             match receiver.recv_timeout(poll_interval) {
                                 Ok(msg) => process(&mut storage, msg).map_err(|error| {
-                                    PiperError::UserProcess {
+                                    PipefitterError::UserProcess {
                                         worker: thread_name.clone(),
                                         error,
                                     }
@@ -688,13 +688,13 @@ where
                                 Err(channel::RecvTimeoutError::Closed) => break,
                             }
                         }
-                        finalize(storage).map_err(|error| PiperError::UserFinalize {
+                        finalize(storage).map_err(|error| PipefitterError::UserFinalize {
                             worker: thread_name.clone(),
                             error,
                         })
                     },
                 )
-                .map_err(|source| PiperError::SpawnFailed {
+                .map_err(|source| PipefitterError::SpawnFailed {
                     worker: name.clone(),
                     source,
                 })?;
@@ -728,9 +728,9 @@ where
     /// It blocks until the workers end: when the queue is empty and every
     /// clone from [`Pipe::sender`] has been dropped, or when
     /// `PipeConfig::cancel` is set. If a worker failed, the first failure in
-    /// worker order is returned ([`PiperError::UserInit`],
-    /// [`PiperError::UserProcess`], [`PiperError::UserFinalize`], or
-    /// [`PiperError::WorkerPanicked`] for a panic) and the workers after it
+    /// worker order is returned ([`PipefitterError::UserInit`],
+    /// [`PipefitterError::UserProcess`], [`PipefitterError::UserFinalize`], or
+    /// [`PipefitterError::WorkerPanicked`] for a panic) and the workers after it
     /// are not waited for.
     pub fn join(self) -> Result<Vec<Output>, UserErr> {
         drop(self.sender);
@@ -738,7 +738,7 @@ where
         for (name, worker) in self.workers {
             let inner_result = worker
                 .join()
-                .map_err(|payload| PiperError::WorkerPanicked {
+                .map_err(|payload| PipefitterError::WorkerPanicked {
                     worker: name.clone(),
                     message: panic_payload_to_string(payload),
                 })?;
@@ -749,11 +749,11 @@ where
     }
 }
 
-/// Settings for [`Piper::start`]. `PiperConfig::default()` suits most
+/// Settings for [`Pipefitter::start`]. `PipefitterConfig::default()` suits most
 /// pipelines. Each field has a builder-style setter of the same name, so
-/// `PiperConfig::default().global_worker_cap(16)` needs no struct literal.
+/// `PipefitterConfig::default().global_worker_cap(16)` needs no struct literal.
 #[derive(Clone, Debug)]
-pub struct PiperConfig {
+pub struct PipefitterConfig {
     /// How often the supervisor samples queues and workers, makes one scaling
     /// decision and refreshes the telemetry snapshot. Default 10 ms. The
     /// supervisor sleeps this long between samples, so the real period is a
@@ -778,7 +778,7 @@ pub struct PiperConfig {
     pub csv_telemetry: Option<TelemetryLogConfig>,
 }
 
-impl Default for PiperConfig {
+impl Default for PipefitterConfig {
     fn default() -> Self {
         Self {
             sample_interval: Duration::from_millis(10),
@@ -790,18 +790,18 @@ impl Default for PiperConfig {
 }
 
 /// Where and how often the CSV telemetry log is written
-/// (`PiperConfig::csv_telemetry`). A thread named `piper-telemetry-log`
+/// (`PipefitterConfig::csv_telemetry`). A thread named `pipe-telemetry-log`
 /// appends one row per `interval` with the values of the latest
-/// [`PiperSnapshot`], flushes it, and writes a last row when the pipeline
-/// stops. If a write fails, the pipeline is aborted and [`Piper::join`]
-/// returns [`PiperError::Telemetry`].
+/// [`PipefitterSnapshot`], flushes it, and writes a last row when the pipeline
+/// stops. If a write fails, the pipeline is aborted and [`Pipefitter::join`]
+/// returns [`PipefitterError::Telemetry`].
 #[derive(Clone, Debug)]
 pub struct TelemetryLogConfig {
-    /// The file to create. It must not exist yet: [`Piper::start`] fails with
-    /// [`PiperError::Telemetry`] rather than overwrite a log.
+    /// The file to create. It must not exist yet: [`Pipefitter::start`] fails with
+    /// [`PipefitterError::Telemetry`] rather than overwrite a log.
     pub path: PathBuf,
     /// Time between rows. A row repeats the last snapshot, so an interval
-    /// shorter than `PiperConfig::sample_interval` adds no detail.
+    /// shorter than `PipefitterConfig::sample_interval` adds no detail.
     pub interval: Duration,
 }
 
@@ -876,16 +876,16 @@ impl QueueTrend {
     }
 }
 
-/// One link's part of a [`PiperSnapshot`]. `len` and the byte counts are read
+/// One link's part of a [`PipefitterSnapshot`]. `len` and the byte counts are read
 /// when the snapshot is made; the rates and the trend come from the
 /// supervisor's samples and stay at zero and `Starved` in fixed mode.
 #[derive(Clone, Debug)]
 pub struct LinkSnapshot {
     /// The link's number: 0 is the pipeline input, and [`GraphLink::index`]
-    /// gives it for any link. Also its position in [`PiperSnapshot::links`].
+    /// gives it for any link. Also its position in [`PipefitterSnapshot::links`].
     pub index: usize,
     /// Items queued on the link now. For the input link of a keyed node it is
-    /// the sum over the workers' queues. A feeder link cannot say and reads 0.
+    /// the sum over the workers' queues. A flowline link cannot say and reads 0.
     pub len: usize,
     /// Sum of the weights of the queued items (weighted links; else 0).
     pub bytes: u64,
@@ -934,12 +934,12 @@ pub struct NodeScalePolicy {
     /// link is growing, as long as it runs fewer workers than the scaler wants
     /// for it and neither its output link nor the pipeline's output link is
     /// growing. Default 1.0. Flow scaling does not use it.
-    /// [`Piper::start`] refuses a negative number and one that is none.
+    /// [`Pipefitter::start`] refuses a negative number and one that is none.
     pub target_queue_seconds: f64,
     /// Anchor scaling: the node counts as under-used while its backlog is at
     /// or below this many seconds and its busy ratio is below
     /// `underutilized_busy_ratio`. Flow scaling: the time in which the node is
-    /// sized to work its queue off. Default 0.25. [`Piper::start`] refuses
+    /// sized to work its queue off. Default 0.25. [`Pipefitter::start`] refuses
     /// a negative number and one that is none.
     pub low_queue_seconds: f64,
     /// How long the node must stay under-used (anchor scaling), or above its
@@ -948,7 +948,7 @@ pub struct NodeScalePolicy {
     pub scale_down_after: Duration,
     /// Anchor scaling: the [`NodeSnapshot::busy_ratio`] below which a node
     /// with a short backlog counts as under-used. Default 0.35. Flow scaling
-    /// does not use it. [`Piper::start`] refuses anything but 0 to 1; with 0
+    /// does not use it. [`Pipefitter::start`] refuses anything but 0 to 1; with 0
     /// anchor scaling never takes a worker from the node.
     pub underutilized_busy_ratio: f64,
 }
@@ -1010,7 +1010,7 @@ pub enum NodeThreadPolicyKind {
     ImplicitSupport,
 }
 
-/// One node's part of a [`PiperSnapshot`].
+/// One node's part of a [`PipefitterSnapshot`].
 ///
 /// The measured fields (`busy_ratio`, `service_time`, `per_worker_throughput`,
 /// `desired_workers`, `backlog_seconds` and the two external rates) come from
@@ -1018,18 +1018,18 @@ pub enum NodeThreadPolicyKind {
 /// keep their starting values and only `active_threads`, `processed_count`,
 /// `time` and `keys` change.
 ///
-/// Piper runs no workers for an external node (or a device node, which is
+/// Pipefitter runs no workers for an external node (or a device node, which is
 /// built on one), so such a node reads 0 workers, 0 processed and an empty
 /// `time`; its own loop keeps its counters, and its traffic shows in the two
 /// external rates and in its links.
 #[derive(Clone, Debug)]
 pub struct NodeSnapshot {
-    /// The node's position in [`PiperSnapshot::nodes`]: nodes are numbered in
+    /// The node's position in [`PipefitterSnapshot::nodes`]: nodes are numbered in
     /// the order they were added to the builder.
     pub index: usize,
     /// The name the node was given.
     pub name: String,
-    /// The link the node reads, as an index into [`PiperSnapshot::links`].
+    /// The link the node reads, as an index into [`PipefitterSnapshot::links`].
     pub input_link: usize,
     /// The link the node writes. For a weighted branch, its left output.
     pub output_link: usize,
@@ -1201,11 +1201,11 @@ pub enum AnchorPressureReason {
     BudgetPressure,
 }
 
-/// One anchor node's part of a [`PiperSnapshot`]: a node built with
+/// One anchor node's part of a [`PipefitterSnapshot`]: a node built with
 /// [`anchor`].
 #[derive(Clone, Debug)]
 pub struct AnchorSnapshot {
-    /// The anchor's index in [`PiperSnapshot::nodes`].
+    /// The anchor's index in [`PipefitterSnapshot::nodes`].
     pub node_index: usize,
     /// The anchor's name.
     pub node_name: String,
@@ -1216,16 +1216,16 @@ pub struct AnchorSnapshot {
     pub last_pressure_reason: Option<AnchorPressureReason>,
 }
 
-/// The pipeline's telemetry at one moment. [`Piper::get_telemetry`] returns a
+/// The pipeline's telemetry at one moment. [`Pipefitter::get_telemetry`] returns a
 /// copy of the latest one.
 ///
-/// The supervisor rewrites it once per sample (`PiperConfig::sample_interval`,
+/// The supervisor rewrites it once per sample (`PipefitterConfig::sample_interval`,
 /// 10 ms by default), so calls closer together than that return the same
 /// values. In fixed mode it is rewritten on worker events and at least every
-/// 50 ms, and the sampled rates stay at zero. [`PiperSnapshot::node`],
+/// 50 ms, and the sampled rates stay at zero. [`PipefitterSnapshot::node`],
 /// `budget`, `pool` and `cache` look entries up by name.
 #[derive(Clone, Debug)]
-pub struct PiperSnapshot {
+pub struct PipefitterSnapshot {
     /// How many times the supervisor has written this snapshot.
     pub(crate) samples: u64,
     /// One entry per link, in link order: `links[i].index == i`, and 0 is the
@@ -1244,7 +1244,7 @@ pub struct PiperSnapshot {
     /// Workers assigned to nodes now, summed over the pipeline. Threads of
     /// external nodes are not counted.
     pub total_active_workers: usize,
-    /// The worker cap in force: `PiperConfig::global_worker_cap` or its
+    /// The worker cap in force: `PipefitterConfig::global_worker_cap` or its
     /// default, after the minimum is applied, or the last value set through
     /// the `control` feature.
     pub global_worker_cap: usize,
@@ -1264,9 +1264,9 @@ pub struct PiperSnapshot {
     /// than they are received. Anchor scaling changes no worker count while
     /// this is true. Always false in fixed mode, which computes no trends.
     pub output_backpressure: bool,
-    /// True once [`Piper::shutdown`] (or `join`) has been called.
+    /// True once [`Pipefitter::shutdown`] (or `join`) has been called.
     pub shutdown_requested: bool,
-    /// True once the pipeline is aborting: [`Piper::abort`] was called or a
+    /// True once the pipeline is aborting: [`Pipefitter::abort`] was called or a
     /// node failed.
     pub abort_requested: bool,
     /// True while the scaler waits for a worker it is adding or retiring to
@@ -1290,23 +1290,23 @@ pub struct PiperSnapshot {
 }
 
 /// The link is closed, so the item was not sent and has been dropped.
-/// [`PiperSender::send`] returns it once `shutdown()` has been called or the
+/// [`PipefitterSender::send`] returns it once `shutdown()` has been called or the
 /// pipeline has stopped; [`ExternalNode::send`] returns it when the node's
 /// output link has closed.
 #[derive(Debug, Error)]
-#[error("Piper input channel is closed")]
+#[error("Pipefitter input channel is closed")]
 pub struct SendInputError;
 
-/// Why [`PiperSender::try_send`] or [`PiperSender::send_timeout`] gave the
+/// Why [`PipefitterSender::try_send`] or [`PipefitterSender::send_timeout`] gave the
 /// input back.
 #[derive(Debug, PartialEq, Eq, Error)]
 pub enum TrySendInputError<T> {
     /// The input link (bounded by count, by bytes or by a budget) had no
     /// room, now or before the timeout.
-    #[error("Piper input is full")]
+    #[error("Pipefitter input is full")]
     Full(T),
     /// The pipeline has shut down or stopped.
-    #[error("Piper input channel is closed")]
+    #[error("Pipefitter input channel is closed")]
     Closed(T),
 }
 
@@ -1326,45 +1326,45 @@ impl<T> TrySendInputError<T> {
 }
 
 /// Why a blocking receive returned no item. Returned by `recv` and
-/// `recv_timeout` of [`PiperReceiver`] and [`ExternalNode`].
+/// `recv_timeout` of [`PipefitterReceiver`] and [`ExternalNode`].
 #[derive(Debug, Error)]
 pub enum RecvOutputError {
     /// No more items will come: every writer of the link has finished and the
     /// queue is empty. For the pipeline's output that is after a shutdown has
     /// drained, or after an abort or a failure.
-    #[error("Piper output channel is closed")]
+    #[error("Pipefitter output channel is closed")]
     Closed,
     /// Nothing arrived within the timeout. The link is still open.
-    #[error("Piper output channel timed out")]
+    #[error("Pipefitter output channel timed out")]
     Timeout,
     /// The item taken from the link was not of the receiver's type, and has
     /// been dropped. The typed links of the builder rule this out for a graph
     /// built through it.
-    #[error("Piper output type mismatch")]
+    #[error("Pipefitter output type mismatch")]
     TypeMismatch,
 }
 
-/// Why a `try_recv` returned no item. Returned by [`PiperReceiver::try_recv`]
+/// Why a `try_recv` returned no item. Returned by [`PipefitterReceiver::try_recv`]
 /// and [`ExternalNode::try_recv`].
 #[derive(Debug, Error)]
 pub enum TryRecvOutputError {
     /// No more items will come: every writer of the link has finished and the
     /// queue is empty.
-    #[error("Piper output channel is closed")]
+    #[error("Pipefitter output channel is closed")]
     Closed,
     /// Nothing is queued right now. The link is still open.
-    #[error("Piper output channel is empty")]
+    #[error("Pipefitter output channel is empty")]
     Empty,
     /// The item taken from the link was not of the receiver's type, and has
     /// been dropped. The typed links of the builder rule this out for a graph
     /// built through it.
-    #[error("Piper output type mismatch")]
+    #[error("Pipefitter output type mismatch")]
     TypeMismatch,
 }
 
 /// Names one external node of a graph and carries its input and output types.
 /// `add_external_node` returns it while the graph is built; after the pipeline
-/// has started, [`Piper::take_external_node`] exchanges it for the
+/// has started, [`Pipefitter::take_external_node`] exchanges it for the
 /// [`ExternalNode`] handle. It is `Copy`.
 pub struct ExternalNodeToken<In, Out>
 where
@@ -1399,7 +1399,7 @@ where
 {
     /// The node's position among the graph's external nodes, in the order they
     /// were added (0 for the first). It is not the node's index in
-    /// [`PiperSnapshot::nodes`].
+    /// [`PipefitterSnapshot::nodes`].
     pub fn index(self) -> usize {
         self.index
     }
@@ -1457,29 +1457,29 @@ impl Drop for ExternalLive {
 }
 
 /// The handle to a stage whose loop the caller runs: on a thread of its own,
-/// in an async runtime, behind a device driver. Piper still owns the stage's
+/// in an async runtime, behind a device driver. Pipefitter still owns the stage's
 /// links, telemetry, cancellation and shutdown; the loop calls
 /// [`ExternalNode::recv`] for its input, does its work, and calls
 /// [`ExternalNode::send`] for each output.
 ///
 /// The stage is declared with [`PipelineGraphBuilder::add_external_node`], and
-/// the handle is taken with [`Piper::take_external_node`] once the pipeline
+/// the handle is taken with [`Pipefitter::take_external_node`] once the pipeline
 /// runs. The handle can be cloned to run several loops; clones share the input
 /// link, so each item goes to one of them.
 ///
 /// - **Ending.** `recv` returns `Closed` when no more input can come; the loop
 ///   then finishes its work, sends what is left and drops the handle.
-///   [`Piper::join`] waits until every handle and clone has been dropped, so a
+///   [`Pipefitter::join`] waits until every handle and clone has been dropped, so a
 ///   handle kept alive (by the thread that calls `join`, say) makes `join`
 ///   wait for ever.
 /// - **Failing.** [`ExternalNode::fail`], [`ExternalNode::fail_panicked`] and
 ///   [`ExternalNode::fail_stuck`] stop the pipeline with the matching error. A
 ///   handle dropped while its thread panics reports the panic itself.
-/// - **Telemetry.** Piper does not run or count the loop's work: the node's
+/// - **Telemetry.** Pipefitter does not run or count the loop's work: the node's
 ///   [`NodeSnapshot`] has `is_external` set, 0 workers, 0 processed and an
 ///   empty time split. Its traffic shows in `external_input_rate`,
 ///   `external_output_rate` and its links.
-/// - **Limits.** Piper does not scale the stage, and epoch mode refuses
+/// - **Limits.** Pipefitter does not scale the stage, and epoch mode refuses
 ///   external nodes at start. A budget charge on an input item ends when the
 ///   item is received, not when the loop is done with it.
 pub struct ExternalNode<In, Out, E = String>
@@ -1653,7 +1653,7 @@ where
     /// pipeline aborts. It fails when the link has closed, and the output is
     /// then dropped. If that happens while the pipeline is neither shutting
     /// down nor aborting, the pipeline is failed and `join` returns
-    /// [`PiperError::Internal`].
+    /// [`PipefitterError::Internal`].
     pub fn send(&self, output: Out) -> std::result::Result<(), SendInputError> {
         match self.output.send(Message::new(output)) {
             Ok(()) => {
@@ -1675,7 +1675,7 @@ where
         }
     }
 
-    /// True once [`Piper::shutdown`] (or `join`) has been called. The loop
+    /// True once [`Pipefitter::shutdown`] (or `join`) has been called. The loop
     /// need not watch it: the end of input arrives through `recv`.
     pub fn is_shutting_down(&self) -> bool {
         self.shutdown.load(Ordering::Acquire)
@@ -1688,14 +1688,14 @@ where
         self.abort.load(Ordering::Acquire)
     }
 
-    /// Aborts the whole pipeline, as [`Piper::abort`] does. No error is
+    /// Aborts the whole pipeline, as [`Pipefitter::abort`] does. No error is
     /// recorded: `join` returns `Ok(())` unless a node failed.
     pub fn abort(&self) {
         self.abort.store(true, Ordering::Release);
     }
 
     /// Fails the pipeline with the loop's own error: the pipeline aborts and
-    /// [`Piper::join`] returns [`PiperError::ExternalNode`] with this node's
+    /// [`Pipefitter::join`] returns [`PipefitterError::ExternalNode`] with this node's
     /// name and `error`.
     pub fn fail(&self, error: E) {
         let _ = self
@@ -1704,7 +1704,7 @@ where
         self.abort.store(true, Ordering::Release);
     }
 
-    /// Fails the pipeline with [`PiperError::NodePanicked`], for an external
+    /// Fails the pipeline with [`PipefitterError::NodePanicked`], for an external
     /// loop that caught a panic (the message is the panic's). A handle
     /// dropped while its thread panics reports this by itself, without the
     /// message. That includes a clone of the handle dropped while a panic
@@ -1719,7 +1719,7 @@ where
         self.abort.store(true, Ordering::Release);
     }
 
-    /// Fails the pipeline with [`PiperError::NodeStuck`], for an external
+    /// Fails the pipeline with [`PipefitterError::NodeStuck`], for an external
     /// loop that gave up on work past a time limit (a device whose slot is
     /// busy past `submit_deadline`, a call that never returns).
     pub fn fail_stuck(&self, message: impl Into<String>) {
@@ -1762,7 +1762,7 @@ impl Drop for BusyGuard {
 const EXTERNAL_SHUTDOWN_POLL: Duration = Duration::from_millis(20);
 
 /// The way items get into a pipeline: it sends onto the pipeline's input link.
-/// [`Piper::sender`] returns one. It is cheap to clone, and clones can be used
+/// [`Pipefitter::sender`] returns one. It is cheap to clone, and clones can be used
 /// from several threads at once; they all feed the same link.
 ///
 /// The input link is unbounded unless the builder bounded it, so by default
@@ -1771,9 +1771,9 @@ const EXTERNAL_SHUTDOWN_POLL: Duration = Duration::from_millis(20);
 /// bound the link with `bounded_link`, `byte_bounded_link` or `charge_link` on
 /// `builder.input()`.
 ///
-/// Dropping every sender does not end the pipeline. Only [`Piper::shutdown`],
-/// [`Piper::join`] or [`Piper::abort`] does.
-pub struct PiperSender<In> {
+/// Dropping every sender does not end the pipeline. Only [`Pipefitter::shutdown`],
+/// [`Pipefitter::join`] or [`Pipefitter::abort`] does.
+pub struct PipefitterSender<In> {
     inner: LinkSender,
     stats: LinkCounters,
     shutdown: Arc<AtomicBool>,
@@ -1782,7 +1782,7 @@ pub struct PiperSender<In> {
     _marker: PhantomData<fn(In)>,
 }
 
-impl<In> Clone for PiperSender<In> {
+impl<In> Clone for PipefitterSender<In> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
@@ -1794,7 +1794,7 @@ impl<In> Clone for PiperSender<In> {
     }
 }
 
-impl<In> PiperSender<In>
+impl<In> PipefitterSender<In>
 where
     In: Send + 'static,
 {
@@ -1894,7 +1894,7 @@ where
 
     /// True once `shutdown()` has been called, or once the pipeline has
     /// stopped and nothing reads the input link any more: a `send` would fail.
-    /// When the input link feeds a keyed node or is a feeder link, only the
+    /// When the input link feeds a keyed node or is a flowline link, only the
     /// shutdown is seen.
     pub fn is_closed(&self) -> bool {
         self.shutdown.load(Ordering::Acquire) || self.inner.is_closed()
@@ -1912,25 +1912,25 @@ pub(crate) fn wait_end(duration: Duration) -> Instant {
 }
 
 /// The way results leave a pipeline: it receives from the pipeline's output
-/// link. [`Piper::receiver`] returns one. It is cheap to clone, and clones can
+/// link. [`Pipefitter::receiver`] returns one. It is cheap to clone, and clones can
 /// be used from several threads; each output goes to exactly one of them, not
 /// to all.
 ///
 /// Outputs come in the order they reach the output link, which with more than
 /// one worker is not the order of the inputs. For results in input order use
-/// [`parallel_map`] or epoch mode ([`Piper::epoch_receiver`]).
+/// [`parallel_map`] or epoch mode ([`Pipefitter::epoch_receiver`]).
 ///
 /// The output link is unbounded unless the builder bounded it, so outputs
 /// nobody receives queue up in memory. If it is bounded, the last node waits
 /// while it is full, and something must keep receiving for the pipeline to
 /// move.
-pub struct PiperReceiver<Out> {
+pub struct PipefitterReceiver<Out> {
     inner: LinkReceiver,
     stats: LinkCounters,
     _marker: PhantomData<fn() -> Out>,
 }
 
-impl<Out> Clone for PiperReceiver<Out> {
+impl<Out> Clone for PipefitterReceiver<Out> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
@@ -1940,7 +1940,7 @@ impl<Out> Clone for PiperReceiver<Out> {
     }
 }
 
-impl<Out> PiperReceiver<Out>
+impl<Out> PipefitterReceiver<Out>
 where
     Out: Send + 'static,
 {
@@ -1962,7 +1962,7 @@ where
         }
     }
 
-    /// Like [`PiperReceiver::recv`], but waits at most `duration` in all.
+    /// Like [`PipefitterReceiver::recv`], but waits at most `duration` in all.
     /// Returns `Timeout` when no output arrived in time and the output link is
     /// still open.
     pub fn recv_timeout(&self, duration: Duration) -> std::result::Result<Out, RecvOutputError> {
@@ -2137,7 +2137,7 @@ where
 /// blocked, not as computing. When the pipeline aborts, a waiting `emit`
 /// returns and the output is dropped. In epoch mode, emitting more than the
 /// node's `max_outputs_per_item` for one tagged input fails the pipeline with
-/// [`PiperError::Epoch`] once `process` returns.
+/// [`PipefitterError::Epoch`] once `process` returns.
 pub struct NodeContext<Out, E = String>
 where
     Out: Send + 'static,
@@ -2303,7 +2303,7 @@ where
     /// with the factory when the list is empty. It never waits. Fill the
     /// buffer and pass it to `emit`. Only a node built with
     /// `with_reusable_output` has a factory: on any other node this panics,
-    /// and the panic fails the pipeline with [`PiperError::NodePanicked`].
+    /// and the panic fails the pipeline with [`PipefitterError::NodePanicked`].
     pub fn acquire_output(&self) -> Out {
         let acquire = self.output_acquire.as_ref().unwrap_or_else(|| {
             panic!("ctx.acquire_output() was called for a node without a reusable output factory")
@@ -2330,7 +2330,7 @@ where
 /// One stage of a pipeline: it takes items of type `Input` and emits items of
 /// type `Output`.
 ///
-/// Piper runs a node on one or more worker threads at once, as many as the
+/// Pipefitter runs a node on one or more worker threads at once, as many as the
 /// scaler gives it. The node value itself is shared by all of them, which is
 /// why the methods take `&self` and the trait needs `Sync`: what is in `self`
 /// is configuration, read by every worker. What one worker changes from item
@@ -2349,9 +2349,9 @@ where
 /// [`inline_node`] builds one from closures instead of an `impl`. A `Node` can
 /// also be passed to `add_node` directly, and is then named after its type.
 ///
-/// An `Err` from any method stops the whole pipeline, and [`Piper::join`]
+/// An `Err` from any method stops the whole pipeline, and [`Pipefitter::join`]
 /// returns it. A panic in any method is caught and does the same, as
-/// [`PiperError::NodePanicked`].
+/// [`PipefitterError::NodePanicked`].
 pub trait Node: Send + Sync + 'static {
     /// The items the node takes from its input link.
     type Input: Send + 'static;
@@ -2376,9 +2376,9 @@ pub trait Node: Send + Sync + 'static {
     /// therefore has several states, and a worker added later starts from a
     /// fresh one, not from a copy.
     ///
-    /// [`Piper::start`] does not wait for it. An `Err` from here
-    /// ([`PiperError::UserInit`]) or a panic stops the pipeline and is
-    /// returned by [`Piper::join`], not by `start`. An [`ordered_node`] is the
+    /// [`Pipefitter::start`] does not wait for it. An `Err` from here
+    /// ([`PipefitterError::UserInit`]) or a panic stops the pipeline and is
+    /// returned by [`Pipefitter::join`], not by `start`. An [`ordered_node`] is the
     /// exception: it has one state for all its workers, made by one call
     /// inside `start`.
     ///
@@ -2395,10 +2395,10 @@ pub trait Node: Send + Sync + 'static {
     /// them, so outputs do not come out in input order (epoch mode restores
     /// it).
     ///
-    /// Returning `Err` stops the pipeline, and [`Piper::join`] returns it as
-    /// [`PiperError::UserProcess`], unless the node has an error policy
+    /// Returning `Err` stops the pipeline, and [`Pipefitter::join`] returns it as
+    /// [`PipefitterError::UserProcess`], unless the node has an error policy
     /// (feature `error-policy`) that skips the item. A panic is caught and
-    /// stops the pipeline as [`PiperError::NodePanicked`]. An abort does not
+    /// stops the pipeline as [`PipefitterError::NodePanicked`]. An abort does not
     /// interrupt the call: a long one should check `ctx.is_aborting()`.
     ///
     /// The wall-clock time spent in here is what telemetry reports as the
@@ -2415,7 +2415,7 @@ pub trait Node: Send + Sync + 'static {
     /// The default does nothing. It runs on the worker's thread, except for an
     /// [`ordered_node`] and for a retirement overtaken by shutdown, where the
     /// supervisor's thread calls it. An `Err` stops the pipeline with
-    /// [`PiperError::UserCleanup`].
+    /// [`PipefitterError::UserCleanup`].
     ///
     /// It is called:
     ///
@@ -2845,7 +2845,7 @@ struct ThreadPolicyHints {
 /// builder-style: each takes the spec and returns it.
 ///
 /// The name shows in telemetry and error messages, and is what lookups by name
-/// use ([`PiperSnapshot::node`]). Names need not be unique, but a lookup finds
+/// use ([`PipefitterSnapshot::node`]). Names need not be unique, but a lookup finds
 /// only the first node of a name.
 ///
 /// The thread setters decide how the node is scaled (see
@@ -3129,8 +3129,8 @@ where
     /// `control` feature can), and this setter wins over every other thread
     /// setter on the same spec, in whatever order they are called.
     /// `fixed_threads(1)` is the way to keep a node from running on two
-    /// threads at once. 0 makes [`Piper::start`] fail with
-    /// [`PiperError::InvalidThreadCount`].
+    /// threads at once. 0 makes [`Pipefitter::start`] fail with
+    /// [`PipefitterError::InvalidThreadCount`].
     ///
     /// Without this or another thread setter the node is an implicit support
     /// node ([`NodeThreadPolicyKind::ImplicitSupport`]), which is not fixed:
@@ -3183,7 +3183,7 @@ where
 
     /// What to do when `process` returns an error (feature `error-policy`):
     /// stop the pipeline (the default), skip the item, or skip it and report
-    /// the error on [`Piper::errors`].
+    /// the error on [`Pipefitter::errors`].
     #[cfg(feature = "error-policy")]
     pub fn on_error(mut self, policy: error_policy::OnError) -> Self {
         self.options.on_error = policy;
@@ -3406,13 +3406,13 @@ where
 /// state as `into`. With plain [`node`] a retired worker's state goes to
 /// `cleanup` and is gone.
 ///
-/// `finish_with_merged_state` and [`PiperWithState::join_merged`] need the
+/// `finish_with_merged_state` and [`PipefitterWithState::join_merged`] need the
 /// last node of the graph to be built this way: `join_merged` uses the same
 /// function to fold the states of the workers that remained into one.
 ///
 /// Which state is merged into which is up to the scaler, so write a merge
 /// whose result does not depend on it. An `Err` from `merge` stops the
-/// pipeline with [`PiperError::UserMerge`]. At a graceful end, each remaining
+/// pipeline with [`PipefitterError::UserMerge`]. At a graceful end, each remaining
 /// worker's state still goes to `cleanup` unless the graph returns it; after
 /// an abort or a failure neither `merge` nor `cleanup` is called.
 pub fn node_with_state_merge<S, Merge>(
@@ -3457,7 +3457,7 @@ where
 ///   excepted);
 /// - when the pipeline is at its worker cap and a support node needs a worker,
 ///   one is taken from an anchor that has more than one;
-/// - the node is listed in [`PiperSnapshot::anchors`].
+/// - the node is listed in [`PipefitterSnapshot::anchors`].
 ///
 /// Under flow scaling the marker changes nothing about scaling: a bare anchor
 /// is sized like any other node. In fixed mode a bare anchor runs the default
@@ -3816,25 +3816,25 @@ impl UntypedExternalNode {
     }
 }
 
-/// Settings for a feeder link (feature `feeder`): a link that uses a queue
-/// from the `feeder` crate in place of a channel. Pass it to
-/// `PipelineGraphBuilder::feeder_link`. The fields are handed to that crate as
+/// Settings for a flowline link (feature `flowline`): a link that uses a queue
+/// from the `flowline` crate in place of a channel. Pass it to
+/// `PipelineGraphBuilder::flowline_link`. The fields are handed to that crate as
 /// they are. The default is water marks of 16 and 64.
-#[cfg(feature = "feeder")]
+#[cfg(feature = "flowline")]
 #[derive(Debug, Clone)]
-pub struct FeederLinkConfig {
+pub struct FlowlineLinkConfig {
     /// A worker fetches more items for itself when it holds fewer than this
-    /// many. It must be below `water_high`. Otherwise the feeder refuses to
-    /// make a reader for the link, and [`Piper::start`] panics or fails with
-    /// [`PiperError::Internal`].
+    /// many. It must be below `water_high`. Otherwise the flowline refuses to
+    /// make a reader for the link, and [`Pipefitter::start`] panics or fails with
+    /// [`PipefitterError::Internal`].
     pub water_low: NonZeroUsize,
     /// The most items a worker holds. What a busy worker holds is taken over
     /// by one that finds nothing else to do.
     pub water_high: NonZeroUsize,
 }
 
-#[cfg(feature = "feeder")]
-impl FeederLinkConfig {
+#[cfg(feature = "flowline")]
+impl FlowlineLinkConfig {
     /// A config with these two values, in the order of the fields. It does
     /// not check that `water_low` is below `water_high`.
     pub fn new(water_low: NonZeroUsize, water_high: NonZeroUsize) -> Self {
@@ -3845,8 +3845,8 @@ impl FeederLinkConfig {
     }
 }
 
-#[cfg(feature = "feeder")]
-impl Default for FeederLinkConfig {
+#[cfg(feature = "flowline")]
+impl Default for FlowlineLinkConfig {
     fn default() -> Self {
         Self {
             water_low: NonZeroUsize::new(16).unwrap(),
@@ -3886,24 +3886,24 @@ enum LinkSenderInner {
     },
     /// A link with weights, a byte bound, a budget or keyed routing.
     Special(Arc<SpecialSender>),
-    #[cfg(feature = "feeder")]
-    Feeder {
-        tx: feeder::FeederTx<Message>,
+    #[cfg(feature = "flowline")]
+    Flowline {
+        tx: flowline::FlowlineTx<Message>,
         /// Closes the link once every sender's copy and the supervisor's
         /// are gone.
-        _lease: Arc<FeederLease>,
+        _lease: Arc<FlowlineLease>,
     },
 }
 
-/// Closes a feeder link when the last copy is dropped, as a channel closes
-/// when its last sender is. The feeder crate has no such rule: its shutdown
+/// Closes a flowline link when the last copy is dropped, as a channel closes
+/// when its last sender is. The flowline crate has no such rule: its shutdown
 /// refuses sends at once, so it must not come before the last writer has
 /// finished. What is in the link then is still handed to its readers.
-#[cfg(feature = "feeder")]
-struct FeederLease(Arc<feeder::Feeder<Message>>);
+#[cfg(feature = "flowline")]
+struct FlowlineLease(Arc<flowline::Flowline<Message>>);
 
-#[cfg(feature = "feeder")]
-impl Drop for FeederLease {
+#[cfg(feature = "flowline")]
+impl Drop for FlowlineLease {
     fn drop(&mut self) {
         self.0.graceful_shutdown();
     }
@@ -3998,8 +3998,8 @@ impl LinkSender {
                 .send_cancellable(message, cancel, BOUNDED_SEND_POLL)
                 .map_err(|_| ()),
             LinkSenderInner::Special(special) => special.send(message),
-            #[cfg(feature = "feeder")]
-            LinkSenderInner::Feeder { tx, .. } => tx.send(message).map_err(|_| ()),
+            #[cfg(feature = "flowline")]
+            LinkSenderInner::Flowline { tx, .. } => tx.send(message).map_err(|_| ()),
         }
     }
 
@@ -4015,8 +4015,8 @@ impl LinkSender {
             LinkSenderInner::Standard(sender) => sender.send_deadline(message, deadline),
             LinkSenderInner::Bounded { sender, .. } => sender.send_deadline(message, deadline),
             LinkSenderInner::Special(special) => special.send_until(message, deadline),
-            #[cfg(feature = "feeder")]
-            LinkSenderInner::Feeder { tx, .. } => tx.send(message).map_err(|error| {
+            #[cfg(feature = "flowline")]
+            LinkSenderInner::Flowline { tx, .. } => tx.send(message).map_err(|error| {
                 channel::SendDeadlineError::Closed(error.into_inner())
             }),
         }
@@ -4030,38 +4030,38 @@ impl LinkSender {
                 .sender
                 .as_ref()
                 .is_some_and(|sender| special.router.is_none() && sender.is_closed()),
-            #[cfg(feature = "feeder")]
-            LinkSenderInner::Feeder { .. } => false,
+            #[cfg(feature = "flowline")]
+            LinkSenderInner::Flowline { .. } => false,
         }
     }
 }
 
-#[cfg(feature = "feeder")]
-struct FeederLinkReceiver {
-    feeder: Arc<feeder::Feeder<Message>>,
+#[cfg(feature = "flowline")]
+struct FlowlineLinkReceiver {
+    flowline: Arc<flowline::Flowline<Message>>,
     low: NonZeroUsize,
     high: NonZeroUsize,
-    rx: Arc<feeder::FeederRx<Message>>,
+    rx: Arc<flowline::FlowlineRx<Message>>,
     closed: Arc<AtomicBool>,
 }
 
-#[cfg(feature = "feeder")]
-impl FeederLinkReceiver {
-    fn new(feeder: Arc<feeder::Feeder<Message>>, low: NonZeroUsize, high: NonZeroUsize) -> Self {
-        let rx = feeder
+#[cfg(feature = "flowline")]
+impl FlowlineLinkReceiver {
+    fn new(flowline: Arc<flowline::Flowline<Message>>, low: NonZeroUsize, high: NonZeroUsize) -> Self {
+        let rx = flowline
             .rx(low, high)
-            .expect("feeder consumer handle unavailable");
-        Self::with_rx(feeder, low, high, rx)
+            .expect("flowline consumer handle unavailable");
+        Self::with_rx(flowline, low, high, rx)
     }
 
     fn with_rx(
-        feeder: Arc<feeder::Feeder<Message>>,
+        flowline: Arc<flowline::Flowline<Message>>,
         low: NonZeroUsize,
         high: NonZeroUsize,
-        rx: feeder::FeederRx<Message>,
+        rx: flowline::FlowlineRx<Message>,
     ) -> Self {
         Self {
-            feeder,
+            flowline,
             low,
             high,
             rx: Arc::new(rx),
@@ -4069,18 +4069,18 @@ impl FeederLinkReceiver {
         }
     }
 
-    /// Another reader of the link. A feeder that is ending makes no new
+    /// Another reader of the link. A flowline that is ending makes no new
     /// ones: the copy then shares this reader, and sees the end with it.
     fn fork(&self) -> Self {
-        match self.feeder.rx(self.low, self.high) {
-            Ok(rx) => Self::with_rx(Arc::clone(&self.feeder), self.low, self.high, rx),
+        match self.flowline.rx(self.low, self.high) {
+            Ok(rx) => Self::with_rx(Arc::clone(&self.flowline), self.low, self.high, rx),
             Err(_) => self.clone_shared(),
         }
     }
 
     fn clone_shared(&self) -> Self {
         Self {
-            feeder: Arc::clone(&self.feeder),
+            flowline: Arc::clone(&self.flowline),
             low: self.low,
             high: self.high,
             rx: Arc::clone(&self.rx),
@@ -4096,11 +4096,11 @@ impl FeederLinkReceiver {
         self.closed.load(Ordering::Acquire)
     }
 
-    fn poll_try_get_one(&self) -> feeder::TryGetOne<Message> {
+    fn poll_try_get_one(&self) -> flowline::TryGetOne<Message> {
         let result = self.rx.try_get_one();
         if matches!(
             result,
-            feeder::TryGetOne::NoMoreWork | feeder::TryGetOne::Cancelled
+            flowline::TryGetOne::NoMoreWork | flowline::TryGetOne::Cancelled
         ) {
             self.mark_closed();
         }
@@ -4129,9 +4129,9 @@ impl Clone for LinkReceiver {
                     hold: *hold,
                 },
             },
-            #[cfg(feature = "feeder")]
-            LinkReceiverInner::Feeder(input) => LinkReceiver {
-                inner: LinkReceiverInner::Feeder(input.clone_shared()),
+            #[cfg(feature = "flowline")]
+            LinkReceiverInner::Flowline(input) => LinkReceiver {
+                inner: LinkReceiverInner::Flowline(input.clone_shared()),
             },
         }
     }
@@ -4146,16 +4146,16 @@ enum LinkReceiverInner {
         policy: Arc<weight::LinkPolicy>,
         hold: bool,
     },
-    #[cfg(feature = "feeder")]
-    Feeder(FeederLinkReceiver),
+    #[cfg(feature = "flowline")]
+    Flowline(FlowlineLinkReceiver),
 }
 
 impl LinkReceiver {
     fn clone_for_external(&self) -> Self {
         match &self.inner {
-            #[cfg(feature = "feeder")]
-            LinkReceiverInner::Feeder(input) => LinkReceiver {
-                inner: LinkReceiverInner::Feeder(input.fork()),
+            #[cfg(feature = "flowline")]
+            LinkReceiverInner::Flowline(input) => LinkReceiver {
+                inner: LinkReceiverInner::Flowline(input.fork()),
             },
             _ => self.clone(),
         }
@@ -4184,8 +4184,8 @@ impl LinkReceiver {
                 .recv()
                 .map(|message| policy.open(message, *hold))
                 .map_err(|_| LinkRecvError::Closed),
-            #[cfg(feature = "feeder")]
-            LinkReceiverInner::Feeder(input) => input.rx.get_one().map_err(|_| {
+            #[cfg(feature = "flowline")]
+            LinkReceiverInner::Flowline(input) => input.rx.get_one().map_err(|_| {
                 input.mark_closed();
                 LinkRecvError::Closed
             }),
@@ -4208,13 +4208,13 @@ impl LinkReceiver {
                 Err(channel::RecvTimeoutError::Timeout) => Err(LinkRecvError::Timeout),
                 Err(channel::RecvTimeoutError::Closed) => Err(LinkRecvError::Closed),
             },
-            #[cfg(feature = "feeder")]
-            LinkReceiverInner::Feeder(input) => {
+            #[cfg(feature = "flowline")]
+            LinkReceiverInner::Flowline(input) => {
                 if input.is_closed() {
                     return Err(LinkRecvError::Closed);
                 }
                 input.rx.get_one_timeout(duration).map_err(|error| match error {
-                    feeder::GetTimeoutError::Timeout => LinkRecvError::Timeout,
+                    flowline::GetTimeoutError::Timeout => LinkRecvError::Timeout,
                     _ => {
                         input.mark_closed();
                         LinkRecvError::Closed
@@ -4241,13 +4241,13 @@ impl LinkReceiver {
                 Err(channel::TryRecvError::Empty) => Err(LinkTryRecvError::Empty),
                 Err(channel::TryRecvError::Closed) => Err(LinkTryRecvError::Closed),
             },
-            #[cfg(feature = "feeder")]
-            LinkReceiverInner::Feeder(input) => match input.poll_try_get_one() {
-                feeder::TryGetOne::Item(item) => Ok(item),
-                feeder::TryGetOne::Empty | feeder::TryGetOne::InShutdown => {
+            #[cfg(feature = "flowline")]
+            LinkReceiverInner::Flowline(input) => match input.poll_try_get_one() {
+                flowline::TryGetOne::Item(item) => Ok(item),
+                flowline::TryGetOne::Empty | flowline::TryGetOne::InShutdown => {
                     Err(LinkTryRecvError::Empty)
                 }
-                feeder::TryGetOne::NoMoreWork | feeder::TryGetOne::Cancelled => {
+                flowline::TryGetOne::NoMoreWork | flowline::TryGetOne::Cancelled => {
                     Err(LinkTryRecvError::Closed)
                 }
             },
@@ -4267,8 +4267,8 @@ impl LinkReceiver {
         match &self.inner {
             LinkReceiverInner::Standard(receiver)
             | LinkReceiverInner::Policy { receiver, .. } => !receiver.is_empty(),
-            #[cfg(feature = "feeder")]
-            LinkReceiverInner::Feeder(_) => false,
+            #[cfg(feature = "flowline")]
+            LinkReceiverInner::Flowline(_) => false,
         }
     }
 
@@ -4276,20 +4276,20 @@ impl LinkReceiver {
         match &self.inner {
             LinkReceiverInner::Standard(receiver)
             | LinkReceiverInner::Policy { receiver, .. } => receiver.is_terminated(),
-            #[cfg(feature = "feeder")]
-            LinkReceiverInner::Feeder(input) => input.is_closed(),
+            #[cfg(feature = "flowline")]
+            LinkReceiverInner::Flowline(input) => input.is_closed(),
         }
     }
 
     /// Whether a reader of the pipeline's input that finds it empty is done
-    /// once nothing more can come in. A feeder link says itself when nothing
+    /// once nothing more can come in. A flowline link says itself when nothing
     /// more can come from it, and finding it empty does not mean that: an
     /// item may be on its way inside it.
     fn ends_when_empty(&self) -> bool {
         match &self.inner {
             LinkReceiverInner::Standard(_) | LinkReceiverInner::Policy { .. } => true,
-            #[cfg(feature = "feeder")]
-            LinkReceiverInner::Feeder(_) => false,
+            #[cfg(feature = "flowline")]
+            LinkReceiverInner::Flowline(_) => false,
         }
     }
 }
@@ -4306,10 +4306,10 @@ enum LinkKind {
         receiver: channel::Receiver<Message>,
         cancel: Arc<AtomicBool>,
     },
-    #[cfg(feature = "feeder")]
-    Feeder {
-        feeder: Arc<feeder::Feeder<Message>>,
-        lease: Option<Arc<FeederLease>>,
+    #[cfg(feature = "flowline")]
+    Flowline {
+        flowline: Arc<flowline::Flowline<Message>>,
+        lease: Option<Arc<FlowlineLease>>,
         low: NonZeroUsize,
         high: NonZeroUsize,
     },
@@ -4333,8 +4333,8 @@ impl Link {
                 LinkKind::Standard { sender, .. } | LinkKind::Bounded { sender, .. } => {
                     sender.clone()
                 }
-                #[cfg(feature = "feeder")]
-                LinkKind::Feeder { .. } => None,
+                #[cfg(feature = "flowline")]
+                LinkKind::Flowline { .. } => None,
             };
             return LinkSender {
                 inner: LinkSenderInner::Special(Arc::new(SpecialSender {
@@ -4356,11 +4356,11 @@ impl Link {
                     cancel: Arc::clone(cancel),
                 },
             },
-            #[cfg(feature = "feeder")]
-            LinkKind::Feeder { feeder, lease, .. } => LinkSender {
-                inner: LinkSenderInner::Feeder {
-                    tx: feeder.tx().expect("feeder producer handle unavailable"),
-                    _lease: Arc::clone(lease.as_ref().expect("feeder lease exists")),
+            #[cfg(feature = "flowline")]
+            LinkKind::Flowline { flowline, lease, .. } => LinkSender {
+                inner: LinkSenderInner::Flowline {
+                    tx: flowline.tx().expect("flowline producer handle unavailable"),
+                    _lease: Arc::clone(lease.as_ref().expect("flowline lease exists")),
                 },
             },
         }
@@ -4371,12 +4371,12 @@ impl Link {
             LinkKind::Standard { receiver, .. } | LinkKind::Bounded { receiver, .. } => {
                 self.receiver_for(receiver.clone(), false)
             }
-            #[cfg(feature = "feeder")]
-            LinkKind::Feeder {
-                feeder, low, high, ..
+            #[cfg(feature = "flowline")]
+            LinkKind::Flowline {
+                flowline, low, high, ..
             } => LinkReceiver {
-                inner: LinkReceiverInner::Feeder(FeederLinkReceiver::new(
-                    Arc::clone(feeder),
+                inner: LinkReceiverInner::Flowline(FlowlineLinkReceiver::new(
+                    Arc::clone(flowline),
                     *low,
                     *high,
                 )),
@@ -4415,8 +4415,8 @@ impl Link {
             LinkKind::Standard { sender, .. } | LinkKind::Bounded { sender, .. } => {
                 sender.is_some()
             }
-            #[cfg(feature = "feeder")]
-            LinkKind::Feeder { lease, .. } => lease.is_some(),
+            #[cfg(feature = "flowline")]
+            LinkKind::Flowline { lease, .. } => lease.is_some(),
         }
     }
 
@@ -4424,17 +4424,17 @@ impl Link {
     /// input (`is_input`) takes nothing more from now on, whoever still
     /// holds a sender for it.
     fn close(&mut self, is_input: bool) {
-        #[cfg(not(feature = "feeder"))]
+        #[cfg(not(feature = "flowline"))]
         let _ = is_input;
         self.router_lease.take();
         match &mut self.kind {
             LinkKind::Standard { sender, .. } | LinkKind::Bounded { sender, .. } => {
                 sender.take();
             }
-            #[cfg(feature = "feeder")]
-            LinkKind::Feeder { feeder, lease, .. } => {
+            #[cfg(feature = "flowline")]
+            LinkKind::Flowline { flowline, lease, .. } => {
                 if is_input {
-                    feeder.graceful_shutdown();
+                    flowline.graceful_shutdown();
                 }
                 lease.take();
             }
@@ -4450,9 +4450,9 @@ impl Link {
             LinkKind::Standard { sender, .. } | LinkKind::Bounded { sender, .. } => {
                 sender.take();
             }
-            #[cfg(feature = "feeder")]
-            LinkKind::Feeder { feeder, lease, .. } => {
-                feeder.cancel();
+            #[cfg(feature = "flowline")]
+            LinkKind::Flowline { flowline, lease, .. } => {
+                flowline.cancel();
                 lease.take();
             }
         }
@@ -4466,8 +4466,8 @@ impl Link {
             LinkKind::Standard { receiver, .. } | LinkKind::Bounded { receiver, .. } => {
                 Some(receiver.len())
             }
-            #[cfg(feature = "feeder")]
-            LinkKind::Feeder { .. } => None,
+            #[cfg(feature = "flowline")]
+            LinkKind::Flowline { .. } => None,
         }
     }
 
@@ -4724,12 +4724,12 @@ impl Drop for Sending<'_> {
 #[derive(Clone, Copy, Debug)]
 pub struct SingleThreadWeightedBranchConfig {
     /// How many seconds of an output's drain rate count as a full queue.
-    /// Default 4.0. It must be positive and finite, or [`Piper::start`] fails
-    /// with [`PiperError::InvalidWeightedBranchConfig`].
+    /// Default 4.0. It must be positive and finite, or [`Pipefitter::start`] fails
+    /// with [`PipefitterError::InvalidWeightedBranchConfig`].
     pub target_queue_seconds: f64,
     /// The half-life of the smoothing applied to each output's drain rate and
-    /// queue length. Default 1 s. It must be above zero, or [`Piper::start`]
-    /// fails with [`PiperError::InvalidWeightedBranchConfig`].
+    /// queue length. Default 1 s. It must be above zero, or [`Pipefitter::start`]
+    /// fails with [`PipefitterError::InvalidWeightedBranchConfig`].
     pub ewma_half_life: Duration,
 }
 
@@ -4790,7 +4790,7 @@ where
 {
     /// The link's number in its graph: 0 is the pipeline input, and the others
     /// are numbered in the order they were made. It is the index into
-    /// [`PiperSnapshot::links`] and the `N` of the `linkN_` columns of the CSV
+    /// [`PipefitterSnapshot::links`] and the `N` of the `linkN_` columns of the CSV
     /// telemetry log.
     pub fn index(self) -> usize {
         self.index
@@ -4798,7 +4798,7 @@ where
 }
 
 /// A finished description of a pipeline, made by
-/// [`PipelineGraphBuilder::finish`] and taken by [`Piper::start`]. `In` is
+/// [`PipelineGraphBuilder::finish`] and taken by [`Pipefitter::start`]. `In` is
 /// what the pipeline is sent, `Out` what it gives back, `E` its nodes' error
 /// type. It is only a description: nothing runs, and nothing has been checked,
 /// until `start`.
@@ -4814,8 +4814,8 @@ where
     nodes: Vec<GraphNodeSpec<E>>,
     external_count: usize,
     state_return: Option<StateReturnConfig>,
-    #[cfg(feature = "feeder")]
-    feeder_links: HashMap<usize, FeederLinkConfig>,
+    #[cfg(feature = "flowline")]
+    flowline_links: HashMap<usize, FlowlineLinkConfig>,
     extras: GraphExtras,
     _marker: PhantomData<fn(In) -> Out>,
 }
@@ -4850,7 +4850,7 @@ struct GraphExtras {
 /// A finished description of a pipeline that returns its last node's state at
 /// the end. [`PipelineGraphBuilder::finish_with_state`] makes one with `MERGE
 /// = false` and [`PipelineGraphBuilder::finish_with_merged_state`] one with
-/// `MERGE = true`; [`PiperWithState::start`] takes it. `State` has to be the
+/// `MERGE = true`; [`PipefitterWithState::start`] takes it. `State` has to be the
 /// last node's [`Node::State`], which is not checked at compile time.
 pub struct PipelineGraphWithState<In, Out, State, E = String, const MERGE: bool = false>
 where
@@ -4888,8 +4888,8 @@ struct StateReturnConfig {
 /// ([`Self::bounded_link`], [`Self::byte_bounded_link`],
 /// [`Self::charge_link`]). The scaler is anchor scaling unless
 /// [`Self::flow_scaling`] or [`Self::fixed_mode`] is called. Nothing is
-/// checked while building: [`Piper::start`] validates the whole graph and
-/// reports what is wrong as [`PiperError::InvalidGraph`].
+/// checked while building: [`Pipefitter::start`] validates the whole graph and
+/// reports what is wrong as [`PipefitterError::InvalidGraph`].
 pub struct PipelineGraphBuilder<In, E = String>
 where
     In: Send + 'static,
@@ -4898,8 +4898,8 @@ where
     link_count: usize,
     nodes: Vec<GraphNodeSpec<E>>,
     external_count: usize,
-    #[cfg(feature = "feeder")]
-    feeder_links: HashMap<usize, FeederLinkConfig>,
+    #[cfg(feature = "flowline")]
+    flowline_links: HashMap<usize, FlowlineLinkConfig>,
     extras: GraphExtras,
     _marker: PhantomData<fn(In)>,
 }
@@ -4917,14 +4917,14 @@ where
             link_count: 1,
             nodes: Vec::new(),
             external_count: 0,
-            #[cfg(feature = "feeder")]
-            feeder_links: HashMap::new(),
+            #[cfg(feature = "flowline")]
+            flowline_links: HashMap::new(),
             extras: GraphExtras::default(),
             _marker: PhantomData,
         }
     }
 
-    /// The pipeline's input link: what [`PiperSender::send`] writes to. Pass
+    /// The pipeline's input link: what [`PipefitterSender::send`] writes to. Pass
     /// it to [`Self::add_node`] for the first node; several nodes may read it
     /// and then share its items. It is unbounded unless bounded, as with
     /// `builder.bounded_link(builder.input(), 64)`.
@@ -5016,7 +5016,7 @@ where
     /// telemetry it is a node named `name` with two output links. The queue
     /// lengths it compares are the ones the supervisor read at its last
     /// sample; fixed mode does not sample, so there the branch alternates
-    /// between its outputs. Neither output may be a feeder link.
+    /// between its outputs. Neither output may be a flowline link.
     pub fn add_single_thread_weighted_branch<T>(
         &mut self,
         input: GraphLink<T>,
@@ -5062,8 +5062,8 @@ where
     /// Adds a stage whose loop the caller runs (see [`ExternalNode`]), makes a
     /// new link for its output, and returns that link with a token.
     ///
-    /// After the pipeline has started, [`Piper::take_external_node`] exchanges
-    /// the token for the handle the loop uses. Piper starts no workers for the
+    /// After the pipeline has started, [`Pipefitter::take_external_node`] exchanges
+    /// the token for the handle the loop uses. Pipefitter starts no workers for the
     /// stage and does not scale it. `ExtIn` is the type of `input`; `ExtOut`
     /// usually has to be written out, as in `add_external_node::<Frame,
     /// Detection>(input, "gpu")`. Epoch mode refuses external nodes when the
@@ -5173,27 +5173,27 @@ where
         token
     }
 
-    /// Makes `link` a feeder link (feature `feeder`): it uses a queue from the
-    /// `feeder` crate, set up by `config`, in place of a channel. Calling it
+    /// Makes `link` a flowline link (feature `flowline`): it uses a queue from the
+    /// `flowline` crate, set up by `config`, in place of a channel. Calling it
     /// again for the same link replaces the config.
     ///
-    /// A feeder link cannot also be bounded, weighted, byte-bounded or
+    /// A flowline link cannot also be bounded, weighted, byte-bounded or
     /// charged, cannot feed a keyed node, cannot be an output of a weighted
-    /// branch, and cannot be used in epoch mode: [`Piper::start`] refuses
+    /// branch, and cannot be used in epoch mode: [`Pipefitter::start`] refuses
     /// each. Telemetry cannot read its length, so `LinkSnapshot::len` is 0 for
     /// it.
     ///
-    /// At `shutdown()` a feeder link behaves as any other: it takes items
+    /// At `shutdown()` a flowline link behaves as any other: it takes items
     /// until the last node that writes to it has finished, and its readers
     /// stop once everything in it has been handed out. While the pipeline
     /// drains, a node that reads one is given no more workers once the
     /// link's writers have finished.
-    #[cfg(feature = "feeder")]
-    pub fn feeder_link<T>(&mut self, link: GraphLink<T>, config: FeederLinkConfig)
+    #[cfg(feature = "flowline")]
+    pub fn flowline_link<T>(&mut self, link: GraphLink<T>, config: FlowlineLinkConfig)
     where
         T: Send + 'static,
     {
-        self.feeder_links.insert(link.index(), config);
+        self.flowline_links.insert(link.index(), config);
     }
 
     /// Gives `link` a capacity: producers block while it is full
@@ -5320,7 +5320,7 @@ where
     }
 
     /// How long every worker must be held up on budgets, pools or links
-    /// before the pipeline fails with [`PiperError::BudgetDeadlock`]
+    /// before the pipeline fails with [`PipefitterError::BudgetDeadlock`]
     /// (default 10 s).
     pub fn budget_deadlock_timeout(&mut self, timeout: Duration) -> &mut Self {
         self.extras.deadlock_timeout = Some(timeout);
@@ -5344,7 +5344,7 @@ where
     /// are worked out together from each node's measured rate per worker and
     /// outputs per input. The budget is processor time (one core's worth per
     /// core), so a node that mostly waits can be given many threads; the
-    /// worker cap (`PiperConfig::global_worker_cap`, by default 16 per core
+    /// worker cap (`PipefitterConfig::global_worker_cap`, by default 16 per core
     /// in this mode) is only a safety limit. Beside other work on the
     /// machine the budget grows, so that the pipeline takes more than its
     /// threads' share; [`Self::fair_share`] says how and turns it off.
@@ -5381,7 +5381,7 @@ where
     }
 
     /// Starts the pipeline from a profile of an earlier run of the same
-    /// graph ([`Piper::profile`]), under flow scaling. Each node begins with
+    /// graph ([`Pipefitter::profile`]), under flow scaling. Each node begins with
     /// the time per item, the processor time and the outputs per input the
     /// profile recorded, in place of no measurements at all. Worker counts
     /// are still planned from the work that arrives, on this machine: a
@@ -5394,7 +5394,7 @@ where
     /// The profile is ignored, and the pipeline starts as it would without
     /// one, when it was measured on a graph with other node names or links,
     /// when it has no measurements, and outside flow scaling;
-    /// [`Piper::seeded`] says which happened. A profile changes no limit:
+    /// [`Pipefitter::seeded`] says which happened. A profile changes no limit:
     /// `fixed_threads`, a node's maximum, the worker cap and budgets hold as
     /// they do without one.
     pub fn seed_profile(&mut self, profile: &Profile) -> &mut Self {
@@ -5422,7 +5422,7 @@ where
     }
 
     /// Epoch mode with `sources` epoch senders (default 1), for example one
-    /// per sensor thread. Take them with [`Piper::epoch_sender`], once each.
+    /// per sensor thread. Take them with [`Pipefitter::epoch_sender`], once each.
     /// Each numbers its own items, and an epoch closes once every sender has
     /// closed it, so every sender must close every epoch, in order, even
     /// one it sent nothing to. A sender that is dropped counts as having
@@ -5521,7 +5521,7 @@ where
 
     /// Ends the build. `output` becomes the link whose items the pipeline's
     /// receivers get, usually the last node's output link, and the builder is
-    /// used up. Pass the result to [`Piper::start`], which is where the graph
+    /// used up. Pass the result to [`Pipefitter::start`], which is where the graph
     /// is checked: this call accepts anything.
     pub fn finish<Out>(self, output: GraphLink<Out>) -> PipelineGraph<In, Out, E>
     where
@@ -5534,8 +5534,8 @@ where
             nodes: self.nodes,
             external_count: self.external_count,
             state_return: None,
-            #[cfg(feature = "feeder")]
-            feeder_links: self.feeder_links,
+            #[cfg(feature = "flowline")]
+            flowline_links: self.flowline_links,
             extras: self.extras,
             _marker: PhantomData,
         }
@@ -5544,19 +5544,19 @@ where
     /// Like [`Self::finish`], for a pipeline that hands back the state of its
     /// last node when it ends.
     ///
-    /// Start the result with [`PiperWithState::start`], not [`Piper::start`].
-    /// [`PiperWithState::join`] then returns the states of the last node's
+    /// Start the result with [`PipefitterWithState::start`], not [`Pipefitter::start`].
+    /// [`PipefitterWithState::join`] then returns the states of the last node's
     /// workers instead of passing them to [`Node::cleanup`].
     ///
     /// - Only the last node's state is returned: the node that writes
     ///   `output`. It must be the only writer of that link and an ordinary
     ///   node (not an external node or a weighted branch), or `start` fails
-    ///   with [`PiperError::InvalidGraph`].
+    ///   with [`PipefitterError::InvalidGraph`].
     /// - `State` must be that node's [`Node::State`]. Nothing ties the two
     ///   together at compile time, and `State` cannot be inferred from the
     ///   arguments, so it is written out: `finish_with_state::<Out,
     ///   MyState>(output)`. A wrong type compiles, and `join` then fails with
-    ///   [`PiperError::Internal`].
+    ///   [`PipefitterError::Internal`].
     /// - A worker that scaling retires before the end takes its state with it:
     ///   it goes to `cleanup` and is missing from what `join` returns. To keep
     ///   every state, build the node with [`node_with_state_merge`] or give it
@@ -5580,10 +5580,10 @@ where
     }
 
     /// Like [`Self::finish_with_state`], for a last node built with
-    /// [`node_with_state_merge`]. The resulting [`PiperWithState`] also has
-    /// [`PiperWithState::join_merged`], which returns the workers' states
+    /// [`node_with_state_merge`]. The resulting [`PipefitterWithState`] also has
+    /// [`PipefitterWithState::join_merged`], which returns the workers' states
     /// merged into one. If the last node has no merge function, `start` fails
-    /// with [`PiperError::MissingStateMerge`]. The same warning about the
+    /// with [`PipefitterError::MissingStateMerge`]. The same warning about the
     /// `State` type applies.
     pub fn finish_with_merged_state<Out, State>(
         self,
@@ -5952,13 +5952,13 @@ where
     E: Debug + Display + Send + 'static,
 {
     if config.target_queue_seconds <= 0.0 || !config.target_queue_seconds.is_finite() {
-        return Err(PiperError::InvalidWeightedBranchConfig {
+        return Err(PipefitterError::InvalidWeightedBranchConfig {
             branch: branch.to_string(),
             message: "target_queue_seconds must be positive and finite".to_string(),
         });
     }
     if config.ewma_half_life == Duration::ZERO {
-        return Err(PiperError::InvalidWeightedBranchConfig {
+        return Err(PipefitterError::InvalidWeightedBranchConfig {
             branch: branch.to_string(),
             message: "ewma_half_life must be greater than zero".to_string(),
         });
@@ -6185,7 +6185,7 @@ enum PendingScale {
 
 impl NodeControl {
     /// The fewest and the most workers the node's settings allow, or the
-    /// limits set through `PiperControl` in their place.
+    /// limits set through `PipefitterControl` in their place.
     fn worker_limits(&self) -> (usize, usize) {
         #[cfg(feature = "control")]
         if let Some((min, max)) = self.limit_override {
@@ -6259,7 +6259,7 @@ struct NodeControl {
     last_anchor_pressure_reason: Option<AnchorPressureReason>,
     last_operation: Option<(ScaleDirection, Instant)>,
     times: NodeTimes,
-    /// Worker limits set through `PiperControl`.
+    /// Worker limits set through `PipefitterControl`.
     #[cfg(feature = "control")]
     limit_override: Option<(usize, usize)>,
 }
@@ -6340,10 +6340,10 @@ where
         policy.initial_threads = policy.max_threads.div_ceil(2).max(1);
     }
     if policy.max_threads == 0 || policy.initial_threads == 0 {
-        return Err(PiperError::InvalidThreadCount);
+        return Err(PipefitterError::InvalidThreadCount);
     }
     let reject = |field: &str, value: f64, wants: &str| {
-        Err(PiperError::InvalidGraph {
+        Err(PipefitterError::InvalidGraph {
             message: format!("node `{node}`: NodeScalePolicy::{field} is {value}, it has to be {wants}"),
         })
     };
@@ -6415,7 +6415,7 @@ where
 {
     if let Some(fixed_threads) = hints.fixed_threads {
         if fixed_threads == 0 {
-            return Err(PiperError::InvalidThreadCount);
+            return Err(PipefitterError::InvalidThreadCount);
         }
         return Ok(ResolvedThreadPolicy::Fixed(fixed_threads));
     }
@@ -6574,7 +6574,7 @@ where
     let mut permanent = vec![false; stages.len()];
     for index in 0..stages.len() {
         if visit(index, &adjacency, &mut temporary, &mut permanent) {
-            return Err(PiperError::InvalidGraph {
+            return Err(PipefitterError::InvalidGraph {
                 message: "graph cycles are not supported".to_string(),
             });
         }
@@ -6584,22 +6584,22 @@ where
 
 /// A running pipeline.
 ///
-/// [`Piper::start`] starts a supervisor thread (`piper-supervisor`), which
+/// [`Pipefitter::start`] starts a supervisor thread (`pipe-supervisor`), which
 /// samples the queues, scales the nodes and publishes telemetry, and a pool of
-/// worker threads (`piper-worker-N`) that it assigns to nodes. A run then
+/// worker threads (`pipe-worker-N`) that it assigns to nodes. A run then
 /// goes:
 ///
-/// 1. feed it through [`Piper::sender`] and collect results through
-///    [`Piper::receiver`], from as many threads as needed;
-/// 2. call [`Piper::shutdown`] when there is no more input: what is queued is
+/// 1. feed it through [`Pipefitter::sender`] and collect results through
+///    [`Pipefitter::receiver`], from as many threads as needed;
+/// 2. call [`Pipefitter::shutdown`] when there is no more input: what is queued is
 ///    still processed;
 /// 3. keep receiving until the receiver reports `Closed`;
-/// 4. call [`Piper::join`], which waits for the threads and returns `Ok(())`
+/// 4. call [`Pipefitter::join`], which waits for the threads and returns `Ok(())`
 ///    or the error that stopped the run.
 ///
-/// For a finite batch, [`Piper::run_all`] does all four. It consumes the
+/// For a finite batch, [`Pipefitter::run_all`] does all four. It consumes the
 /// pipeline, so nothing else can be called while it runs: to read
-/// [`Piper::get_telemetry`] during a run, write the loop above with `sender()`
+/// [`Pipefitter::get_telemetry`] during a run, write the loop above with `sender()`
 /// and `receiver()`.
 ///
 /// Things to know:
@@ -6607,22 +6607,22 @@ where
 /// - The pipeline does not end by itself. Dropping every sender is not a
 ///   shutdown, and a receiver waits until `shutdown()`, `abort()` or a
 ///   failure.
-/// - There is no `Drop`: a `Piper` dropped without `shutdown`, `abort` or
+/// - There is no `Drop`: a `Pipefitter` dropped without `shutdown`, `abort` or
 ///   `join` leaves its threads running. End every pipeline with `join`.
 /// - An error or a panic in any node stops the whole pipeline; `join` returns
 ///   it.
 /// - Outputs come in arrival order, not input order.
-pub struct Piper<In, Out, E = String>
+pub struct Pipefitter<In, Out, E = String>
 where
     In: Send + 'static,
     Out: Send + 'static,
     E: Debug + Display + Send + 'static,
 {
-    sender: PiperSender<In>,
-    receiver: PiperReceiver<Out>,
+    sender: PipefitterSender<In>,
+    receiver: PipefitterReceiver<Out>,
     shutdown: Arc<AtomicBool>,
     abort: Arc<AtomicBool>,
-    snapshot: Arc<RwLock<PiperSnapshot>>,
+    snapshot: Arc<RwLock<PipefitterSnapshot>>,
     profile: Arc<parking_lot::Mutex<profile::Profile>>,
     /// Items waiting now on the input link, and in all the links together,
     /// read from the queues themselves and not from the last sample.
@@ -6637,14 +6637,14 @@ where
     /// How often telemetry is sampled (used by `run_all`).
     sample_interval: Duration,
     #[cfg(feature = "control")]
-    control: control::PiperControl,
+    control: control::PipefitterControl,
     #[cfg(feature = "error-policy")]
     error_reports: Option<channel::Receiver<error_policy::NodeError<E>>>,
     #[cfg(feature = "error-policy")]
     error_tallies: Vec<Arc<error_policy::ErrorTally>>,
 }
 
-impl<In, Out, E> Piper<In, Out, E>
+impl<In, Out, E> Pipefitter<In, Out, E>
 where
     In: Send + 'static,
     Out: Send + 'static,
@@ -6656,24 +6656,24 @@ where
     ///
     /// It does not wait for [`Node::init`], which each worker runs afterwards
     /// on its own thread: an error from `init` stops the pipeline and is
-    /// returned by [`Piper::join`]. (The one state of an [`ordered_node`] is
+    /// returned by [`Pipefitter::join`]. (The one state of an [`ordered_node`] is
     /// made here, and its error returned here.)
     ///
-    /// Errors: [`PiperError::NoNodes`]; [`PiperError::InvalidGraph`], with a
+    /// Errors: [`PipefitterError::NoNodes`]; [`PipefitterError::InvalidGraph`], with a
     /// message naming the rule that was broken;
-    /// [`PiperError::InvalidThreadCount`];
-    /// [`PiperError::InvalidWeightedBranchConfig`];
-    /// [`PiperError::MissingStateMerge`]; [`PiperError::Telemetry`] when the
+    /// [`PipefitterError::InvalidThreadCount`];
+    /// [`PipefitterError::InvalidWeightedBranchConfig`];
+    /// [`PipefitterError::MissingStateMerge`]; [`PipefitterError::Telemetry`] when the
     /// CSV log cannot be created (its file must not exist yet);
-    /// [`PiperError::SpawnFailed`]; and [`PiperError::Internal`] if the
+    /// [`PipefitterError::SpawnFailed`]; and [`PipefitterError::Internal`] if the
     /// starting workers cannot be started, or are not within 10 s.
     ///
     /// A graph made by `finish_with_state` or `finish_with_merged_state` is
-    /// started with [`PiperWithState::start`] instead.
-    pub fn start(config: PiperConfig, graph: PipelineGraph<In, Out, E>) -> Result<Self, E> {
+    /// started with [`PipefitterWithState::start`] instead.
+    pub fn start(config: PipefitterConfig, graph: PipelineGraph<In, Out, E>) -> Result<Self, E> {
         let sample_interval = config.sample_interval;
         if graph.nodes.is_empty() {
-            return Err(PiperError::NoNodes);
+            return Err(PipefitterError::NoNodes);
         }
 
         let PipelineGraph {
@@ -6683,8 +6683,8 @@ where
             nodes: mut stages,
             external_count,
             state_return,
-            #[cfg(feature = "feeder")]
-            feeder_links,
+            #[cfg(feature = "flowline")]
+            flowline_links,
             extras,
             ..
         } = graph;
@@ -6694,7 +6694,7 @@ where
         let mut src_overrides: Vec<(usize, usize, u32)> = Vec::new();
         for &(from, to, side) in &extras.zip_aliases {
             if from == input_link || from == output_link {
-                return Err(PiperError::InvalidGraph {
+                return Err(PipefitterError::InvalidGraph {
                     message: "epoch zip inputs must be node outputs, not `input` or `output`"
                         .to_string(),
                 });
@@ -6705,7 +6705,7 @@ where
                 .filter_map(|(index, stage)| stage.output_links.contains(&from).then_some(index))
                 .collect();
             if producers.len() != 1 || stages.iter().any(|stage| stage.input_link == from) {
-                return Err(PiperError::InvalidGraph {
+                return Err(PipefitterError::InvalidGraph {
                     message: "each epoch zip input must be produced by exactly one node and feed nothing else"
                         .to_string(),
                 });
@@ -6719,20 +6719,20 @@ where
         }
 
         if input_link >= link_count || output_link >= link_count {
-            return Err(PiperError::InvalidGraph {
+            return Err(PipefitterError::InvalidGraph {
                 message: "input or output link is outside the graph".to_string(),
             });
         }
 
         for stage in &stages {
             if stage.input_link >= link_count {
-                return Err(PiperError::InvalidGraph {
+                return Err(PipefitterError::InvalidGraph {
                     message: format!("node `{}` references a missing link", stage.name),
                 });
             }
             for &output_link in &stage.output_links {
                 if output_link >= link_count {
-                    return Err(PiperError::InvalidGraph {
+                    return Err(PipefitterError::InvalidGraph {
                         message: format!("node `{}` references a missing link", stage.name),
                     });
                 }
@@ -6740,24 +6740,24 @@ where
             if let Some(config) = &stage.weighted_branch_config {
                 validate_weighted_branch_config(&stage.name, config)?;
                 if stage.output_links.len() != 2 {
-                    return Err(PiperError::InvalidGraph {
+                    return Err(PipefitterError::InvalidGraph {
                         message: format!(
                             "weighted branch `{}` must have exactly two output links",
                             stage.name
                         ),
                     });
                 }
-                #[cfg(feature = "feeder")]
+                #[cfg(feature = "flowline")]
                 for (link_index, &output_link) in stage.output_links.iter().enumerate() {
-                    if feeder_links.contains_key(&output_link) {
-                        return Err(PiperError::UnsupportedWeightedBranchFeederOutput {
+                    if flowline_links.contains_key(&output_link) {
+                        return Err(PipefitterError::UnsupportedWeightedBranchFlowlineOutput {
                             branch: stage.name.clone(),
                             link: link_index,
                         });
                     }
                 }
             } else if stage.output_links.len() != 1 {
-                return Err(PiperError::InvalidGraph {
+                return Err(PipefitterError::InvalidGraph {
                     message: format!("node `{}` must have exactly one output link", stage.name),
                 });
             }
@@ -6779,7 +6779,7 @@ where
                 } else {
                     continue;
                 };
-                return Err(PiperError::InvalidGraph {
+                return Err(PipefitterError::InvalidGraph {
                     message: format!(
                         "node `{}` writes link {link}, which is {limit} and which nothing reads: \
                          the node would wait for ever once it is full. Read the link with a node, \
@@ -6801,7 +6801,7 @@ where
                 })
                 .collect();
             if producers.len() != 1 {
-                return Err(PiperError::InvalidGraph {
+                return Err(PipefitterError::InvalidGraph {
                     message:
                         "return_state requires exactly one managed node to feed `output`"
                             .to_string(),
@@ -6813,7 +6813,7 @@ where
                 || stage.weighted_branch_config.is_some()
                 || stage.stage.is_none()
             {
-                return Err(PiperError::InvalidGraph {
+                return Err(PipefitterError::InvalidGraph {
                     message:
                         "return_state requires the final output producer to be a managed node"
                             .to_string(),
@@ -6821,7 +6821,7 @@ where
             }
             let stage_impl = stage.stage.as_ref().expect("managed state exists");
             if config.require_merge && !stage_impl.can_merge_state() {
-                return Err(PiperError::MissingStateMerge {
+                return Err(PipefitterError::MissingStateMerge {
                     node: stage.name.clone(),
                 });
             }
@@ -6834,7 +6834,7 @@ where
 
         let anchor_count = stages.iter().filter(|stage| stage.is_anchor).count();
         if anchor_count == 0 && config.global_worker_cap == Some(0) {
-            return Err(PiperError::InvalidGraph {
+            return Err(PipefitterError::InvalidGraph {
                 message: "graphs without anchor nodes require a finite non-zero worker cap".to_string(),
             });
         }
@@ -6855,21 +6855,21 @@ where
                 .iter()
                 .find(|(index, _)| *index == link_index)
                 .map(|(_, capacity)| *capacity);
-            #[cfg(feature = "feeder")]
+            #[cfg(feature = "flowline")]
             let kind = if let Some(capacity) = bounded {
-                if feeder_links.contains_key(&link_index) {
-                    return Err(PiperError::InvalidGraph {
-                        message: format!("link {link_index} cannot be both bounded and feeder"),
+                if flowline_links.contains_key(&link_index) {
+                    return Err(PipefitterError::InvalidGraph {
+                        message: format!("link {link_index} cannot be both bounded and flowline"),
                     });
                 }
                 bounded_link_kind(capacity, &abort)?
-            } else if let Some(cfg) = feeder_links.get(&link_index) {
-                let feeder = Arc::new(
-                    feeder::Feeder::<Message>::builder().build(),
+            } else if let Some(cfg) = flowline_links.get(&link_index) {
+                let flowline = Arc::new(
+                    flowline::Flowline::<Message>::builder().build(),
                 );
-                LinkKind::Feeder {
-                    lease: Some(Arc::new(FeederLease(Arc::clone(&feeder)))),
-                    feeder,
+                LinkKind::Flowline {
+                    lease: Some(Arc::new(FlowlineLease(Arc::clone(&flowline)))),
+                    flowline,
                     low: cfg.water_low,
                     high: cfg.water_high,
                 }
@@ -6880,7 +6880,7 @@ where
                     receiver,
                 }
             };
-            #[cfg(not(feature = "feeder"))]
+            #[cfg(not(feature = "flowline"))]
             let kind = if let Some(capacity) = bounded {
                 bounded_link_kind(capacity, &abort)?
             } else {
@@ -6908,7 +6908,7 @@ where
             .chain(extras.item_bytes.iter())
         {
             if index >= link_count {
-                return Err(PiperError::InvalidGraph {
+                return Err(PipefitterError::InvalidGraph {
                     message: format!("link {index} is outside the graph"),
                 });
             }
@@ -6936,16 +6936,16 @@ where
             if weigh.is_none() && byte_bound.is_none() && budget.is_none() && partition.is_none() {
                 continue;
             }
-            #[cfg(feature = "feeder")]
-            if matches!(links[link_index].kind, LinkKind::Feeder { .. }) {
-                return Err(PiperError::InvalidGraph {
+            #[cfg(feature = "flowline")]
+            if matches!(links[link_index].kind, LinkKind::Flowline { .. }) {
+                return Err(PipefitterError::InvalidGraph {
                     message: format!(
-                        "link {link_index} is a feeder link: it cannot be weighted, byte-bounded, charged or partitioned"
+                        "link {link_index} is a flowline link: it cannot be weighted, byte-bounded, charged or partitioned"
                     ),
                 });
             }
             if weigh.is_none() && (byte_bound.is_some() || budget.is_some()) {
-                return Err(PiperError::InvalidGraph {
+                return Err(PipefitterError::InvalidGraph {
                     message: format!(
                         "link {link_index} has a byte bound or a budget but no weight: call `weigh_link` or `weighted_link` for it"
                     ),
@@ -6959,7 +6959,7 @@ where
                         .count()
                         != 1)
                 {
-                    return Err(PiperError::InvalidGraph {
+                    return Err(PipefitterError::InvalidGraph {
                         message: format!(
                             "link {link_index} feeds a keyed node: that node must be its only reader"
                         ),
@@ -6976,7 +6976,7 @@ where
                             .find(|stage| stage.output_links.contains(&link_index))
                             .map(|stage| stage.name.as_str())
                             .unwrap_or("input");
-                        return Err(PiperError::InvalidGraph {
+                        return Err(PipefitterError::InvalidGraph {
                             message: format!(
                                 "`{node}` cannot hold one item of link {link_index} ({declared} bytes): budget `{}` allows {}",
                                 budget.name(),
@@ -7032,7 +7032,7 @@ where
             for (budget, bytes) in &stage.options.requires {
                 resources.add_budget(budget);
                 if *bytes > budget.tightest_capacity() {
-                    return Err(PiperError::InvalidGraph {
+                    return Err(PipefitterError::InvalidGraph {
                         message: format!(
                             "node `{}` needs {bytes} bytes of budget `{}` for one item: the budget allows {}",
                             stage.name,
@@ -7053,7 +7053,7 @@ where
 
         for &(index, _) in &extras.bounded_links {
             if index >= link_count {
-                return Err(PiperError::InvalidGraph {
+                return Err(PipefitterError::InvalidGraph {
                     message: format!("bounded link {index} is outside the graph"),
                 });
             }
@@ -7081,7 +7081,7 @@ where
         };
         let epoch_sources = extras.epoch_sources.unwrap_or(1);
         if epoch_sources == 0 || epoch_sources > u32::MAX as usize {
-            return Err(PiperError::InvalidGraph {
+            return Err(PipefitterError::InvalidGraph {
                 message: "epoch_sources must be at least 1".to_string(),
             });
         }
@@ -7116,19 +7116,19 @@ where
             });
         if epochs_enabled {
             if stages.iter().any(|stage| stage.external_index.is_some()) {
-                return Err(PiperError::InvalidGraph {
+                return Err(PipefitterError::InvalidGraph {
                     message: "epoch mode does not support external nodes".to_string(),
                 });
             }
-            #[cfg(feature = "feeder")]
-            if !feeder_links.is_empty() {
-                return Err(PiperError::InvalidGraph {
-                    message: "epoch mode does not support feeder links".to_string(),
+            #[cfg(feature = "flowline")]
+            if !flowline_links.is_empty() {
+                return Err(PipefitterError::InvalidGraph {
+                    message: "epoch mode does not support flowline links".to_string(),
                 });
             }
             for stage in &stages {
                 if link_producer_count(stage.input_link) == 0 {
-                    return Err(PiperError::InvalidGraph {
+                    return Err(PipefitterError::InvalidGraph {
                         message: format!(
                             "epoch mode: node `{}` reads a link nothing writes to",
                             stage.name
@@ -7141,7 +7141,7 @@ where
                     && !link_producers[link].is_empty()
                     && !stages.iter().any(|stage| stage.input_link == link)
                 {
-                    return Err(PiperError::InvalidGraph {
+                    return Err(PipefitterError::InvalidGraph {
                         message: format!("epoch mode: link {link} is written to but never read"),
                     });
                 }
@@ -7166,7 +7166,7 @@ where
                     &link_producers,
                     &mut pinned,
                 ) {
-                    return Err(PiperError::InvalidGraph {
+                    return Err(PipefitterError::InvalidGraph {
                         message: format!(
                             "epoch mode: keyed node `{}` would see a key's items in a different order from run to run. Feed it from the input with one epoch source, from an ordered node, or through nodes limited to one worker; or mark it `.commutative()` if its results do not depend on that order",
                             stage.name
@@ -7216,7 +7216,7 @@ where
                         if stage.stage.as_ref().is_some_and(|node| {
                             node.has_shared_state() || node.epoch_hook().is_some()
                         }) {
-                            return Err(PiperError::InvalidGraph {
+                            return Err(PipefitterError::InvalidGraph {
                                 message: format!(
                                     "node `{}`: on_error is not supported on ordered nodes and epoch joins",
                                     stage.name
@@ -7300,7 +7300,7 @@ where
             extras.flow_scaling && !extras.fixed_mode,
         );
 
-        let snapshot = Arc::new(RwLock::new(PiperSnapshot {
+        let snapshot = Arc::new(RwLock::new(PipefitterSnapshot {
             samples: 0,
             links: (0..link_count)
                 .map(|index| LinkSnapshot {
@@ -7457,7 +7457,7 @@ where
                     );
                     if let Err(failure) = bound {
                         rt.release_all();
-                        return Err(node_failure_to_piper_error_for(
+                        return Err(node_failure_to_pipefitter_error_for(
                             &stage.name,
                             stage.name.clone(),
                             failure,
@@ -7480,7 +7480,7 @@ where
         let (control_handle, control_commands) = {
             let (commands, receiver) = channel::unbounded();
             (
-                control::PiperControl {
+                control::PipefitterControl {
                     commands,
                     names: runtime_stages.iter().map(|stage| stage.name.clone()).collect(),
                     fixed_mode: extras.fixed_mode,
@@ -7564,7 +7564,7 @@ where
         };
         let (startup_ready_tx, startup_ready_rx) = channel::unbounded();
         let supervisor = thread::Builder::new()
-            .name("piper-supervisor".to_string())
+            .name("pipe-supervisor".to_string())
             .spawn(move || {
                 run_supervisor(
                     config,
@@ -7586,8 +7586,8 @@ where
                 if let Some(rt) = &epoch_rt {
                     rt.release_all();
                 }
-                PiperError::SpawnFailed {
-                    worker: "piper-supervisor".to_string(),
+                PipefitterError::SpawnFailed {
+                    worker: "pipe-supervisor".to_string(),
                     source,
                 }
             })?;
@@ -7598,21 +7598,21 @@ where
             if let Some(rt) = &epoch_rt {
                 rt.release_all();
             }
-            return Err(PiperError::Internal {
-                worker: "piper-supervisor".to_string(),
+            return Err(PipefitterError::Internal {
+                worker: "pipe-supervisor".to_string(),
                 message: "initial workers were not ready before startup completed".to_string(),
             });
         }
 
-        Ok(Piper {
-            sender: PiperSender {
+        Ok(Pipefitter {
+            sender: PipefitterSender {
                 inner: input_sender,
                 stats: input_stats,
                 shutdown: Arc::clone(&shutdown),
                 held: source_held,
                 _marker: PhantomData,
             },
-            receiver: PiperReceiver {
+            receiver: PipefitterReceiver {
                 inner: output_receiver,
                 stats: output_stats,
                 _marker: PhantomData,
@@ -7642,7 +7642,7 @@ where
     /// What the run has measured so far about each node and link, in a form
     /// a later run can start from
     /// ([`PipelineGraphBuilder::seed_profile`]). Read it after the work has
-    /// drained and before [`Piper::join`], which consumes the pipeline. The
+    /// drained and before [`Pipefitter::join`], which consumes the pipeline. The
     /// figures are totals over the run, refreshed once per sample; fixed mode
     /// does not sample, so its profile has no measurements
     /// ([`Profile::is_measured`]). See [`profile`].
@@ -7661,7 +7661,7 @@ where
     /// A handle that changes worker limits while the pipeline runs (feature
     /// `control`). Requests are applied at the supervisor's next sample.
     #[cfg(feature = "control")]
-    pub fn control(&self) -> control::PiperControl {
+    pub fn control(&self) -> control::PipefitterControl {
         self.control.clone()
     }
 
@@ -7695,11 +7695,11 @@ where
     /// Calling this from the producer threads makes the ranks, and so the
     /// order of the output, depend on which thread gets here first.
     pub fn epoch_sender(&self) -> Result<EpochSender<In>, E> {
-        let rt = self.epoch.as_ref().ok_or_else(|| PiperError::InvalidGraph {
+        let rt = self.epoch.as_ref().ok_or_else(|| PipefitterError::InvalidGraph {
             message: "epoch mode is not enabled (call enable_epochs() on the builder)".to_string(),
         })?;
         let Some(src) = rt.take_sender_slot() else {
-            return Err(PiperError::InvalidGraph {
+            return Err(PipefitterError::InvalidGraph {
                 message: "every epoch sender was already taken".to_string(),
             });
         };
@@ -7756,9 +7756,9 @@ where
     ///
     /// `send` returns at once when the input link is unbounded (the default),
     /// waits for room when it is bounded, and fails once `shutdown()` has been
-    /// called or the pipeline has stopped. See [`PiperSender`]. In epoch mode
-    /// this sender carries untagged items; [`Piper::epoch_sender`] tags them.
-    pub fn sender(&self) -> PiperSender<In> {
+    /// called or the pipeline has stopped. See [`PipefitterSender`]. In epoch mode
+    /// this sender carries untagged items; [`Pipefitter::epoch_sender`] tags them.
+    pub fn sender(&self) -> PipefitterSender<In> {
         self.sender.clone()
     }
 
@@ -7768,10 +7768,10 @@ where
     ///
     /// `recv` waits for the next output, and reports `Closed` only after
     /// `shutdown()` once everything queued has been processed and received, or
-    /// after an abort or a failure. See [`PiperReceiver`]. For results in
-    /// order in epoch mode, use [`Piper::epoch_receiver`] and do not also read
+    /// after an abort or a failure. See [`PipefitterReceiver`]. For results in
+    /// order in epoch mode, use [`Pipefitter::epoch_receiver`] and do not also read
     /// from this one.
-    pub fn receiver(&self) -> PiperReceiver<Out> {
+    pub fn receiver(&self) -> PipefitterReceiver<Out> {
         self.receiver.clone()
     }
 
@@ -7791,7 +7791,7 @@ where
     /// While the queues drain the scaler may still add workers, but retires
     /// none.
     ///
-    /// This does not wait for any of that: [`Piper::join`] does. Calling it
+    /// This does not wait for any of that: [`Pipefitter::join`] does. Calling it
     /// again changes nothing.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
@@ -7823,11 +7823,11 @@ where
     }
 
     /// The telemetry snapshot the supervisor keeps up to date.
-    pub(crate) fn snapshot_handle(&self) -> Arc<RwLock<PiperSnapshot>> {
+    pub(crate) fn snapshot_handle(&self) -> Arc<RwLock<PipefitterSnapshot>> {
         Arc::clone(&self.snapshot)
     }
 
-    /// Something that can call [`Piper::shutdown`] without the pipeline.
+    /// Something that can call [`Pipefitter::shutdown`] without the pipeline.
     pub(crate) fn shutdown_fn(&self) -> Box<dyn Fn() + Send + Sync> {
         let shutdown = Arc::clone(&self.shutdown);
         let wake = self.wake.clone();
@@ -7851,7 +7851,7 @@ where
     /// `Ok(())` when `ctx.is_aborting()`. [`Node::cleanup`] is not called,
     /// and no state is returned.
     ///
-    /// An abort is not an error: [`Piper::join`] afterwards returns `Ok(())`
+    /// An abort is not an error: [`Pipefitter::join`] afterwards returns `Ok(())`
     /// unless a node failed. The same stop happens by itself when a node
     /// fails.
     pub fn abort(&self) {
@@ -7861,7 +7861,7 @@ where
 
     /// A copy of the latest telemetry snapshot: workers, rates and time split
     /// per node, queue lengths per link, budgets, pools, caches and memory.
-    /// See [`PiperSnapshot`].
+    /// See [`PipefitterSnapshot`].
     ///
     /// The supervisor refreshes the snapshot once per sample interval (10 ms
     /// by default), so calling this more often returns the same values. In
@@ -7869,10 +7869,10 @@ where
     /// and the sampled rates stay at zero. The call takes a read lock and
     /// clones the snapshot; it does not disturb the workers.
     ///
-    /// [`Piper::run_all`] consumes the pipeline, so this cannot be called
+    /// [`Pipefitter::run_all`] consumes the pipeline, so this cannot be called
     /// during it: for telemetry during a run, feed and collect with `sender()`
     /// and `receiver()` and call this from the same loop or another thread.
-    pub fn get_telemetry(&self) -> PiperSnapshot {
+    pub fn get_telemetry(&self) -> PipefitterSnapshot {
         self.snapshot.read().clone()
     }
 
@@ -7882,7 +7882,7 @@ where
     ///
     /// It panics if the handle of this token was already taken. Handles that
     /// are never taken are dropped by `join`; a handle that was taken must be
-    /// dropped by its loop before [`Piper::join`] can return.
+    /// dropped by its loop before [`Pipefitter::join`] can return.
     pub fn take_external_node<ExtIn, ExtOut>(
         &mut self,
         token: ExternalNodeToken<ExtIn, ExtOut>,
@@ -7904,8 +7904,8 @@ where
         if let Some(supervisor) = self.supervisor.take() {
             supervisor
                 .join()
-                .map_err(|payload| PiperError::WorkerPanicked {
-                    worker: "piper-supervisor".to_string(),
+                .map_err(|payload| PipefitterError::WorkerPanicked {
+                    worker: "pipe-supervisor".to_string(),
                     message: panic_payload_to_string(payload),
                 })?
         } else {
@@ -7917,20 +7917,20 @@ where
 
     /// Shuts the pipeline down and waits for it to finish.
     ///
-    /// It calls [`Piper::shutdown`] itself, so queued work is still processed
-    /// first; to stop without finishing it, call [`Piper::abort`] before. It
+    /// It calls [`Pipefitter::shutdown`] itself, so queued work is still processed
+    /// first; to stop without finishing it, call [`Pipefitter::abort`] before. It
     /// then waits until every worker has left its node and every
     /// [`ExternalNode`] handle has been dropped.
     ///
     /// Returns `Ok(())` when the run ended without a failure. That includes a
     /// run ended by `abort()`: after an abort, `join` returns `Ok(())` if no
     /// node failed. Otherwise it returns the failure that stopped the
-    /// pipeline: a node's error ([`PiperError::UserInit`],
-    /// [`PiperError::UserProcess`], [`PiperError::UserCleanup`],
-    /// [`PiperError::UserMerge`]), [`PiperError::NodePanicked`],
-    /// [`PiperError::ExternalNode`], [`PiperError::NodeStuck`],
-    /// [`PiperError::BudgetDeadlock`], [`PiperError::Epoch`],
-    /// [`PiperError::Telemetry`] or [`PiperError::Internal`]. The first
+    /// pipeline: a node's error ([`PipefitterError::UserInit`],
+    /// [`PipefitterError::UserProcess`], [`PipefitterError::UserCleanup`],
+    /// [`PipefitterError::UserMerge`]), [`PipefitterError::NodePanicked`],
+    /// [`PipefitterError::ExternalNode`], [`PipefitterError::NodeStuck`],
+    /// [`PipefitterError::BudgetDeadlock`], [`PipefitterError::Epoch`],
+    /// [`PipefitterError::Telemetry`] or [`PipefitterError::Internal`]. The first
     /// failure aborts the pipeline and is the one returned; failures that
     /// follow from it (a wait it cut short, say) are not.
     ///
@@ -7953,8 +7953,8 @@ where
                 state
                     .downcast::<State>()
                     .map(|state| *state)
-                    .map_err(|_| PiperError::Internal {
-                        worker: "piper-supervisor".to_string(),
+                    .map_err(|_| PipefitterError::Internal {
+                        worker: "pipe-supervisor".to_string(),
                         message: "returned node state type mismatch".to_string(),
                     })
             })
@@ -7969,119 +7969,119 @@ where
             .state_return_stage
             .as_ref()
             .cloned()
-            .ok_or_else(|| PiperError::Internal {
-                worker: "piper-supervisor".to_string(),
+            .ok_or_else(|| PipefitterError::Internal {
+                worker: "pipe-supervisor".to_string(),
                 message: "pipeline does not have a returned state node".to_string(),
             })?;
         if !stage.can_merge_state() {
-            return Err(PiperError::MissingStateMerge {
+            return Err(PipefitterError::MissingStateMerge {
                 node: "returned-state node".to_string(),
             });
         }
 
         let mut states = self.join_supervisor()?.returned_states.into_iter();
-        let mut merged = states.next().ok_or_else(|| PiperError::Internal {
-            worker: "piper-supervisor".to_string(),
+        let mut merged = states.next().ok_or_else(|| PipefitterError::Internal {
+            worker: "pipe-supervisor".to_string(),
             message: "no returned node state was collected".to_string(),
         })?;
         for state in states {
             stage
                 .merge_box(merged.as_mut(), state)
-                .map_err(|failure| node_failure_to_piper_error("piper-supervisor", failure))?;
+                .map_err(|failure| node_failure_to_pipefitter_error("pipe-supervisor", failure))?;
         }
         merged
             .downcast::<State>()
             .map(|state| *state)
-            .map_err(|_| PiperError::Internal {
-                worker: "piper-supervisor".to_string(),
+            .map_err(|_| PipefitterError::Internal {
+                worker: "pipe-supervisor".to_string(),
                 message: "returned node state type mismatch".to_string(),
             })
     }
 }
 
 /// A running pipeline that hands back its last node's state when it ends: a
-/// [`Piper`] whose `join` returns states. It is made from a graph finished
+/// [`Pipefitter`] whose `join` returns states. It is made from a graph finished
 /// with [`PipelineGraphBuilder::finish_with_state`] (`MERGE = false`) or
 /// [`PipelineGraphBuilder::finish_with_merged_state`] (`MERGE = true`, which
-/// adds [`PiperWithState::join_merged`]).
+/// adds [`PipefitterWithState::join_merged`]).
 ///
-/// Everything else works as on [`Piper`], and the methods here pass straight
+/// Everything else works as on [`Pipefitter`], and the methods here pass straight
 /// through to it. There is no `run_all`: feed it with `sender()` and collect
 /// with `receiver()`.
-pub struct PiperWithState<In, Out, State, E = String, const MERGE: bool = false>
+pub struct PipefitterWithState<In, Out, State, E = String, const MERGE: bool = false>
 where
     In: Send + 'static,
     Out: Send + 'static,
     State: Send + 'static,
     E: Debug + Display + Send + 'static,
 {
-    inner: Piper<In, Out, E>,
+    inner: Pipefitter<In, Out, E>,
     _marker: PhantomData<fn() -> State>,
 }
 
-impl<In, Out, State, E, const MERGE: bool> PiperWithState<In, Out, State, E, MERGE>
+impl<In, Out, State, E, const MERGE: bool> PipefitterWithState<In, Out, State, E, MERGE>
 where
     In: Send + 'static,
     Out: Send + 'static,
     State: Send + 'static,
     E: Debug + Display + Send + 'static,
 {
-    /// Starts the pipeline, as [`Piper::start`] does and with the same errors.
-    /// Two more apply to the returned state: [`PiperError::InvalidGraph`]
+    /// Starts the pipeline, as [`Pipefitter::start`] does and with the same errors.
+    /// Two more apply to the returned state: [`PipefitterError::InvalidGraph`]
     /// unless exactly one ordinary node (not an external node or a weighted
-    /// branch) writes the output link, and [`PiperError::MissingStateMerge`]
+    /// branch) writes the output link, and [`PipefitterError::MissingStateMerge`]
     /// when the graph came from `finish_with_merged_state` and that node was
     /// not built with [`node_with_state_merge`].
     pub fn start(
-        config: PiperConfig,
+        config: PipefitterConfig,
         graph: PipelineGraphWithState<In, Out, State, E, MERGE>,
     ) -> Result<Self, E> {
-        Piper::start(config, graph.graph).map(|inner| Self {
+        Pipefitter::start(config, graph.graph).map(|inner| Self {
             inner,
             _marker: PhantomData,
         })
     }
 
-    /// A sender for the pipeline's input link. See [`Piper::sender`].
-    pub fn sender(&self) -> PiperSender<In> {
+    /// A sender for the pipeline's input link. See [`Pipefitter::sender`].
+    pub fn sender(&self) -> PipefitterSender<In> {
         self.inner.sender()
     }
 
-    /// A receiver for the pipeline's output link. See [`Piper::receiver`].
-    pub fn receiver(&self) -> PiperReceiver<Out> {
+    /// A receiver for the pipeline's output link. See [`Pipefitter::receiver`].
+    pub fn receiver(&self) -> PipefitterReceiver<Out> {
         self.inner.receiver()
     }
 
     /// Asks for a graceful stop: no more input, queued work is finished. See
-    /// [`Piper::shutdown`].
+    /// [`Pipefitter::shutdown`].
     pub fn shutdown(&self) {
         self.inner.shutdown();
     }
 
     /// Stops at once and discards queued work. No state is returned after an
-    /// abort. See [`Piper::abort`].
+    /// abort. See [`Pipefitter::abort`].
     pub fn abort(&self) {
         self.inner.abort();
     }
 
     /// What the run has measured so far, in a form a later run can start
-    /// from. See [`Piper::profile`].
+    /// from. See [`Pipefitter::profile`].
     pub fn profile(&self) -> Profile {
         self.inner.profile()
     }
 
-    /// Whether the pipeline started from a profile. See [`Piper::seeded`].
+    /// Whether the pipeline started from a profile. See [`Pipefitter::seeded`].
     pub fn seeded(&self) -> bool {
         self.inner.seeded()
     }
 
-    /// A copy of the latest telemetry snapshot. See [`Piper::get_telemetry`].
-    pub fn get_telemetry(&self) -> PiperSnapshot {
+    /// A copy of the latest telemetry snapshot. See [`Pipefitter::get_telemetry`].
+    pub fn get_telemetry(&self) -> PipefitterSnapshot {
         self.inner.get_telemetry()
     }
 
     /// Exchanges a token for its external node's handle. See
-    /// [`Piper::take_external_node`].
+    /// [`Pipefitter::take_external_node`].
     pub fn take_external_node<ExtIn, ExtOut>(
         &mut self,
         token: ExternalNodeToken<ExtIn, ExtOut>,
@@ -8094,50 +8094,50 @@ where
     }
 
     /// Epoch mode: the sender that tags items and closes epochs. See
-    /// [`Piper::epoch_sender`].
+    /// [`Pipefitter::epoch_sender`].
     pub fn epoch_sender(&self) -> Result<EpochSender<In>, E> {
         self.inner.epoch_sender()
     }
 
     /// Epoch mode: an ordered receiver on the pipeline output. See
-    /// [`Piper::epoch_receiver`].
+    /// [`Pipefitter::epoch_receiver`].
     pub fn epoch_receiver(&self) -> EpochReceiver<Out> {
         self.inner.epoch_receiver()
     }
 
     /// Epochs opened by the source and not yet complete at the output. See
-    /// [`Piper::open_epochs`].
+    /// [`Pipefitter::open_epochs`].
     pub fn open_epochs(&self) -> usize {
         self.inner.open_epochs()
     }
 
-    /// See [`Piper::held_epoch_bytes`].
+    /// See [`Pipefitter::held_epoch_bytes`].
     pub fn held_epoch_bytes(&self) -> (u64, u64) {
         self.inner.held_epoch_bytes()
     }
 
     /// A handle that changes worker limits while the pipeline runs (feature
-    /// `control`). See `Piper::control`.
+    /// `control`). See `Pipefitter::control`.
     #[cfg(feature = "control")]
-    pub fn control(&self) -> control::PiperControl {
+    pub fn control(&self) -> control::PipefitterControl {
         self.inner.control()
     }
 
     /// Errors skipped by nodes with `on_error(OnError::Report)` (feature
-    /// `error-policy`). See `Piper::errors`.
+    /// `error-policy`). See `Pipefitter::errors`.
     #[cfg(feature = "error-policy")]
     pub fn errors(&self) -> Option<error_policy::ErrorReceiver<E>> {
         self.inner.errors()
     }
 
     /// Errors skipped so far by each node with an error policy (feature
-    /// `error-policy`). See `Piper::error_counts`.
+    /// `error-policy`). See `Pipefitter::error_counts`.
     #[cfg(feature = "error-policy")]
     pub fn error_counts(&self) -> Vec<error_policy::ErrorCount> {
         self.inner.error_counts()
     }
 
-    /// Shuts down and waits as [`Piper::join`] does, then returns the last
+    /// Shuts down and waits as [`Pipefitter::join`] does, then returns the last
     /// node's states.
     ///
     /// There is one state per worker that the last node still had when it
@@ -8149,11 +8149,11 @@ where
     /// another ([`node_with_state_merge`]) or passed to `cleanup` (plain
     /// [`node`]).
     ///
-    /// It returns an error when the pipeline failed, as `Piper::join` does.
+    /// It returns an error when the pipeline failed, as `Pipefitter::join` does.
     /// Aborted workers return no state: after `abort()` it returns `Ok` with
     /// an empty list, or with only the states of workers that had already
     /// finished after an earlier `shutdown()`. If `State` is not the last
-    /// node's state type, it returns [`PiperError::Internal`].
+    /// node's state type, it returns [`PipefitterError::Internal`].
     pub fn join(self) -> Result<Vec<State>, E> {
         self.inner.join_returned_states()
     }
@@ -8164,7 +8164,7 @@ where
     E: Debug + Display + Send + 'static,
 {
     if capacity == 0 {
-        return Err(PiperError::InvalidGraph {
+        return Err(PipefitterError::InvalidGraph {
             message: "bounded link capacity must be at least 1".to_string(),
         });
     }
@@ -8211,7 +8211,7 @@ where
     external_live: Arc<AtomicUsize>,
     /// Busy guards held by external nodes (see `ExternalNode::busy`).
     external_busy: Arc<AtomicUsize>,
-    /// The profile the supervisor keeps up to date (`Piper::profile`).
+    /// The profile the supervisor keeps up to date (`Pipefitter::profile`).
     profile: Arc<parking_lot::Mutex<profile::Profile>>,
     /// The profile to start from, already checked against this graph.
     seed: Option<profile::Profile>,
@@ -8219,20 +8219,20 @@ where
     control_commands: channel::Receiver<control::Command>,
 }
 
-impl<In, Out, State, E> PiperWithState<In, Out, State, E, true>
+impl<In, Out, State, E> PipefitterWithState<In, Out, State, E, true>
 where
     In: Send + 'static,
     Out: Send + 'static,
     State: Send + 'static,
     E: Debug + Display + Send + 'static,
 {
-    /// [`PiperWithState::join`], with the returned states merged into one by
+    /// [`PipefitterWithState::join`], with the returned states merged into one by
     /// the last node's merge function. The merging happens on the calling
     /// thread, one state after another into the first.
     ///
     /// It exists only for a pipeline from `finish_with_merged_state`. Beyond
-    /// the errors of `join`, it returns [`PiperError::UserMerge`] when the
-    /// merge function fails, and [`PiperError::Internal`] when there is no
+    /// the errors of `join`, it returns [`PipefitterError::UserMerge`] when the
+    /// merge function fails, and [`PipefitterError::Internal`] when there is no
     /// state to return, as after `abort()`, or when `State` is not the last
     /// node's state type.
     pub fn join_merged(self) -> Result<State, E> {
@@ -8240,38 +8240,38 @@ where
     }
 }
 
-fn node_failure_to_piper_error<E>(worker: &str, failure: NodeFailure<E>) -> PiperError<E>
+fn node_failure_to_pipefitter_error<E>(worker: &str, failure: NodeFailure<E>) -> PipefitterError<E>
 where
     E: Debug + Display + Send + 'static,
 {
     match failure {
-        NodeFailure::Init(error) => PiperError::UserInit {
+        NodeFailure::Init(error) => PipefitterError::UserInit {
             worker: worker.to_string(),
             error,
         },
-        NodeFailure::Process(error, _) => PiperError::UserProcess {
+        NodeFailure::Process(error, _) => PipefitterError::UserProcess {
             worker: worker.to_string(),
             error,
         },
-        NodeFailure::Cleanup(error) => PiperError::UserCleanup {
+        NodeFailure::Cleanup(error) => PipefitterError::UserCleanup {
             worker: worker.to_string(),
             error,
         },
-        NodeFailure::Merge(error) => PiperError::UserMerge {
+        NodeFailure::Merge(error) => PipefitterError::UserMerge {
             worker: worker.to_string(),
             error,
         },
-        NodeFailure::Internal(message) => PiperError::Internal {
+        NodeFailure::Internal(message) => PipefitterError::Internal {
             worker: worker.to_string(),
             message,
         },
-        NodeFailure::Panic { message, epoch } => PiperError::NodePanicked {
+        NodeFailure::Panic { message, epoch } => PipefitterError::NodePanicked {
             node: worker.to_string(),
             worker: worker.to_string(),
             epoch,
             message,
         },
-        NodeFailure::Epoch { epoch, message } => PiperError::Epoch {
+        NodeFailure::Epoch { epoch, message } => PipefitterError::Epoch {
             node: worker.to_string(),
             epoch,
             message,
@@ -8279,23 +8279,23 @@ where
     }
 }
 
-fn node_failure_to_piper_error_for<E>(node: &str, worker: String, failure: NodeFailure<E>) -> PiperError<E>
+fn node_failure_to_pipefitter_error_for<E>(node: &str, worker: String, failure: NodeFailure<E>) -> PipefitterError<E>
 where
     E: Debug + Display + Send + 'static,
 {
     match failure {
-        NodeFailure::Init(error) => PiperError::UserInit { worker, error },
-        NodeFailure::Process(error, _) => PiperError::UserProcess { worker, error },
-        NodeFailure::Cleanup(error) => PiperError::UserCleanup { worker, error },
-        NodeFailure::Merge(error) => PiperError::UserMerge { worker, error },
-        NodeFailure::Internal(message) => PiperError::Internal { worker, message },
-        NodeFailure::Panic { message, epoch } => PiperError::NodePanicked {
+        NodeFailure::Init(error) => PipefitterError::UserInit { worker, error },
+        NodeFailure::Process(error, _) => PipefitterError::UserProcess { worker, error },
+        NodeFailure::Cleanup(error) => PipefitterError::UserCleanup { worker, error },
+        NodeFailure::Merge(error) => PipefitterError::UserMerge { worker, error },
+        NodeFailure::Internal(message) => PipefitterError::Internal { worker, message },
+        NodeFailure::Panic { message, epoch } => PipefitterError::NodePanicked {
             node: node.to_string(),
             worker,
             epoch,
             message,
         },
-        NodeFailure::Epoch { epoch, message } => PiperError::Epoch {
+        NodeFailure::Epoch { epoch, message } => PipefitterError::Epoch {
             node: node.to_string(),
             epoch,
             message,
@@ -8303,7 +8303,7 @@ where
     }
 }
 
-const TELEMETRY_LOG_VERSION_LINE: &str = "# piper-telemetry-log-v2";
+const TELEMETRY_LOG_VERSION_LINE: &str = "# pipefitter-telemetry-log-v2";
 const TELEMETRY_MANIFEST_PREFIX: &str = "# manifest ";
 
 #[derive(Serialize)]
@@ -8372,8 +8372,8 @@ impl TelemetryLogRecorder {
         self.handle.thread().unpark();
         self.handle
             .join()
-            .map_err(|payload| PiperError::WorkerPanicked {
-                worker: "piper-telemetry-log".to_string(),
+            .map_err(|payload| PipefitterError::WorkerPanicked {
+                worker: "pipe-telemetry-log".to_string(),
                 message: panic_payload_to_string(payload),
             })
     }
@@ -8381,7 +8381,7 @@ impl TelemetryLogRecorder {
 
 fn start_telemetry_log_recorder<E>(
     config: Option<TelemetryLogConfig>,
-    snapshot: Arc<RwLock<PiperSnapshot>>,
+    snapshot: Arc<RwLock<PipefitterSnapshot>>,
     failure_sender: channel::Sender<InternalFailure>,
     abort: Arc<AtomicBool>,
     input_link: usize,
@@ -8398,7 +8398,7 @@ where
         .write(true)
         .create_new(true)
         .open(&config.path)
-        .map_err(|source| PiperError::Telemetry {
+        .map_err(|source| PipefitterError::Telemetry {
             message: format!(
                 "failed to create telemetry log file `{}`: {source}",
                 config.path.display()
@@ -8407,21 +8407,21 @@ where
     let mut writer = BufWriter::new(file);
     let initial_snapshot = snapshot.read().clone();
     let manifest = build_telemetry_manifest(&initial_snapshot, input_link, output_link);
-    writeln!(writer, "{TELEMETRY_LOG_VERSION_LINE}").map_err(|source| PiperError::Telemetry {
+    writeln!(writer, "{TELEMETRY_LOG_VERSION_LINE}").map_err(|source| PipefitterError::Telemetry {
         message: format!(
             "failed to write telemetry log version line `{}`: {source}",
             config.path.display()
         ),
     })?;
     let manifest_json =
-        serde_json::to_string(&manifest).map_err(|source| PiperError::Telemetry {
+        serde_json::to_string(&manifest).map_err(|source| PipefitterError::Telemetry {
             message: format!(
                 "failed to serialize telemetry manifest `{}`: {source}",
                 config.path.display()
             ),
         })?;
     writeln!(writer, "{TELEMETRY_MANIFEST_PREFIX}{manifest_json}").map_err(|source| {
-        PiperError::Telemetry {
+        PipefitterError::Telemetry {
             message: format!(
                 "failed to write telemetry manifest `{}`: {source}",
                 config.path.display()
@@ -8429,14 +8429,14 @@ where
         }
     })?;
     writeln!(writer, "{}", telemetry_log_header(&manifest)).map_err(|source| {
-        PiperError::Telemetry {
+        PipefitterError::Telemetry {
             message: format!(
                 "failed to write telemetry log header `{}`: {source}",
                 config.path.display()
             ),
         }
     })?;
-    writer.flush().map_err(|source| PiperError::Telemetry {
+    writer.flush().map_err(|source| PipefitterError::Telemetry {
         message: format!(
             "failed to flush telemetry log header `{}`: {source}",
             config.path.display()
@@ -8447,7 +8447,7 @@ where
     let thread_stop = Arc::clone(&stop);
     let path = config.path.clone();
     let handle = thread::Builder::new()
-        .name("piper-telemetry-log".to_string())
+        .name("pipe-telemetry-log".to_string())
         .spawn(move || {
             let started = Instant::now();
             loop {
@@ -8481,8 +8481,8 @@ where
                 }
             }
         })
-        .map_err(|source| PiperError::SpawnFailed {
-            worker: "piper-telemetry-log".to_string(),
+        .map_err(|source| PipefitterError::SpawnFailed {
+            worker: "pipe-telemetry-log".to_string(),
             source,
         })?;
 
@@ -8603,7 +8603,7 @@ fn push_manifest_metric(
 }
 
 fn build_telemetry_manifest(
-    snapshot: &PiperSnapshot,
+    snapshot: &PipefitterSnapshot,
     input_link: usize,
     output_link: usize,
 ) -> TelemetryLogManifest {
@@ -8996,7 +8996,7 @@ fn build_telemetry_manifest(
 
     TelemetryLogManifest {
         version: 2,
-        format: "piper-telemetry-log-v2",
+        format: "pipefitter-telemetry-log-v2",
         links,
         nodes: stages,
         anchors,
@@ -9010,7 +9010,7 @@ fn telemetry_log_header(manifest: &TelemetryLogManifest) -> String {
     fields.join(",")
 }
 
-fn telemetry_log_metric_value(column: &str, snapshot: &PiperSnapshot) -> String {
+fn telemetry_log_metric_value(column: &str, snapshot: &PipefitterSnapshot) -> String {
     match column {
         "shutdown_requested" => snapshot.shutdown_requested.to_string(),
         "abort_requested" => snapshot.abort_requested.to_string(),
@@ -9194,7 +9194,7 @@ fn telemetry_log_metric_value(column: &str, snapshot: &PiperSnapshot) -> String 
 
 fn telemetry_log_row(
     elapsed: Duration,
-    snapshot: &PiperSnapshot,
+    snapshot: &PipefitterSnapshot,
     manifest: &TelemetryLogManifest,
 ) -> String {
     let mut fields = vec![format!("{:.3}", elapsed.as_secs_f64() * 1000.0)];
@@ -9208,14 +9208,14 @@ fn telemetry_log_row(
 }
 
 fn run_supervisor<E>(
-    config: PiperConfig,
+    config: PipefitterConfig,
     stages: Vec<RuntimeNode<E>>,
     mut links: Vec<Link>,
     input_link: usize,
     output_link: usize,
     shutdown: Arc<AtomicBool>,
     abort: Arc<AtomicBool>,
-    snapshot: Arc<RwLock<PiperSnapshot>>,
+    snapshot: Arc<RwLock<PipefitterSnapshot>>,
     internal_failure_sender: channel::Sender<InternalFailure>,
     internal_failure_receiver: channel::Receiver<InternalFailure>,
     mut csv_recorder: Option<TelemetryLogRecorder>,
@@ -9317,7 +9317,7 @@ where
             scalable_extra.push((node_index, extra));
         }
         for _ in 0..base {
-            let name = format!("piper-worker-{}", workers.len());
+            let name = format!("pipe-worker-{}", workers.len());
             let worker_id = spawn_worker(&mut workers, worker_event_sender.clone(), &name)?;
             assign_worker(
                 worker_id,
@@ -9340,7 +9340,7 @@ where
 
     for (node_index, mut remaining) in scalable_extra {
         while remaining > 0 && active_worker_count(&active_by_node) < global_worker_cap {
-            let name = format!("piper-worker-{}", workers.len());
+            let name = format!("pipe-worker-{}", workers.len());
             let worker_id = spawn_worker(&mut workers, worker_event_sender.clone(), &name)?;
             assign_worker(
                 worker_id,
@@ -9368,7 +9368,7 @@ where
         parked_worker_target(&stages)
     };
     for _ in 0..parked_target {
-        let name = format!("piper-worker-{}", workers.len());
+        let name = format!("pipe-worker-{}", workers.len());
         let worker_id = spawn_worker(&mut workers, worker_event_sender.clone(), &name)?;
         parked.push(worker_id);
     }
@@ -9625,7 +9625,7 @@ where
                     Some(stage) => format!("node `{}`", stage.name),
                     None => "a thread outside the pipeline's workers".to_string(),
                 });
-                stored_failure = Some(PiperError::BudgetDeadlock { report });
+                stored_failure = Some(PipefitterError::BudgetDeadlock { report });
                 abort.store(true, Ordering::Release);
             }
         }
@@ -9789,7 +9789,7 @@ where
                             let worker_id = match parked.pop() {
                                 Some(worker_id) => worker_id,
                                 None => {
-                                    let name = format!("piper-worker-{}", workers.len());
+                                    let name = format!("pipe-worker-{}", workers.len());
                                     spawn_worker(&mut workers, worker_event_sender.clone(), &name)?
                                 }
                             };
@@ -9823,7 +9823,7 @@ where
                         let worker_id = match parked.pop() {
                             Some(worker_id) => worker_id,
                             None => {
-                                let name = format!("piper-worker-{}", workers.len());
+                                let name = format!("pipe-worker-{}", workers.len());
                                 spawn_worker(&mut workers, worker_event_sender.clone(), &name)?
                             }
                         };
@@ -9849,7 +9849,7 @@ where
                         });
 
                         while parked.len() < parked_target {
-                            let name = format!("piper-worker-{}", workers.len());
+                            let name = format!("pipe-worker-{}", workers.len());
                             let worker_id =
                                 spawn_worker(&mut workers, worker_event_sender.clone(), &name)?;
                             parked.push(worker_id);
@@ -9961,7 +9961,7 @@ where
             if stage.return_state_on_exit {
                 returned_states.push(state);
             } else if let Err(failure) = stage_impl.cleanup_box(state) {
-                stored_failure.get_or_insert(node_failure_to_piper_error_for(
+                stored_failure.get_or_insert(node_failure_to_pipefitter_error_for(
                     &stage.name,
                     stage.name.clone(),
                     failure,
@@ -9978,7 +9978,7 @@ where
         if let Some(handle) = worker.handle.take() {
             handle
                 .join()
-                .map_err(|payload| PiperError::WorkerPanicked {
+                .map_err(|payload| PipefitterError::WorkerPanicked {
                     worker: worker.name.clone(),
                     message: panic_payload_to_string(payload),
                 })?;
@@ -10017,42 +10017,42 @@ where
 fn drain_internal_failures<E>(
     receiver: &channel::Receiver<InternalFailure>,
     abort: &Arc<AtomicBool>,
-    stored_failure: &mut Option<PiperError<E>>,
+    stored_failure: &mut Option<PipefitterError<E>>,
 ) where
     E: Debug + Display + Send + 'static,
 {
     while let Ok(failure) = receiver.try_recv() {
         let failure = match failure {
-            InternalFailure::Internal { message } => PiperError::Internal {
-                worker: "piper-supervisor".to_string(),
+            InternalFailure::Internal { message } => PipefitterError::Internal {
+                worker: "pipe-supervisor".to_string(),
                 message,
             },
-            InternalFailure::Telemetry { message } => PiperError::Telemetry { message },
+            InternalFailure::Telemetry { message } => PipefitterError::Telemetry { message },
             InternalFailure::External { node, error } => match error.downcast::<E>() {
-                Ok(error) => PiperError::ExternalNode {
+                Ok(error) => PipefitterError::ExternalNode {
                     node,
                     error: *error,
                 },
-                Err(_) => PiperError::Internal {
-                    worker: "piper-supervisor".to_string(),
+                Err(_) => PipefitterError::Internal {
+                    worker: "pipe-supervisor".to_string(),
                     message: format!("external node `{node}` reported an invalid error type"),
                 },
             },
-            InternalFailure::ExternalPanic { node, message } => PiperError::NodePanicked {
+            InternalFailure::ExternalPanic { node, message } => PipefitterError::NodePanicked {
                 worker: node.clone(),
                 node,
                 epoch: None,
                 message,
             },
             InternalFailure::ExternalStuck { node, message } => {
-                PiperError::NodeStuck { node, message }
+                PipefitterError::NodeStuck { node, message }
             }
             InternalFailure::Node { node, failure } => match failure.downcast::<NodeFailure<E>>() {
                 Ok(failure) => {
-                    node_failure_to_piper_error_for(&node, format!("{node} (epoch release)"), *failure)
+                    node_failure_to_pipefitter_error_for(&node, format!("{node} (epoch release)"), *failure)
                 }
-                Err(_) => PiperError::Internal {
-                    worker: "piper-supervisor".to_string(),
+                Err(_) => PipefitterError::Internal {
+                    worker: "pipe-supervisor".to_string(),
                     message: format!("node `{node}` reported an invalid failure type"),
                 },
             },
@@ -10090,7 +10090,7 @@ where
                 event_sender,
             )
         })
-        .map_err(|source| PiperError::SpawnFailed {
+        .map_err(|source| PipefitterError::SpawnFailed {
             worker: name.to_string(),
             source,
         })?;
@@ -10128,7 +10128,7 @@ fn assign_worker<E>(
     node_index: usize,
     stages: &[RuntimeNode<E>],
     links: &[Link],
-    config: &PiperConfig,
+    config: &PipefitterConfig,
     input_link: usize,
     shutdown: &Arc<AtomicBool>,
     abort: &Arc<AtomicBool>,
@@ -10189,13 +10189,13 @@ where
         return workers[worker_id]
             .command
             .send(WorkerCommand::RunWeightedBranch(assignment))
-            .map_err(|_| PiperError::Internal {
+            .map_err(|_| PipefitterError::Internal {
                 worker: workers[worker_id].name.clone(),
                 message: "worker command channel closed".to_string(),
             });
     }
 
-    let stage_impl = stage.stage.as_ref().ok_or_else(|| PiperError::Internal {
+    let stage_impl = stage.stage.as_ref().ok_or_else(|| PipefitterError::Internal {
         worker: workers[worker_id].name.clone(),
         message: "cannot assign a managed worker to an external node".to_string(),
     })?;
@@ -10251,7 +10251,7 @@ where
     workers[worker_id]
         .command
         .send(WorkerCommand::Run(assignment))
-        .map_err(|_| PiperError::Internal {
+        .map_err(|_| PipefitterError::Internal {
             worker: workers[worker_id].name.clone(),
             message: "worker command channel closed".to_string(),
         })
@@ -11123,7 +11123,7 @@ fn drain_worker_events<E>(
     shutdown: &Arc<AtomicBool>,
     abort: &Arc<AtomicBool>,
     internal_failures: &channel::Receiver<InternalFailure>,
-    stored_failure: &mut Option<PiperError<E>>,
+    stored_failure: &mut Option<PipefitterError<E>>,
     returned_states: &mut Vec<BoxedAny>,
 ) where
     E: Debug + Display + Send + 'static,
@@ -11205,8 +11205,8 @@ fn drain_worker_events<E>(
                     }) if *source_worker_id == worker_id && !*waiting_for_target => {
                         let Some(receiver) = state_receiver.take() else {
                             abort.store(true, Ordering::Release);
-                            stored_failure.get_or_insert(PiperError::Internal {
-                                worker: "piper-supervisor".to_string(),
+                            stored_failure.get_or_insert(PipefitterError::Internal {
+                                worker: "pipe-supervisor".to_string(),
                                 message: "missing merge state receiver".to_string(),
                             });
                             continue;
@@ -11230,8 +11230,8 @@ fn drain_worker_events<E>(
                                 } else if let Some(stage_impl) = stage.stage.as_ref()
                                     && let Err(failure) = stage_impl.cleanup_box(state) {
                                         abort.store(true, Ordering::Release);
-                                        stored_failure.get_or_insert(node_failure_to_piper_error(
-                                            "piper-supervisor",
+                                        stored_failure.get_or_insert(node_failure_to_pipefitter_error(
+                                            "pipe-supervisor",
                                             failure,
                                         ));
                                     }
@@ -11241,8 +11241,8 @@ fn drain_worker_events<E>(
                         }
                         let Some(sender) = workers[*target_worker_id].merge_sender.as_ref() else {
                             abort.store(true, Ordering::Release);
-                            stored_failure.get_or_insert(PiperError::Internal {
-                                worker: "piper-supervisor".to_string(),
+                            stored_failure.get_or_insert(PipefitterError::Internal {
+                                worker: "pipe-supervisor".to_string(),
                                 message: "merge target worker is not active".to_string(),
                             });
                             continue;
@@ -11255,8 +11255,8 @@ fn drain_worker_events<E>(
                             .is_err()
                         {
                             abort.store(true, Ordering::Release);
-                            stored_failure.get_or_insert(PiperError::Internal {
-                                worker: "piper-supervisor".to_string(),
+                            stored_failure.get_or_insert(PipefitterError::Internal {
+                                worker: "pipe-supervisor".to_string(),
                                 message: "merge target request channel closed".to_string(),
                             });
                             continue;
@@ -11267,8 +11267,8 @@ fn drain_worker_events<E>(
                             controls[*node_index].scaling_state = NodeScalingState::Merging;
                         } else {
                             abort.store(true, Ordering::Release);
-                            stored_failure.get_or_insert(PiperError::Internal {
-                                worker: "piper-supervisor".to_string(),
+                            stored_failure.get_or_insert(PipefitterError::Internal {
+                                worker: "pipe-supervisor".to_string(),
                                 message: "merge target pending flag is unavailable".to_string(),
                             });
                         }
@@ -11328,7 +11328,7 @@ fn drain_worker_events<E>(
                     // goes in front so the error says which node failed.
                     let worker = format!("{node}/{worker}");
                     *stored_failure =
-                        Some(node_failure_to_piper_error_for(node, worker, failure));
+                        Some(node_failure_to_pipefitter_error_for(node, worker, failure));
                 }
                 abort.store(true, Ordering::Release);
             }
@@ -11502,7 +11502,7 @@ fn sample_links(links: &[Link], elapsed: Duration, controls: &mut [LinkControl])
         let drains = link.stats.drains();
         let delta_arrivals = arrivals.saturating_sub(controls[index].last_arrivals);
         let delta_drains = drains.saturating_sub(controls[index].last_drains);
-        // A feeder does not say how much it holds; the counters do, but for
+        // A flowline does not say how much it holds; the counters do, but for
         // the items a thread has taken and not counted yet.
         let len = link
             .queue_len()
@@ -12037,7 +12037,7 @@ fn update_flow_targets(
                     ResolvedThreadPolicy::ImplicitSupport => (1, thread_cap),
                 }
             };
-            // Limits set through `PiperControl` replace the node's own.
+            // Limits set through `PipefitterControl` replace the node's own.
             #[cfg(feature = "control")]
             let (min, max) = match control.limit_override {
                 Some((low, high)) if !control.is_weighted_branch => (low, high.min(thread_cap)),
@@ -12654,7 +12654,7 @@ fn duration_nanos_u64(duration: Duration) -> u64 {
 }
 #[allow(clippy::too_many_arguments)]
 fn update_snapshot<E>(
-    snapshot: &Arc<RwLock<PiperSnapshot>>,
+    snapshot: &Arc<RwLock<PipefitterSnapshot>>,
     links: &[Link],
     stages: &[RuntimeNode<E>],
     active_by_node: &[Vec<usize>],
@@ -12858,7 +12858,7 @@ impl HostMemory {
 
 /// Turns the payload of a caught panic (from `std::panic::catch_unwind` or a
 /// thread's `join`) into its message: the `String` or `&'static str` the panic
-/// was raised with, or `<non-string panic payload>` for anything else. Piper
+/// was raised with, or `<non-string panic payload>` for anything else. Pipefitter
 /// fills the `message` of its panic errors with it. It is public for the loop
 /// of an external node that catches a panic and reports it with
 /// [`ExternalNode::fail_panicked`].
@@ -12905,8 +12905,8 @@ mod tests {
         }
     }
 
-    fn test_config() -> PiperConfig {
-        PiperConfig {
+    fn test_config() -> PipefitterConfig {
+        PipefitterConfig {
             sample_interval: Duration::from_millis(1),
             poll_interval: Duration::from_millis(1),
             global_worker_cap: Some(8),
@@ -13620,7 +13620,7 @@ mod tests {
             let mut policy = NodeScalePolicy::default();
             change(&mut policy);
             match resolve_scale_policy::<TestError>("odd", policy) {
-                Err(PiperError::InvalidGraph { message }) => {
+                Err(PipefitterError::InvalidGraph { message }) => {
                     assert!(message.contains("`odd`"), "{message}");
                     true
                 }
@@ -13703,11 +13703,11 @@ mod tests {
             )
             .max_threads(1),
         );
-        let piper = Piper::<u8, u8, TestError>::start(config, builder.finish(output)).unwrap();
+        let pipefitter = Pipefitter::<u8, u8, TestError>::start(config, builder.finish(output)).unwrap();
 
-        piper.shutdown();
-        let error = piper.join().expect_err("cleanup failure should fail join");
-        assert!(matches!(error, PiperError::UserCleanup { .. }));
+        pipefitter.shutdown();
+        let error = pipefitter.join().expect_err("cleanup failure should fail join");
+        assert!(matches!(error, PipefitterError::UserCleanup { .. }));
     }
 
     fn flow_controls(desired: &[usize]) -> Vec<NodeControl> {

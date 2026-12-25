@@ -3,12 +3,12 @@
 # Run on the GPU machine from tools/gpu-bench:  nohup ./campaign.sh > results/campaign.log 2>&1 &
 # Each experiment writes results/<name>.log. Pass names to run a subset.
 set -u
-B=./target/release/piper-gpu-bench
+B=./target/release/pipefitter-gpu-bench
 mkdir -p results
 
 gpu_busy() {
   # Anything on the GPU besides the desktop compositor invalidates a run.
-  nvidia-smi --query-compute-apps=process_name --format=csv,noheader | grep -v kwin_wayland | grep -v piper-gpu-bench
+  nvidia-smi --query-compute-apps=process_name --format=csv,noheader | grep -v kwin_wayland | grep -v pipefitter-gpu-bench
 }
 
 ex() {
@@ -45,8 +45,8 @@ ex cliff-spread     $B run job=cliff sizing=spread supply=bursts:2400:20@150 cap
 ex stream-spread    $B run job=stream sizing=spread supply=bursts:600:12@120 report=10
 ex march-spread     $B run job=march sizing=spread supply=bursts:3000:4@120 report=10
 
-# 4. Flat out through Piper: as much of the GPU as one node can hold.
-ex burn-piper       $B run job=burn sizing=fixed supply=sat@60 slots=4 lease=256 check_every=1 report=10
+# 4. Flat out through Pipefitter: as much of the GPU as one node can hold.
+ex burn-pipefitter       $B run job=burn sizing=fixed supply=sat@60 slots=4 lease=256 check_every=1 report=10
 ex burn-tune        $B run job=burn sizing=tune supply=sat@120 slots=4 lease=256 check_every=1 report=10
 
 echo "$(date +%T) campaign done"

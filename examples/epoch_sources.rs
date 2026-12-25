@@ -33,7 +33,7 @@
 //!
 //! Each mode exits with an error if its check fails.
 
-use piper::{EpochEvent, Node, NodeContext, PipelineGraphBuilder, Piper, PiperConfig, inline_node, ordered_node};
+use pipefitter::{EpochEvent, Node, NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig, inline_node, ordered_node};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -231,7 +231,7 @@ fn run(workers: usize, output_bound: Option<usize>, pause: Duration) -> Result<R
         // more and rides out longer stalls.
         builder.bounded_link(tracked, bound);
     }
-    let piper = Piper::start(PiperConfig::default().sample_interval(Duration::from_millis(2)), builder.finish(tracked))?;
+    let pipefitter = Pipefitter::start(PipefitterConfig::default().sample_interval(Duration::from_millis(2)), builder.finish(tracked))?;
 
     let started = Instant::now();
     let sent = Arc::new(AtomicU64::new(0));
@@ -241,7 +241,7 @@ fn run(workers: usize, output_bound: Option<usize>, pause: Duration) -> Result<R
         // the `epoch_sender()` calls. So take every sender here, on one thread,
         // in a fixed order, and move it into its thread. Calling it inside the
         // threads compiles, and the ranks then differ from run to run.
-        let mut sender = piper.epoch_sender()?;
+        let mut sender = pipefitter.epoch_sender()?;
         let sent = Arc::clone(&sent);
         producers.push(std::thread::spawn(move || {
             for epoch in 0..EPOCHS {
@@ -258,14 +258,14 @@ fn run(workers: usize, output_bound: Option<usize>, pause: Duration) -> Result<R
     }
 
     // Events come epoch by epoch; within an epoch by seq, then by sender rank.
-    let mut receiver = piper.epoch_receiver();
+    let mut receiver = pipefitter.epoch_receiver();
     let (mut checksum, mut received, mut peak_ahead, mut peak_open_epochs) = (FOLD_START, 0, 0, 0);
     loop {
         let event = receiver.recv()?;
         // `sent - received` only grows between two events, so sampling it at
         // every event finds its peak.
         peak_ahead = peak_ahead.max(sent.load(Ordering::Relaxed) - received);
-        peak_open_epochs = peak_open_epochs.max(piper.open_epochs());
+        peak_open_epochs = peak_open_epochs.max(pipefitter.open_epochs());
         match event {
             EpochEvent::Item { value, .. } => {
                 checksum = fold(checksum, &value);
@@ -283,8 +283,8 @@ fn run(workers: usize, output_bound: Option<usize>, pause: Duration) -> Result<R
     for producer in producers {
         producer.join().unwrap();
     }
-    piper.shutdown();
-    piper.join()?;
+    pipefitter.shutdown();
+    pipefitter.join()?;
     Ok(Run { checksum, elapsed, peak_ahead, peak_open_epochs })
 }
 

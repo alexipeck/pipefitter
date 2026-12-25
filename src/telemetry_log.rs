@@ -1,9 +1,9 @@
-//! Reads the CSV telemetry log that `PiperConfig::csv_telemetry` writes.
+//! Reads the CSV telemetry log that `PipefitterConfig::csv_telemetry` writes.
 //!
 //! The file is self-describing:
 //!
 //! ```text
-//! # piper-telemetry-log-v2
+//! # pipefitter-telemetry-log-v2
 //! # manifest {"version":2,"format":"...","links":[..],"nodes":[..],"anchors":[..],"metrics":[..]}
 //! elapsed_ms,<column>,<column>,...
 //! 12.004,3,0.91,Eligible,...
@@ -17,7 +17,7 @@
 //! `true`/`false`, or state names, and are never quoted.
 //!
 //! ```no_run
-//! let log = piper::telemetry_log::TelemetryLog::read("run.csv")?;
+//! let log = pipefitter::telemetry_log::TelemetryLog::read("run.csv")?;
 //! let column = log.node_column("score", "active_threads").expect("score's worker count");
 //! for (ms, workers) in log.numbers("elapsed_ms").unwrap().iter().zip(log.numbers(&column).unwrap()) {
 //!     println!("{ms:>8.0} ms: {workers} workers");
@@ -29,7 +29,9 @@ use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 
 /// The format this reader understands.
-pub const VERSION_LINE: &str = "# piper-telemetry-log-v2";
+pub const VERSION_LINE: &str = "# pipefitter-telemetry-log-v2";
+/// The same format as written before the library was renamed from Piper.
+const OLD_VERSION_LINE: &str = "# piper-telemetry-log-v2";
 const MANIFEST_PREFIX: &str = "# manifest ";
 
 /// A telemetry log read into memory.
@@ -76,7 +78,8 @@ impl TelemetryLog {
 
     /// Reads a whole log from `reader` into memory (it is buffered here).
     ///
-    /// Fails with `InvalidData` if the first line is not [`VERSION_LINE`],
+    /// Fails with `InvalidData` if the first line is not [`VERSION_LINE`]
+    /// (logs from when this library was called Piper are read too),
     /// the second is not the manifest or its JSON does not parse, or there
     /// is no header line. A sample line is split at its commas and kept as
     /// text. Empty lines are skipped, and so is every sample line whose
@@ -85,9 +88,9 @@ impl TelemetryLog {
     pub fn from_reader(reader: impl io::Read) -> io::Result<Self> {
         let mut lines = BufReader::new(reader).lines();
         let version = lines.next().transpose()?.unwrap_or_default();
-        if version.trim_end() != VERSION_LINE {
+        if ![VERSION_LINE, OLD_VERSION_LINE].contains(&version.trim_end()) {
             return Err(invalid(format!(
-                "not a Piper telemetry log of this version: first line is {version:?}, expected {VERSION_LINE:?}"
+                "not a Pipefitter telemetry log of this version: first line is {version:?}, expected {VERSION_LINE:?}"
             )));
         }
         let manifest_line = lines.next().transpose()?.unwrap_or_default();

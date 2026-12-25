@@ -40,7 +40,7 @@ pub struct Tag {
     /// a `seq` at the output is not in general the one the source gave.
     /// With several epoch senders, items with equal `seq` are ordered by
     /// sender, in the order the senders were taken with
-    /// `Piper::epoch_sender()`.
+    /// `Pipefitter::epoch_sender()`.
     pub seq: u64,
 }
 
@@ -1386,7 +1386,7 @@ pub enum EpochSendError {
     /// The pipeline no longer takes input: it is shutting down, it aborted
     /// while the sender waited for room to open its epoch, or its input link
     /// is closed. The item given to `send` is dropped.
-    #[error("Piper input channel is closed")]
+    #[error("Pipefitter input channel is closed")]
     Closed,
     /// `close_epoch` was called for an epoch other than the open one.
     /// `expected` is the sender's open epoch (what `current_epoch` returns)
@@ -1548,7 +1548,7 @@ pub enum EpochEvent<T> {
         /// The epoch that ended.
         epoch: u64,
     },
-    /// An untagged item (sent with the plain `PiperSender`).
+    /// An untagged item (sent with the plain `PipefitterSender`).
     Untagged(T),
 }
 

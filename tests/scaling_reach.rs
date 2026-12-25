@@ -7,7 +7,7 @@
 
 mod support;
 
-use piper::*;
+use pipefitter::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
@@ -18,8 +18,8 @@ type Node = NodeSpec<u64, u64, String>;
 
 /// Workers here wait, so the cap that goes by the number of cores is raised:
 /// with three cores it would let an anchor have six workers.
-fn config() -> PiperConfig {
-    PiperConfig::default().global_worker_cap(64)
+fn config() -> PipefitterConfig {
+    PipefitterConfig::default().global_worker_cap(64)
 }
 
 /// What an item takes where the count of workers is checked. Long beside the
@@ -51,16 +51,16 @@ fn timed_wait(name: &str, time: Duration, sleeper: support::Sleeper) -> Node {
     .into_node_spec()
 }
 
-fn workers(piper: &Piper<u64, u64, String>, name: &str) -> usize {
-    piper.get_telemetry().node(name).map_or(0, |node| node.active_threads)
+fn workers(pipefitter: &Pipefitter<u64, u64, String>, name: &str) -> usize {
+    pipefitter.get_telemetry().node(name).map_or(0, |node| node.active_threads)
 }
 
 /// Waits until the node has `least` workers; says how far it got if not.
-fn reaches(piper: &Piper<u64, u64, String>, name: &str, least: usize) -> Res<()> {
+fn reaches(pipefitter: &Pipefitter<u64, u64, String>, name: &str, least: usize) -> Res<()> {
     let since = Instant::now();
     let mut most = 0;
     while since.elapsed() < LIMIT {
-        most = most.max(workers(piper, name));
+        most = most.max(workers(pipefitter, name));
         if most >= least {
             return Ok(());
         }
@@ -72,10 +72,10 @@ fn reaches(piper: &Piper<u64, u64, String>, name: &str, least: usize) -> Res<()>
 /// Feeds the pipeline as fast as it takes items and discards what comes out,
 /// until `check` returns.
 fn while_fed(
-    piper: Piper<u64, u64, String>,
-    check: impl FnOnce(&Piper<u64, u64, String>) -> Res<()>,
+    pipefitter: Pipefitter<u64, u64, String>,
+    check: impl FnOnce(&Pipefitter<u64, u64, String>) -> Res<()>,
 ) -> Res<()> {
-    let (sender, receiver) = (piper.sender(), piper.receiver());
+    let (sender, receiver) = (pipefitter.sender(), pipefitter.receiver());
     let reader = thread::spawn(move || while receiver.recv().is_ok() {});
     let feeder = thread::spawn(move || {
         // An unbounded input takes everything at once: enough for the check,
@@ -86,9 +86,9 @@ fn while_fed(
             }
         }
     });
-    let checked = check(&piper);
-    piper.abort();
-    let joined = piper.join();
+    let checked = check(&pipefitter);
+    pipefitter.abort();
+    let joined = pipefitter.join();
     feeder.join().unwrap();
     reader.join().unwrap();
     support::joined(joined);
@@ -128,8 +128,8 @@ fn a_node_grows_behind_a_full_link() {
                 } else {
                     builder.add_node(input, work)
                 };
-                let piper = Piper::start(config(), builder.finish(output)).unwrap();
-                while_fed(piper, |piper| reaches(piper, "work", least))
+                let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+                while_fed(pipefitter, |pipefitter| reaches(pipefitter, "work", least))
                     .map_err(|error| format!("bound by {name}, anchor {anchored}: {error}"))
             });
         }
@@ -145,10 +145,10 @@ fn a_node_does_not_grow_against_a_full_output() {
     let middle = builder.add_node(input, anchor(wait_for("work", Duration::ZERO).scalable_threads(1, 8)));
     builder.bounded_link(middle, 8);
     let output = builder.add_node(middle, wait_for("slow", Duration::from_millis(2)).fixed_threads(1));
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    while_fed(piper, |piper| {
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    while_fed(pipefitter, |pipefitter| {
         thread::sleep(Duration::from_secs(1));
-        let grown = workers(piper, "work");
+        let grown = workers(pipefitter, "work");
         support::expect(grown <= 3, || format!("{grown} workers wait for one reader"))
     })
     .unwrap();
@@ -164,12 +164,12 @@ fn a_node_does_not_grow_for_a_backlog_its_reader_holds_up() {
     let middle = builder.add_node(input, wait_for("work", Duration::from_millis(5)));
     builder.bounded_link(middle, 8);
     let output = builder.add_node(middle, wait_for("slow", Duration::from_millis(50)).fixed_threads(1));
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    while_fed(piper, |piper| {
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    while_fed(pipefitter, |pipefitter| {
         let since = Instant::now();
         let mut most = 0;
         while since.elapsed() < Duration::from_secs(6) {
-            most = most.max(workers(piper, "work"));
+            most = most.max(workers(pipefitter, "work"));
             thread::sleep(Duration::from_millis(5));
         }
         support::expect(most <= 6, || format!("{most} workers wait for one reader"))
@@ -204,9 +204,9 @@ fn a_filter_beside_an_external_node_is_planned_by_what_it_passes() {
         builder.add_node_to(input, filter, joined);
         let token = builder.add_external_node_to::<u64, u64>(input, "external", joined);
         let output = builder.add_node(joined, timed_wait("after", Duration::from_millis(5), waits.clone()));
-        let mut piper = Piper::start(config(), builder.finish(output)).unwrap();
+        let mut pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
         // It takes twenty of the inputs a second and passes them on.
-        let external = piper.take_external_node(token);
+        let external = pipefitter.take_external_node(token);
         let external = thread::spawn(move || {
             while let Ok(x) = external.recv() {
                 if external.send(x).is_err() {
@@ -215,7 +215,7 @@ fn a_filter_beside_an_external_node_is_planned_by_what_it_passes() {
                 thread::sleep(Duration::from_millis(50));
             }
         });
-        let (sender, receiver) = (piper.sender(), piper.receiver());
+        let (sender, receiver) = (pipefitter.sender(), pipefitter.receiver());
         let reader = thread::spawn(move || while receiver.recv().is_ok() {});
         for x in 0..200_000 {
             sender.send(x).unwrap();
@@ -226,15 +226,15 @@ fn a_filter_beside_an_external_node_is_planned_by_what_it_passes() {
         let (since, waited) = (Instant::now(), waits.total());
         let (mut filters, mut after, mut looks) = (0, 0, 0);
         while since.elapsed() < Duration::from_secs(3) {
-            filters = filters.max(workers(&piper, "filter"));
-            after += workers(&piper, "after");
+            filters = filters.max(workers(&pipefitter, "filter"));
+            after += workers(&pipefitter, "after");
             looks += 1;
             thread::sleep(Duration::from_millis(5));
         }
         let after = after as f64 / looks as f64;
         let busy = (waits.total() - waited).as_secs_f64() / since.elapsed().as_secs_f64();
-        piper.abort();
-        support::joined(piper.join());
+        pipefitter.abort();
+        support::joined(pipefitter.join());
         external.join().unwrap();
         reader.join().unwrap();
         support::expect(filters >= 16 && after <= 2.0 * busy + 4.0, || {
@@ -264,15 +264,15 @@ fn a_long_item_does_not_hold_up_the_rest_while_a_node_shrinks() {
         )
         .into_node_spec();
         let output = builder.add_node(input, node);
-        let piper = Piper::start(PiperConfig::default().global_worker_cap(16), builder.finish(output)).unwrap();
-        let (sender, receiver) = (piper.sender(), piper.receiver());
+        let pipefitter = Pipefitter::start(PipefitterConfig::default().global_worker_cap(16), builder.finish(output)).unwrap();
+        let (sender, receiver) = (pipefitter.sender(), pipefitter.receiver());
         for x in 0..2_000 {
             sender.send(x).unwrap();
         }
         for _ in 0..2_000 {
             receiver.recv().unwrap();
         }
-        let grown = workers(&piper, "work");
+        let grown = workers(&pipefitter, "work");
         let since = Instant::now();
         sender.send(LONG).unwrap();
         let reader = thread::spawn(move || {
@@ -288,9 +288,9 @@ fn a_long_item_does_not_hold_up_the_rest_while_a_node_shrinks() {
             sender.send(since.elapsed().as_millis() as u64).unwrap();
             thread::sleep(Duration::from_millis(50));
         }
-        let left = workers(&piper, "work");
-        piper.shutdown();
-        support::joined(piper.join());
+        let left = workers(&pipefitter, "work");
+        pipefitter.shutdown();
+        support::joined(pipefitter.join());
         let worst = reader.join().unwrap();
         support::expect(grown >= 8 && left <= 4, || format!("grown to {grown}, then {left} left"))?;
         support::expect(worst < 500, || format!("an item of 5 ms came out after {worst} ms"))
@@ -323,41 +323,41 @@ fn a_limit_leaves_a_worker_that_is_free() {
             )
             .into_node_spec();
             let output = builder.add_node(input, node);
-            let piper = Piper::start(config(), builder.finish(output)).unwrap();
-            piper.control().set_worker_limits("work", 8, 8).unwrap();
-            let sender = piper.sender();
-            support::expect(reaches(&piper, "work", 8).is_ok(), || "never had 8 workers".into())?;
+            let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+            pipefitter.control().set_worker_limits("work", 8, 8).unwrap();
+            let sender = pipefitter.sender();
+            support::expect(reaches(&pipefitter, "work", 8).is_ok(), || "never had 8 workers".into())?;
             sender.send(LONG).unwrap();
             (0..20_000).for_each(|x| sender.send(x).unwrap());
             while !in_long.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(1));
             }
             thread::sleep(Duration::from_millis(150));
-            piper.control().set_worker_limits("work", 1, 1).unwrap();
+            pipefitter.control().set_worker_limits("work", 1, 1).unwrap();
             thread::sleep(Duration::from_millis(250));
             let before = done.load(Ordering::Relaxed);
             thread::sleep(Duration::from_millis(500));
             let finished = done.load(Ordering::Relaxed) - before;
-            piper.abort();
-            let _ = piper.join();
+            pipefitter.abort();
+            let _ = pipefitter.join();
             support::expect(finished > 0, || "nothing was done until the long item was".into())?;
         }
         Ok(())
     });
 }
 
-#[cfg(feature = "feeder")]
+#[cfg(feature = "flowline")]
 #[test]
-fn an_anchor_grows_behind_a_feeder_link() {
-    support::load_sensitive("an anchor grows behind a feeder link", || {
+fn an_anchor_grows_behind_a_flowline_link() {
+    support::load_sensitive("an anchor grows behind a flowline link", || {
         let mut builder = PipelineGraphBuilder::<u64, String>::new();
         let input = builder.input();
         let middle = builder.add_node(input, wait_for("pass", Duration::ZERO).fixed_threads(1));
-        builder.feeder_link(middle, FeederLinkConfig::default());
+        builder.flowline_link(middle, FlowlineLinkConfig::default());
         let work = wait_for("work", WORK).scalable_threads(1, 8);
         let output = builder.add_node(middle, anchor(work));
-        let piper = Piper::start(config(), builder.finish(output)).unwrap();
-        while_fed(piper, |piper| reaches(piper, "work", 8))
+        let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+        while_fed(pipefitter, |pipefitter| reaches(pipefitter, "work", 8))
     });
 }
 
@@ -374,14 +374,14 @@ fn flow_scaling_grows_a_stage_with_long_items() {
         let input = builder.input();
         let work = wait_for("work", Duration::from_millis(400)).scalable_threads(1, MOST);
         let output = builder.add_node(input, work);
-        let piper = Piper::start(config(), builder.finish(output)).unwrap();
+        let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
         for x in 0..ITEMS {
-            piper.sender().send(x).unwrap();
+            pipefitter.sender().send(x).unwrap();
         }
         let since = Instant::now();
         let mut most = 0;
         let checked = loop {
-            let snapshot = piper.get_telemetry();
+            let snapshot = pipefitter.get_telemetry();
             let node = snapshot.node("work").unwrap();
             if snapshot.links[node.input_link].len <= MOST && node.processed_count > 0 {
                 break Ok(());
@@ -395,8 +395,8 @@ fn flow_scaling_grows_a_stage_with_long_items() {
             }
             thread::sleep(Duration::from_millis(5));
         };
-        piper.abort();
-        piper.join().unwrap();
+        pipefitter.abort();
+        pipefitter.join().unwrap();
         checked?;
         support::expect(most >= 32, || format!("no more than {most} workers"))
     });
@@ -432,8 +432,8 @@ fn a_stage_of_which_few_items_wait_keeps_up() {
         )
         .into_node_spec();
         let out = builder.add_node(input, node);
-        let piper = Piper::start(config(), builder.finish(out)).unwrap();
-        let (sender, receiver) = (piper.sender(), piper.receiver());
+        let pipefitter = Pipefitter::start(config(), builder.finish(out)).unwrap();
+        let (sender, receiver) = (pipefitter.sender(), pipefitter.receiver());
         let reader = thread::spawn(move || while receiver.recv().is_ok() {});
         let since = Instant::now();
         let (mut sent, mut most, mut queued) = (0, 0, usize::MAX);
@@ -442,16 +442,16 @@ fn a_stage_of_which_few_items_wait_keeps_up() {
                 sender.send(sent).unwrap();
                 sent += 1;
             }
-            let telemetry = piper.get_telemetry();
+            let telemetry = pipefitter.get_telemetry();
             most = most.max(telemetry.node("cached").unwrap().active_threads);
             if since.elapsed() > Duration::from_millis(1_500) {
                 queued = queued.min(telemetry.links[0].len);
             }
             thread::sleep(Duration::from_millis(2));
         }
-        piper.abort();
+        pipefitter.abort();
         reader.join().unwrap();
-        support::joined(piper.join());
+        support::joined(pipefitter.join());
         support::expect(most >= 20 && queued <= 100, || {
             format!("at most {most} workers, never fewer than {queued} items queued")
         })
@@ -468,9 +468,9 @@ fn the_scaler_outlives_bursts_and_pauses() {
     builder.flow_scaling();
     let input = builder.input();
     let out = builder.add_node(input, wait_for("work", Duration::from_micros(300)));
-    let config = PiperConfig::default().global_worker_cap(128);
-    let piper = Piper::start(config, builder.finish(out)).unwrap();
-    let (sender, receiver) = (piper.sender(), piper.receiver());
+    let config = PipefitterConfig::default().global_worker_cap(128);
+    let pipefitter = Pipefitter::start(config, builder.finish(out)).unwrap();
+    let (sender, receiver) = (pipefitter.sender(), pipefitter.receiver());
     let received = Arc::new(AtomicU64::new(0));
     let reader = {
         let received = Arc::clone(&received);
@@ -493,8 +493,8 @@ fn the_scaler_outlives_bursts_and_pauses() {
         }
         thread::sleep(Duration::from_millis(1));
     }
-    piper.shutdown();
-    support::joined(piper.join());
+    pipefitter.shutdown();
+    support::joined(pipefitter.join());
     reader.join().unwrap();
     assert_eq!(received.load(Ordering::Relaxed), sent);
 }
@@ -527,14 +527,14 @@ fn a_node_grows_while_its_producer_is_in_a_long_item() {
     let records = builder.add_node(input, files);
     builder.bounded_link(records, 256);
     let out = builder.add_node(records, wait_for("records", Duration::from_millis(1)));
-    let piper = Piper::start(config(), builder.finish(out)).unwrap();
+    let pipefitter = Pipefitter::start(config(), builder.finish(out)).unwrap();
     // The files must end before the pipeline can.
-    let grown = |piper: &Piper<u64, u64, String>| {
-        let reached = reaches(piper, "records", 16);
+    let grown = |pipefitter: &Pipefitter<u64, u64, String>| {
+        let reached = reaches(pipefitter, "records", 16);
         stop.store(true, Ordering::Relaxed);
         reached
     };
-    while_fed(piper, grown).unwrap();
+    while_fed(pipefitter, grown).unwrap();
 }
 
 /// Until a node has finished an item nothing is known of its rate. It grows
@@ -559,13 +559,13 @@ fn a_node_grows_before_its_first_item_is_done() {
     )
     .into_node_spec();
     let out = builder.add_node(input, node);
-    let piper = Piper::start(config(), builder.finish(out)).unwrap();
-    let grown = |piper: &Piper<u64, u64, String>| {
-        let reached = reaches(piper, "long", 2);
+    let pipefitter = Pipefitter::start(config(), builder.finish(out)).unwrap();
+    let grown = |pipefitter: &Pipefitter<u64, u64, String>| {
+        let reached = reaches(pipefitter, "long", 2);
         stop.store(true, Ordering::Relaxed);
         reached
     };
-    while_fed(piper, grown).unwrap();
+    while_fed(pipefitter, grown).unwrap();
 }
 
 /// The time an item takes is that of the work alone: not of the wait for the
@@ -591,14 +591,14 @@ fn time_per_item_leaves_out_the_waits() {
             timed_wait("idle", Duration::from_millis(1), idle.clone()).fixed_threads(2),
         );
         let settings = config().sample_interval(Duration::from_millis(5));
-        let piper = Piper::start(settings, builder.finish(output)).unwrap();
+        let pipefitter = Pipefitter::start(settings, builder.finish(output)).unwrap();
         for x in 0..40 {
-            piper.sender().send(x).unwrap();
+            pipefitter.sender().send(x).unwrap();
         }
         thread::sleep(Duration::from_secs(2));
-        let profile = piper.profile();
-        piper.abort();
-        piper.join().unwrap();
+        let profile = pipefitter.profile();
+        pipefitter.abort();
+        pipefitter.join().unwrap();
         // Both workers of `held up` and of `idle` wait for the one of `slow`,
         // so with the waits in it an item of theirs would take two of its
         // items. Half of that is the limit: how late a thread wakes after a
@@ -621,7 +621,7 @@ fn time_per_item_leaves_out_the_waits() {
 mod limits {
     use super::*;
 
-    fn start(flow: bool, work: Node) -> Piper<u64, u64, String> {
+    fn start(flow: bool, work: Node) -> Pipefitter<u64, u64, String> {
         let mut builder = PipelineGraphBuilder::<u64, String>::new();
         if flow {
             builder.flow_scaling();
@@ -629,13 +629,13 @@ mod limits {
         let input = builder.input();
         let output = builder.add_node(input, work);
         let settings = config().sample_interval(Duration::from_millis(2));
-        Piper::start(settings, builder.finish(output)).unwrap()
+        Pipefitter::start(settings, builder.finish(output)).unwrap()
     }
 
-    fn settles_at(piper: &Piper<u64, u64, String>, count: usize) {
+    fn settles_at(pipefitter: &Pipefitter<u64, u64, String>, count: usize) {
         let since = Instant::now();
-        while workers(piper, "work") != count {
-            assert!(since.elapsed() < LIMIT, "{} workers, not {count}", workers(piper, "work"));
+        while workers(pipefitter, "work") != count {
+            assert!(since.elapsed() < LIMIT, "{} workers, not {count}", workers(pipefitter, "work"));
             thread::sleep(Duration::from_millis(2));
         }
     }
@@ -643,35 +643,35 @@ mod limits {
     #[test]
     fn a_fixed_node_gets_its_workers_back() {
         for flow in [false, true] {
-            let piper = start(flow, wait_for("work", Duration::ZERO).fixed_threads(8));
-            let control = piper.control();
-            settles_at(&piper, 8);
+            let pipefitter = start(flow, wait_for("work", Duration::ZERO).fixed_threads(8));
+            let control = pipefitter.control();
+            settles_at(&pipefitter, 8);
             control.set_global_worker_cap(2).unwrap();
-            settles_at(&piper, 2);
+            settles_at(&pipefitter, 2);
             control.set_global_worker_cap(64).unwrap();
-            settles_at(&piper, 8);
+            settles_at(&pipefitter, 8);
             control.set_worker_limits("work", 1, 3).unwrap();
-            settles_at(&piper, 3);
+            settles_at(&pipefitter, 3);
             control.clear_worker_limits("work").unwrap();
-            settles_at(&piper, 8);
-            piper.shutdown();
-            piper.join().unwrap();
+            settles_at(&pipefitter, 8);
+            pipefitter.shutdown();
+            pipefitter.join().unwrap();
         }
     }
 
     #[test]
     fn a_minimum_holds_on_an_idle_anchor() {
         let work = wait_for("work", Duration::ZERO).scalable_threads(1, 8);
-        let piper = start(false, anchor(work));
-        piper.control().set_worker_limits("work", 4, 6).unwrap();
-        settles_at(&piper, 4);
+        let pipefitter = start(false, anchor(work));
+        pipefitter.control().set_worker_limits("work", 4, 6).unwrap();
+        settles_at(&pipefitter, 4);
         let until = Instant::now() + Duration::from_secs(2);
         while Instant::now() < until {
-            assert_eq!(workers(&piper, "work"), 4);
+            assert_eq!(workers(&pipefitter, "work"), 4);
             thread::sleep(Duration::from_millis(1));
         }
-        piper.shutdown();
-        piper.join().unwrap();
+        pipefitter.shutdown();
+        pipefitter.join().unwrap();
     }
 
     #[test]
@@ -679,11 +679,11 @@ mod limits {
         for flow in [false, true] {
             support::load_sensitive("limits replace the node's maximum", || {
                 let work = wait_for("work", WORK).scalable_threads(1, 2);
-                let piper = start(flow, anchor(work));
-                while_fed(piper, |piper| {
-                    reaches(piper, "work", 2)?;
-                    piper.control().set_worker_limits("work", 1, 6).unwrap();
-                    reaches(piper, "work", 6)
+                let pipefitter = start(flow, anchor(work));
+                while_fed(pipefitter, |pipefitter| {
+                    reaches(pipefitter, "work", 2)?;
+                    pipefitter.control().set_worker_limits("work", 1, 6).unwrap();
+                    reaches(pipefitter, "work", 6)
                 })
                 .map_err(|error| format!("flow scaling {flow}: {error}"))
             });

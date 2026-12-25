@@ -1,4 +1,4 @@
-//! Runs a job through a Piper device node and reports what the node did.
+//! Runs a job through a Pipefitter device node and reports what the node did.
 //!
 //! Settings (all `key=value`, all optional):
 //! - `job`, and the job overrides in `Args::job`.
@@ -21,8 +21,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use piper::device::{self, DeviceConfig, DeviceStats, OnDeviceError, Sizing, TuneConfig};
-use piper::{PipelineGraphBuilder, Piper, PiperConfig, RecvOutputError};
+use pipefitter::device::{self, DeviceConfig, DeviceStats, OnDeviceError, Sizing, TuneConfig};
+use pipefitter::{PipelineGraphBuilder, Pipefitter, PipefitterConfig, RecvOutputError};
 
 use crate::Args;
 use crate::gpu::{Checks, GpuDevice, Options, payload_prefix, start_checker};
@@ -59,13 +59,13 @@ fn parse_supply(s: &str) -> Vec<(Segment, Duration)> {
 /// 200 ms while a run lasts.
 struct GpuMonitor {
     child: Option<std::process::Child>,
-    samples: Arc<piper::parking_lot::Mutex<Vec<(f64, f64, f64, f64)>>>,
+    samples: Arc<pipefitter::parking_lot::Mutex<Vec<(f64, f64, f64, f64)>>>,
 }
 
 impl GpuMonitor {
     fn start() -> Self {
         use std::io::BufRead;
-        let samples = Arc::new(piper::parking_lot::Mutex::new(Vec::new()));
+        let samples = Arc::new(pipefitter::parking_lot::Mutex::new(Vec::new()));
         let child = std::process::Command::new("nvidia-smi")
             .args([
                 "--query-gpu=utilization.gpu,power.draw,clocks.sm,memory.used",
@@ -225,7 +225,7 @@ pub fn run(args: &Args, job: Job, label: String) -> Report {
     builder.bounded_link(input, args.num("depth", 64));
     let (output, token) = builder.add_external_node::<Vec<u64>, Vec<u64>>(input, "gpu");
     builder.bounded_link(output, args.num("out_depth", 64));
-    let mut piper = Piper::start(PiperConfig::default(), builder.finish(output)).expect("start");
+    let mut pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).expect("start");
     let samples = start_checker(job.clone(), grid.clone(), checks.clone(), args.num("checkers", 8));
     let factories: Vec<_> = (0..devices)
         .map(|i| {
@@ -242,7 +242,7 @@ pub fn run(args: &Args, job: Job, label: String) -> Report {
             move || GpuDevice::new(opts, grid, prefix)
         })
         .collect();
-    let handle = device::spawn(piper.take_external_node(token), factories, config(args));
+    let handle = device::spawn(pipefitter.take_external_node(token), factories, config(args));
     let monitor = GpuMonitor::start();
 
     // Interference: a second process burning the GPU for a while.
@@ -260,7 +260,7 @@ pub fn run(args: &Args, job: Job, label: String) -> Report {
     });
 
     // Reader: counts, checks exactly once, and paces itself if asked.
-    let receiver = piper.receiver();
+    let receiver = pipefitter.receiver();
     let done = Arc::new(AtomicU64::new(0));
     let done_weight = Arc::new(AtomicU64::new(0));
     let reader = {
@@ -294,7 +294,7 @@ pub fn run(args: &Args, job: Job, label: String) -> Report {
     };
 
     // Feeder: the supply segments, in order.
-    let sender = piper.sender();
+    let sender = pipefitter.sender();
     let sent = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let feeder = {
@@ -391,10 +391,10 @@ pub fn run(args: &Args, job: Job, label: String) -> Report {
         }
     }
     feeder.join().expect("feeder");
-    piper.shutdown();
+    pipefitter.shutdown();
     let seen = reader.join().expect("reader");
     let secs = started.elapsed().as_secs_f64();
-    let joined = match piper.join() {
+    let joined = match pipefitter.join() {
         Ok(()) => "ok".to_string(),
         Err(e) => format!("join: {e}"),
     };

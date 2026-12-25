@@ -13,7 +13,7 @@
 //! `ok=false`.
 
 use gpu_harness::{Backend, Out, Spec, Unit, hash, pack};
-use piper::device::{Device, Emit, Units};
+use pipefitter::device::{Device, Emit, Units};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};

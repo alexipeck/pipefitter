@@ -1,8 +1,8 @@
 //! The shortcuts: `run_all`, `parallel_map`, user errors, telemetry lookup
 //! and the config setters.
 
-use piper::{
-    IntoNodeSpec, NodeContext, PipelineGraphBuilder, Piper, PiperConfig, PiperError, inline_node,
+use pipefitter::{
+    IntoNodeSpec, NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig, PipefitterError, inline_node,
     parallel_map,
 };
 use std::sync::Arc;
@@ -60,7 +60,7 @@ fn parallel_map_uses_no_more_than_max_threads() {
     assert!(most.load(Ordering::SeqCst) <= 3, "{} ran at once", most.load(Ordering::SeqCst));
 }
 
-fn fan_out() -> Piper<u64, u64, String> {
+fn fan_out() -> Pipefitter<u64, u64, String> {
     let mut builder = PipelineGraphBuilder::<u64, String>::new();
     // Emits each input twice, so outputs are not one per input.
     let twice = inline_node(
@@ -77,7 +77,7 @@ fn fan_out() -> Piper<u64, u64, String> {
     let input = builder.input();
     let output = builder.add_node(input, twice);
     builder.bounded_link(output, 4);
-    Piper::start(PiperConfig::default(), builder.finish(output)).unwrap()
+    Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap()
 }
 
 #[test]
@@ -105,16 +105,16 @@ fn run_all_reports_a_failing_node() {
     .into_node_spec();
     let input = builder.input();
     let output = builder.add_node(input, fails);
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    let error = piper.run_all(0..100_000u64).unwrap_err();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    let error = pipefitter.run_all(0..100_000u64).unwrap_err();
     assert_eq!(error.user_error().map(String::as_str), Some("ten"));
 }
 
 #[test]
-fn piper_errors_without_a_user_error_are_returned_whole() {
-    let error: PiperError<String> = PiperError::BudgetDeadlock { report: "r".into() };
+fn pipefitter_errors_without_a_user_error_are_returned_whole() {
+    let error: PipefitterError<String> = PipefitterError::BudgetDeadlock { report: "r".into() };
     assert!(error.user_error().is_none());
-    assert!(matches!(error.into_user_error(), Err(PiperError::BudgetDeadlock { .. })));
+    assert!(matches!(error.into_user_error(), Err(PipefitterError::BudgetDeadlock { .. })));
 }
 
 #[test]
@@ -132,28 +132,28 @@ fn telemetry_lookup_by_name() {
     .into_node_spec();
     let input = builder.input();
     let output = builder.add_node(input, pass);
-    let config = PiperConfig::default().sample_interval(Duration::from_millis(2));
-    let piper = Piper::start(config, builder.finish(output)).unwrap();
+    let config = PipefitterConfig::default().sample_interval(Duration::from_millis(2));
+    let pipefitter = Pipefitter::start(config, builder.finish(output)).unwrap();
     let _held = budget.charge(1000).unwrap();
     std::thread::sleep(Duration::from_millis(50));
-    let snapshot = piper.get_telemetry();
+    let snapshot = pipefitter.get_telemetry();
     assert_eq!(snapshot.node("pass").map(|node| node.name.as_str()), Some("pass"));
     assert!(snapshot.node("missing").is_none());
     assert_eq!(snapshot.budget("items").map(|budget| budget.charged), Some(1000));
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
 }
 
 #[test]
 fn config_setters_set_their_fields() {
-    let config = PiperConfig::default()
+    let config = PipefitterConfig::default()
         .sample_interval(Duration::from_millis(3))
         .poll_interval(Duration::from_millis(4))
         .global_worker_cap(9);
     assert_eq!(config.sample_interval, Duration::from_millis(3));
     assert_eq!(config.poll_interval, Duration::from_millis(4));
     assert_eq!(config.global_worker_cap, Some(9));
-    assert!(!piper::VERSION.is_empty());
+    assert!(!pipefitter::VERSION.is_empty());
 }
 
 /// `run_all` must not shut down (which freezes scaling) before the queued
@@ -186,8 +186,8 @@ fn run_all_lets_the_pipeline_scale_before_shutting_down() {
         .scalable_threads(1, 4);
         let input = builder.input();
         let output = builder.add_node(input, work);
-        let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-        assert_eq!(piper.run_all(0..2_000u64).unwrap().len(), 2_000);
+        let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+        assert_eq!(pipefitter.run_all(0..2_000u64).unwrap().len(), 2_000);
         assert!(
             most.load(Ordering::SeqCst) >= 2,
             "flow scaling {flow}: never more than one worker ran"

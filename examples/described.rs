@@ -9,10 +9,10 @@
 //! cargo run --release --example described
 //! ```
 
-use piper::{Node, NodeContext, Profile, map_stage, map_stage_with, node};
+use pipefitter::{Node, NodeContext, Profile, map_stage, map_stage_with, node};
 use std::time::{Duration, Instant};
 
-piper::describe! {
+pipefitter::describe! {
     /// Lines to checked records.
     struct Records {
         parse: String => (u64, u32),
@@ -101,7 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 2. A profile: train on a sample like the real input, keep the file,
     //    and later runs know what each stage costs before their first item.
-    let path = std::env::temp_dir().join(format!("piper-described-{}.json", std::process::id()));
+    let path = std::env::temp_dir().join(format!("pipefitter-described-{}.json", std::process::id()));
     records(rounds, wait).describe().profile(&path).train(lines(count / 10))?;
     let profile = Profile::load(&path)?;
     for stage in &profile.nodes {

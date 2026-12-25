@@ -1,9 +1,9 @@
-//! `PiperControl`: changing worker limits while a pipeline runs.
+//! `PipefitterControl`: changing worker limits while a pipeline runs.
 #![cfg(feature = "control")]
 
-use piper::{
-    ControlError, KeyStep, KeyedNode, Node, NodeContext, PipelineGraphBuilder, Piper, PiperConfig,
-    anchor, inline_node, keyed_node, node_with_state_merge, PiperWithState,
+use pipefitter::{
+    ControlError, KeyStep, KeyedNode, Node, NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig,
+    anchor, inline_node, keyed_node, node_with_state_merge, PipefitterWithState,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -22,8 +22,8 @@ fn spin(micros: u64) {
     }
 }
 
-fn workers(piper: &Piper<u64, u64, String>, name: &str) -> usize {
-    piper.get_telemetry().node(name).unwrap().active_threads
+fn workers(pipefitter: &Pipefitter<u64, u64, String>, name: &str) -> usize {
+    pipefitter.get_telemetry().node(name).unwrap().active_threads
 }
 
 /// Waits until `check` holds, for at most `timeout`.
@@ -38,10 +38,10 @@ fn eventually(timeout: Duration, mut check: impl FnMut() -> bool) -> bool {
     check()
 }
 
-/// Keeps `piper` loaded with work that would grow `name` to its maximum.
-fn keep_busy(piper: &Piper<u64, u64, String>, seconds: f64) -> thread::JoinHandle<u64> {
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+/// Keeps `pipefitter` loaded with work that would grow `name` to its maximum.
+fn keep_busy(pipefitter: &Pipefitter<u64, u64, String>, seconds: f64) -> thread::JoinHandle<u64> {
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     let drain = thread::spawn(move || {
         let mut n = 0;
         while receiver.recv().is_ok() {
@@ -65,7 +65,7 @@ fn keep_busy(piper: &Piper<u64, u64, String>, seconds: f64) -> thread::JoinHandl
     drain
 }
 
-fn busy_pipeline(flow: bool) -> Piper<u64, u64, String> {
+fn busy_pipeline(flow: bool) -> Pipefitter<u64, u64, String> {
     let mut builder = PipelineGraphBuilder::<u64, String>::new();
     if flow {
         builder.flow_scaling();
@@ -83,8 +83,8 @@ fn busy_pipeline(flow: bool) -> Piper<u64, u64, String> {
     .scalable_threads(1, 8);
     let work = if flow { work } else { anchor(work) };
     let output = builder.add_node(input, work);
-    Piper::start(
-        PiperConfig::default().sample_interval(Duration::from_millis(5)),
+    Pipefitter::start(
+        PipefitterConfig::default().sample_interval(Duration::from_millis(5)),
         builder.finish(output),
     )
     .unwrap()
@@ -95,28 +95,28 @@ fn busy_pipeline(flow: bool) -> Piper<u64, u64, String> {
 #[test]
 fn a_pin_holds_against_the_scaler_and_clears() {
     for flow in [true, false] {
-        let piper = busy_pipeline(flow);
-        let control = piper.control();
+        let pipefitter = busy_pipeline(flow);
+        let control = pipefitter.control();
         // Two: on three cores the scaler itself stops at three or four.
         control.set_worker_limits("work", 2, 2).unwrap();
-        let drain = keep_busy(&piper, 1.5);
+        let drain = keep_busy(&pipefitter, 1.5);
         assert!(
-            eventually(LIMIT, || workers(&piper, "work") == 2),
+            eventually(LIMIT, || workers(&pipefitter, "work") == 2),
             "flow={flow}: reached {}",
-            workers(&piper, "work")
+            workers(&pipefitter, "work")
         );
         // It stays there while the queue grows.
         for _ in 0..20 {
             thread::sleep(Duration::from_millis(10));
-            assert_eq!(workers(&piper, "work"), 2, "flow={flow}");
+            assert_eq!(workers(&pipefitter, "work"), 2, "flow={flow}");
         }
         control.clear_worker_limits("work").unwrap();
         assert!(
-            eventually(LIMIT, || workers(&piper, "work") > 2),
+            eventually(LIMIT, || workers(&pipefitter, "work") > 2),
             "flow={flow}: the scaler took over again"
         );
-        piper.shutdown();
-        piper.join().unwrap();
+        pipefitter.shutdown();
+        pipefitter.join().unwrap();
         drain.join().unwrap();
     }
 }
@@ -125,17 +125,17 @@ fn a_pin_holds_against_the_scaler_and_clears() {
 #[test]
 fn a_minimum_holds_workers_on_an_idle_node() {
     for flow in [true, false] {
-        let piper = busy_pipeline(flow);
-        let control = piper.control();
+        let pipefitter = busy_pipeline(flow);
+        let control = pipefitter.control();
         control.set_worker_limits("work", 4, 6).unwrap();
-        assert!(eventually(LIMIT, || workers(&piper, "work") == 4), "flow={flow}");
+        assert!(eventually(LIMIT, || workers(&pipefitter, "work") == 4), "flow={flow}");
         // Longer than an anchor waits before it gives a worker back.
         for _ in 0..300 {
             thread::sleep(Duration::from_millis(5));
-            assert_eq!(workers(&piper, "work"), 4, "flow={flow}: idle, but held at its minimum");
+            assert_eq!(workers(&pipefitter, "work"), 4, "flow={flow}: idle, but held at its minimum");
         }
-        piper.shutdown();
-        piper.join().unwrap();
+        pipefitter.shutdown();
+        pipefitter.join().unwrap();
     }
 }
 
@@ -160,41 +160,41 @@ fn the_global_cap_can_be_lowered_and_raised() {
     };
     let a = builder.add_node(input, stage("a"));
     let output = builder.add_node(a, stage("b"));
-    let piper = Piper::start(
-        PiperConfig::default().sample_interval(Duration::from_millis(5)),
+    let pipefitter = Pipefitter::start(
+        PipefitterConfig::default().sample_interval(Duration::from_millis(5)),
         builder.finish(output),
     )
     .unwrap();
-    let control = piper.control();
+    let control = pipefitter.control();
     // Computing workers are not grown much past the cores: four on three.
     let cores = thread::available_parallelism().map_or(1, |cores| cores.get());
     let many = 6.min(cores + 1);
-    let drain = keep_busy(&piper, 2.0);
-    let total = |piper: &Piper<u64, u64, String>| piper.get_telemetry().total_active_workers;
-    assert!(eventually(LIMIT, || total(&piper) >= many), "grew to {}", total(&piper));
+    let drain = keep_busy(&pipefitter, 2.0);
+    let total = |pipefitter: &Pipefitter<u64, u64, String>| pipefitter.get_telemetry().total_active_workers;
+    assert!(eventually(LIMIT, || total(&pipefitter) >= many), "grew to {}", total(&pipefitter));
 
     control.set_global_worker_cap(3).unwrap();
-    assert!(eventually(LIMIT, || total(&piper) <= 3), "still {}", total(&piper));
-    assert_eq!(piper.get_telemetry().global_worker_cap, 3);
+    assert!(eventually(LIMIT, || total(&pipefitter) <= 3), "still {}", total(&pipefitter));
+    assert_eq!(pipefitter.get_telemetry().global_worker_cap, 3);
     for _ in 0..20 {
         thread::sleep(Duration::from_millis(10));
-        assert!(total(&piper) <= 3);
+        assert!(total(&pipefitter) <= 3);
     }
     // Below the node count, each node keeps one worker.
     control.set_global_worker_cap(1).unwrap();
-    assert!(eventually(LIMIT, || total(&piper) == 2));
+    assert!(eventually(LIMIT, || total(&pipefitter) == 2));
 
     control.set_global_worker_cap(64).unwrap();
-    assert!(eventually(LIMIT, || total(&piper) >= many), "back to {}", total(&piper));
-    piper.shutdown();
-    piper.join().unwrap();
+    assert!(eventually(LIMIT, || total(&pipefitter) >= many), "back to {}", total(&pipefitter));
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
     drain.join().unwrap();
 }
 
 #[test]
 fn bad_requests_are_refused() {
-    let piper = busy_pipeline(true);
-    let control = piper.control();
+    let pipefitter = busy_pipeline(true);
+    let control = pipefitter.control();
     assert_eq!(
         control.set_worker_limits("nope", 1, 2),
         Err(ControlError::UnknownNode("nope".into()))
@@ -208,21 +208,21 @@ fn bad_requests_are_refused() {
         Err(ControlError::InvalidLimits { min: 3, max: 2 })
     );
     assert_eq!(control.set_global_worker_cap(0), Err(ControlError::InvalidCap));
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
     assert_eq!(control.set_global_worker_cap(4), Err(ControlError::Stopped));
 
     let mut builder = PipelineGraphBuilder::<u64, String>::new();
     builder.fixed_mode();
     let input = builder.input();
     let output = builder.add_node(input, busy_node("work").fixed_threads(1));
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
     assert_eq!(
-        piper.control().set_worker_limits("work", 2, 2),
+        pipefitter.control().set_worker_limits("work", 2, 2),
         Err(ControlError::FixedMode)
     );
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
 }
 
 /// A minimum on the input node does not keep the pipeline from ending. At
@@ -240,29 +240,29 @@ fn a_minimum_does_not_hold_a_shut_down_pipeline_open() {
         let work = busy_node("work").scalable_threads(1, 8);
         let work = if flow { work } else { anchor(work) };
         let output = builder.add_node(input, work);
-        let piper = Piper::start(
-            PiperConfig::default()
+        let pipefitter = Pipefitter::start(
+            PipefitterConfig::default()
                 .sample_interval(Duration::from_millis(2))
                 .poll_interval(Duration::from_millis(40)),
             builder.finish(output),
         )
         .unwrap();
-        let control = piper.control();
+        let control = pipefitter.control();
         // One worker more every 11 ms: their polls then end at different
         // times, as they do in a pipeline that has been running a while.
         for count in 2..=4 {
             control.set_worker_limits("work", count, count).unwrap();
             assert!(
-                eventually(LIMIT, || workers(&piper, "work") == count),
+                eventually(LIMIT, || workers(&pipefitter, "work") == count),
                 "flow={flow}: reached {}",
-                workers(&piper, "work")
+                workers(&pipefitter, "work")
             );
             thread::sleep(Duration::from_millis(11));
         }
-        piper.shutdown();
+        pipefitter.shutdown();
         let (done, joined) = std::sync::mpsc::channel();
         thread::spawn(move || {
-            let _ = done.send(piper.join());
+            let _ = done.send(pipefitter.join());
         });
         let result = joined
             .recv_timeout(LIMIT)
@@ -271,8 +271,8 @@ fn a_minimum_does_not_hold_a_shut_down_pipeline_open() {
     }
 }
 
-fn busy_node(name: &str) -> piper::NodeSpec<u64, u64, String> {
-    use piper::IntoNodeSpec;
+fn busy_node(name: &str) -> pipefitter::NodeSpec<u64, u64, String> {
+    use pipefitter::IntoNodeSpec;
     inline_node(
         name,
         || -> Result<(), String> { Ok(()) },
@@ -356,12 +356,12 @@ fn items_and_state_survive_limit_churn() {
             })
             .scalable_threads(1, 6),
         );
-        let piper = PiperWithState::start(
-            PiperConfig::default().sample_interval(Duration::from_millis(2)),
+        let pipefitter = PipefitterWithState::start(
+            PipefitterConfig::default().sample_interval(Duration::from_millis(2)),
             builder.finish_with_merged_state::<u64, u64>(output),
         )
         .unwrap();
-        let control = piper.control();
+        let control = pipefitter.control();
         let churn = thread::spawn(move || {
             let mut k = 0usize;
             let until = Instant::now() + Duration::from_millis(1_500);
@@ -380,8 +380,8 @@ fn items_and_state_survive_limit_churn() {
             k
         });
         const ITEMS: u64 = 30_000;
-        let sender = piper.sender();
-        let receiver = piper.receiver();
+        let sender = pipefitter.sender();
+        let receiver = pipefitter.receiver();
         let feed = thread::spawn(move || {
             for x in 0..ITEMS {
                 sender.send(x).unwrap();
@@ -397,8 +397,8 @@ fn items_and_state_survive_limit_churn() {
         }
         feed.join().unwrap();
         let changes = churn.join().unwrap();
-        piper.shutdown();
-        let tally: u64 = piper.join_merged().unwrap();
+        pipefitter.shutdown();
+        let tally: u64 = pipefitter.join_merged().unwrap();
         assert!(changes > 50, "only {changes} changes");
         assert_eq!(seen.len() as u64, ITEMS, "flow={flow}");
         assert!(seen.values().all(|&n| n == 1), "flow={flow}: an item came out twice");
@@ -414,16 +414,16 @@ fn a_node_that_orders_a_keyed_node_keeps_one_worker() {
     let input = builder.input();
     let up = builder.add_node(input, busy_node("up").fixed_threads(1));
     let output = builder.add_node(up, keyed_node("keyed", PerKey));
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    let control = piper.control();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    let control = pipefitter.control();
     assert_eq!(
         control.set_worker_limits("up", 1, 4),
         Err(ControlError::OrderPinned("up".into()))
     );
     assert_eq!(control.set_worker_limits("up", 1, 1), Ok(()));
     assert_eq!(control.set_worker_limits("keyed", 1, 4), Ok(()), "the keyed node itself may scale");
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
 }
 
 
@@ -454,24 +454,24 @@ fn a_worker_in_a_long_item_does_not_hold_up_other_nodes() {
         .fixed_threads(4);
         let a = builder.add_node(input, long);
         let output = builder.add_node(a, busy_node("other"));
-        let piper = Piper::start(PiperConfig::default().global_worker_cap(64), builder.finish(output)).unwrap();
-        let (control, sender, receiver) = (piper.control(), piper.sender(), piper.receiver());
+        let pipefitter = Pipefitter::start(PipefitterConfig::default().global_worker_cap(64), builder.finish(output)).unwrap();
+        let (control, sender, receiver) = (pipefitter.control(), pipefitter.sender(), pipefitter.receiver());
         for x in 0..4 {
             sender.send(x).unwrap();
         }
         assert!(eventually(LIMIT, || started.load(Ordering::Relaxed) == 4), "four long items");
         control.set_worker_limits("long", 1, 2).unwrap();
         control.set_worker_limits("other", 5, 8).unwrap();
-        assert!(eventually(LIMIT, || piper.get_telemetry().node("other").unwrap().active_threads >= 5), "the other node's workers");
-        assert_eq!(piper.get_telemetry().node("long").unwrap().active_threads, 4, "flow={flow}");
+        assert!(eventually(LIMIT, || pipefitter.get_telemetry().node("other").unwrap().active_threads >= 5), "the other node's workers");
+        assert_eq!(pipefitter.get_telemetry().node("long").unwrap().active_threads, 4, "flow={flow}");
         // The two leave once their items are done, and no more than two.
         stop.store(true, Ordering::Relaxed);
-        assert!(eventually(LIMIT, || piper.get_telemetry().node("long").unwrap().active_threads == 2), "two workers to leave");
+        assert!(eventually(LIMIT, || pipefitter.get_telemetry().node("long").unwrap().active_threads == 2), "two workers to leave");
         for _ in 0..4 {
             receiver.recv_timeout(Duration::from_secs(10)).unwrap();
         }
-        piper.shutdown();
-        piper.join().unwrap();
+        pipefitter.shutdown();
+        pipefitter.join().unwrap();
     }
 }
 
@@ -483,14 +483,14 @@ fn limits_for_an_external_node_are_refused() {
     let input = builder.input();
     let (output, token) = builder.add_external_node::<u64, u64>(input, "outside");
     let output = builder.add_node(output, busy_node("inside"));
-    let mut piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    let node = piper.take_external_node(token);
-    let control = piper.control();
+    let mut pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    let node = pipefitter.take_external_node(token);
+    let control = pipefitter.control();
     let refused = Err(ControlError::NotScaled("outside".into()));
     assert_eq!(control.set_worker_limits("outside", 1, 4), refused);
     assert_eq!(control.clear_worker_limits("outside"), refused);
     assert_eq!(control.set_worker_limits("inside", 1, 4), Ok(()));
     drop(node);
-    piper.abort();
-    piper.join().unwrap();
+    pipefitter.abort();
+    pipefitter.join().unwrap();
 }

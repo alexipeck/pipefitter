@@ -1,9 +1,9 @@
 //! Per-node error policy: skip or report a failed item instead of stopping.
 #![cfg(feature = "error-policy")]
 
-use piper::{
-    EpochEvent, KeyStep, KeyedNode, Node, NodeContext, OnError, PipelineGraphBuilder, Piper,
-    PiperConfig, PiperError, inline_node, keyed_node, node, ordered_node,
+use pipefitter::{
+    EpochEvent, KeyStep, KeyedNode, Node, NodeContext, OnError, PipelineGraphBuilder, Pipefitter,
+    PipefitterConfig, PipefitterError, inline_node, keyed_node, node, ordered_node,
 };
 use std::time::Duration;
 
@@ -22,7 +22,7 @@ fn parser(bad_every: u64) -> impl Fn(&mut (), u64, &mut NodeContext<u64, String>
     }
 }
 
-fn one_node(policy: OnError, limit: Option<u64>, scaled: bool) -> Piper<u64, u64, String> {
+fn one_node(policy: OnError, limit: Option<u64>, scaled: bool) -> Pipefitter<u64, u64, String> {
     let mut builder = PipelineGraphBuilder::<u64, String>::new();
     if scaled {
         builder.flow_scaling();
@@ -35,40 +35,40 @@ fn one_node(policy: OnError, limit: Option<u64>, scaled: bool) -> Piper<u64, u64
         spec = spec.error_limit(limit);
     }
     let output = builder.add_node(input, spec);
-    Piper::start(PiperConfig::default(), builder.finish(output)).unwrap()
+    Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap()
 }
 
 #[test]
 fn skip_drops_failed_items_and_counts_them() {
     for scaled in [false, true] {
-        let piper = one_node(OnError::Skip, None, scaled);
-        assert!(piper.errors().is_none(), "nothing reports");
+        let pipefitter = one_node(OnError::Skip, None, scaled);
+        assert!(pipefitter.errors().is_none(), "nothing reports");
         let counts = {
-            let sender = piper.sender();
+            let sender = pipefitter.sender();
             for x in 1..=1_000 {
                 sender.send(x).unwrap();
             }
-            let receiver = piper.receiver();
+            let receiver = pipefitter.receiver();
             let mut out: Vec<u64> = (0..900)
                 .map(|_| receiver.recv_timeout(Duration::from_secs(5)).unwrap())
                 .collect();
             out.sort();
             assert_eq!(out, (1..=1_000).filter(|x| x % 10 != 0).collect::<Vec<_>>());
-            piper.error_counts()
+            pipefitter.error_counts()
         };
         assert_eq!(counts.len(), 1);
         assert_eq!(counts[0].node, "parse");
         assert_eq!(counts[0].skipped, 100);
-        piper.shutdown();
-        piper.join().unwrap();
+        pipefitter.shutdown();
+        pipefitter.join().unwrap();
     }
 }
 
 #[test]
 fn report_sends_each_error_with_its_node() {
-    let piper = one_node(OnError::Report, None, true);
-    let errors = piper.errors().expect("a node reports");
-    let outputs = piper.run_all(1..=1_000u64).unwrap();
+    let pipefitter = one_node(OnError::Report, None, true);
+    let errors = pipefitter.errors().expect("a node reports");
+    let outputs = pipefitter.run_all(1..=1_000u64).unwrap();
     assert_eq!(outputs.len(), 900);
     let mut reported = Vec::new();
     while let Some(error) = errors.recv_timeout(Duration::from_secs(1)) {
@@ -89,9 +89,9 @@ fn report_sends_each_error_with_its_node() {
 
 #[test]
 fn the_error_past_the_limit_stops_the_pipeline() {
-    let piper = one_node(OnError::Skip, Some(5), false);
-    let error = piper.run_all(1..=1_000u64).unwrap_err();
-    assert_eq!(error.source_name(), Some("parse/piper-worker-0"));
+    let pipefitter = one_node(OnError::Skip, Some(5), false);
+    let error = pipefitter.run_all(1..=1_000u64).unwrap_err();
+    assert_eq!(error.source_name(), Some("parse/pipe-worker-0"));
     assert_eq!(error.into_user_error().ok().as_deref(), Some("record 60 is corrupt"));
 }
 
@@ -103,8 +103,8 @@ fn stop_is_the_default() {
         input,
         inline_node("parse", || -> Result<(), String> { Ok(()) }, parser(10)).fixed_threads(1),
     );
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    assert!(piper.run_all(1..=100u64).is_err());
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    assert!(pipefitter.run_all(1..=100u64).is_err());
 }
 
 #[test]
@@ -123,10 +123,10 @@ fn a_panic_still_stops_the_pipeline() {
     .fixed_threads(1)
     .on_error(OnError::Skip);
     let output = builder.add_node(input, spec);
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
     assert!(matches!(
-        piper.run_all(1..=100u64),
-        Err(PiperError::NodePanicked { .. })
+        pipefitter.run_all(1..=100u64),
+        Err(PipefitterError::NodePanicked { .. })
     ));
 }
 
@@ -138,20 +138,20 @@ fn unread_reports_are_counted_not_queued() {
         .fixed_threads(1)
         .on_error(OnError::Report);
     let output = builder.add_node(input, spec);
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    let sender = piper.sender();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    let sender = pipefitter.sender();
     for x in 1..=3_000u64 {
         sender.send(x).unwrap();
     }
     let since = std::time::Instant::now();
-    while piper.error_counts()[0].skipped < 3_000 {
-        assert!(since.elapsed() < Duration::from_secs(30), "{:?}", piper.error_counts());
+    while pipefitter.error_counts()[0].skipped < 3_000 {
+        assert!(since.elapsed() < Duration::from_secs(30), "{:?}", pipefitter.error_counts());
         std::thread::sleep(Duration::from_millis(5));
     }
-    let count = piper.error_counts().remove(0);
-    assert_eq!(count.unreported, 3_000 - piper::REPORT_QUEUE as u64);
-    piper.shutdown();
-    piper.join().unwrap();
+    let count = pipefitter.error_counts().remove(0);
+    assert_eq!(count.unreported, 3_000 - pipefitter::REPORT_QUEUE as u64);
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
 }
 
 struct Sum;
@@ -191,10 +191,10 @@ fn skipped_items_still_close_their_epoch() {
             .on_error(OnError::Report),
     );
     let sums = builder.add_node(parsed, ordered_node("sum", Sum));
-    let piper = Piper::start(PiperConfig::default(), builder.finish(sums)).unwrap();
-    let errors = piper.errors().unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
-    let mut receiver = piper.epoch_receiver();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(sums)).unwrap();
+    let errors = pipefitter.errors().unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
+    let mut receiver = pipefitter.epoch_receiver();
     for epoch in 0..20u64 {
         for x in 1..=100 {
             sender.send(epoch * 1_000 + x).unwrap();
@@ -210,8 +210,8 @@ fn skipped_items_still_close_their_epoch() {
             .sum();
         assert_eq!(values, vec![expected]);
     }
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
     let mut epochs = Vec::new();
     while let Some(error) = errors.try_recv() {
         epochs.push(error.epoch.unwrap());
@@ -228,8 +228,8 @@ fn ordered_nodes_refuse_a_policy() {
     builder.enable_epochs();
     let input = builder.input();
     let sums = builder.add_node(input, ordered_node("sum", Sum).on_error(OnError::Skip));
-    let result = Piper::start(PiperConfig::default(), builder.finish(sums));
-    assert!(matches!(result, Err(PiperError::InvalidGraph { .. })));
+    let result = Pipefitter::start(PipefitterConfig::default(), builder.finish(sums));
+    assert!(matches!(result, Err(PipefitterError::InvalidGraph { .. })));
 }
 
 struct CountPerKey;
@@ -283,7 +283,7 @@ fn keyed_nodes_skip_an_item_and_keep_the_key() {
             .scalable_threads(2, 4)
             .on_error(OnError::Skip),
     );
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
     let mut items = Vec::new();
     for key in 0..10u64 {
         for x in 1..=70 {
@@ -291,7 +291,7 @@ fn keyed_nodes_skip_an_item_and_keep_the_key() {
         }
         items.push((key, u64::MAX));
     }
-    let mut out = piper.run_all(items).unwrap();
+    let mut out = pipefitter.run_all(items).unwrap();
     out.sort();
     assert_eq!(out, (0..10).map(|k| (k, 60)).collect::<Vec<_>>());
 }
@@ -311,12 +311,12 @@ fn policies_are_per_node() {
         parsed,
         node(
             "check",
-            piper_test_strict(),
+            pipefitter_test_strict(),
         )
         .fixed_threads(1),
     );
-    let piper = Piper::start(PiperConfig::default(), builder.finish(checked)).unwrap();
-    let error = piper.run_all(1..=100u64).unwrap_err();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(checked)).unwrap();
+    let error = pipefitter.run_all(1..=100u64).unwrap_err();
     assert_eq!(error.into_user_error().ok().as_deref(), Some("53 is not allowed"));
 }
 
@@ -341,7 +341,7 @@ impl Node for Strict {
     }
 }
 
-fn piper_test_strict() -> Strict {
+fn pipefitter_test_strict() -> Strict {
     Strict
 }
 
@@ -359,10 +359,10 @@ fn keyed_nodes_skip_in_epoch_mode() {
                 .fixed_threads(workers)
                 .on_error(OnError::Report),
         );
-        let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-        let errors = piper.errors().unwrap();
-        let mut sender = piper.epoch_sender().unwrap();
-        let mut receiver = piper.epoch_receiver();
+        let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+        let errors = pipefitter.errors().unwrap();
+        let mut sender = pipefitter.epoch_sender().unwrap();
+        let mut receiver = pipefitter.epoch_receiver();
         let feeder = std::thread::spawn(move || {
             for epoch in 0..30u64 {
                 for key in 0..6u64 {
@@ -393,8 +393,8 @@ fn keyed_nodes_skip_in_epoch_mode() {
             out.push(values);
         }
         feeder.join().unwrap();
-        piper.shutdown();
-        piper.join().unwrap();
+        pipefitter.shutdown();
+        pipefitter.join().unwrap();
         let mut reported = 0;
         while let Some(error) = errors.try_recv() {
             assert!(error.epoch.is_some());

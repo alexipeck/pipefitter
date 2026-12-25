@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Piper Telemetry Viewer</title>
+  <title>Pipefitter Telemetry Viewer</title>
   <!-- Session (path, columns, zoom, etc.) is saved in localStorage and restored on reload via path re-fetch. -->
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/uplot@1.6.31/dist/uPlot.min.css">
   <style>
@@ -362,10 +362,10 @@
   <div class="toolbar" id="toolbar">
     <label class="file-picker">
       <span class="file-picker-btn">Choose file</span>
-      <input type="file" id="fileInput" class="file-picker-input" accept=".piper.csv,.csv,text/csv">
+      <input type="file" id="fileInput" class="file-picker-input" accept=".pipefitter.csv,.piper.csv,.csv,text/csv">
       <span class="file-picker-name" id="fileInputLabel">No file chosen</span>
     </label>
-    <input type="text" class="csv-path" id="csvPathInput" placeholder="C:\full\path\to\file.piper.csv">
+    <input type="text" class="csv-path" id="csvPathInput" placeholder="C:\full\path\to\file.pipefitter.csv">
     <button type="button" id="csvPathLoad">Load path</button>
     <button type="button" id="clearSaved">Clear saved</button>
     <span class="drop-hint" id="dropHint">Session saves path and settings — reload restores via path field</span>
@@ -420,7 +420,7 @@
           </div>
         </div>
         <div class="chart-wrap" id="chartWrap">
-          <p class="empty-state" id="chartEmpty">Load a Piper telemetry log and enable metrics to graph.</p>
+          <p class="empty-state" id="chartEmpty">Load a Pipefitter telemetry log and enable metrics to graph.</p>
           <div id="chartHost"></div>
         </div>
         <div class="chart-legend" id="chartLegend"></div>
@@ -477,8 +477,8 @@
 
     let storageApplyDepth = 0;
     let storageSaveTimer = null;
-    const STORAGE_KEY = "piperViewerSave";
-    const CSV_CACHE_KEY = "piperViewerCsvCache";
+    const STORAGE_KEY = "pipefitterViewerSave";
+    const CSV_CACHE_KEY = "pipefitterViewerCsvCache";
 
     function pathKey(path) {
       return (path || "").trim().replace(/\\/g, "/").toLowerCase();
@@ -662,11 +662,11 @@
       return fields;
     }
 
-    function parsePiperLog(text) {
+    function parsePipefitterLog(text) {
       const lines = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n").filter((l) => l.length > 0);
-      if (lines.length < 3) throw new Error("Not a Piper telemetry log");
+      if (lines.length < 3) throw new Error("Not a Pipefitter telemetry log");
       if (lines[0] === "# piper-telemetry-log-v1") throw new Error("Telemetry log v1 is not supported; use v2");
-      if (lines[0] !== "# piper-telemetry-log-v2") throw new Error("Missing or unsupported telemetry version line");
+      if (!/^# (pipefitter|piper)-telemetry-log-v2$/.test(lines[0])) throw new Error("Missing or unsupported telemetry version line");
       if (!lines[1].startsWith("# manifest ")) throw new Error("Missing manifest line");
       const manifest = JSON.parse(lines[1].slice("# manifest ".length));
       const headers = parseCsvLine(lines[2]);
@@ -1159,7 +1159,7 @@
       const priorSchemaKey = state.headers.length
         ? computeSchemaKey(state.headers, state.manifest)
         : null;
-      const parsed = parsePiperLog(text);
+      const parsed = parsePipefitterLog(text);
       const newSchemaKey = computeSchemaKey(parsed.headers, parsed.manifest);
       let configToApply = null;
       let schemaRestored = false;
@@ -1183,7 +1183,7 @@
       state.columnData = parsed.columnData;
       state.metricsByColumn = parsed.metricsByColumn;
       state.sampleCount = parsed.sampleCount;
-      const pathLabel = (name || "").trim() || state.csvPath || "saved.piper.csv";
+      const pathLabel = (name || "").trim() || state.csvPath || "saved.pipefitter.csv";
       state.csvPath = pathLabel;
       csvPathInput.value = pathLabel;
       state.enabledCategories = new Set(CATEGORIES);
@@ -1596,7 +1596,7 @@
       if (state.sampleCount === 0) {
         destroyChart();
         chartEmpty.hidden = false;
-        chartEmpty.textContent = "Load a Piper telemetry log and enable metrics to graph.";
+        chartEmpty.textContent = "Load a Pipefitter telemetry log and enable metrics to graph.";
         return;
       }
       const series = activeSeriesColumns();
@@ -1756,7 +1756,7 @@
       try {
         renderChart();
       } catch (error) {
-        console.error("Piper CSV chart render failed", error);
+        console.error("Pipefitter CSV chart render failed", error);
         destroyChart();
         chartEmpty.hidden = false;
         const message = error?.message || String(error);

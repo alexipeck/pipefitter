@@ -25,7 +25,7 @@ pub enum EpochDataError {
     #[error("this epoch already has data")]
     AlreadySet,
     /// The pipeline has shut down or stopped.
-    #[error("Piper input channel is closed")]
+    #[error("Pipefitter input channel is closed")]
     Closed,
 }
 

@@ -55,7 +55,7 @@
 //!
 //! Built on [`ExternalNode`] only: add the stage with
 //! `builder.add_external_node(input, name)`, start the pipeline, then hand
-//! `piper.take_external_node(token)` to [`spawn`]. `piper.join()` waits for the device threads and returns
+//! `pipefitter.take_external_node(token)` to [`spawn`]. `pipefitter.join()` waits for the device threads and returns
 //! their errors and panics.
 //!
 //! # Example
@@ -67,8 +67,8 @@
 //! a download in `submit`, and query an event in `poll`.
 //!
 //! ```
-//! use piper::device::{self, Device, DeviceConfig, Emit, Units};
-//! use piper::{PipelineGraphBuilder, Piper, PiperConfig};
+//! use pipefitter::device::{self, Device, DeviceConfig, Emit, Units};
+//! use pipefitter::{PipelineGraphBuilder, Pipefitter, PipefitterConfig};
 //!
 //! /// What the link carries: a batch of tasks from an earlier stage.
 //! struct Lease {
@@ -153,27 +153,27 @@
 //! let mut builder = PipelineGraphBuilder::<Lease, String>::new();
 //! let input = builder.input();
 //! let (output, token) = builder.add_external_node::<Lease, (u64, f32)>(input, "device");
-//! let mut piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
+//! let mut pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
 //! let devices = device::spawn(
-//!     piper.take_external_node(token),
+//!     pipefitter.take_external_node(token),
 //!     vec![|| Ok::<_, String>(CpuDevice)],
 //!     DeviceConfig::default(),
 //! );
 //!
-//! let sender = piper.sender();
-//! let receiver = piper.receiver();
+//! let sender = pipefitter.sender();
+//! let receiver = pipefitter.receiver();
 //! for start in (0..3_000u64).step_by(300) {
 //!     let tasks = (start..start + 300).map(|id| Task { id, value: id as f32 }).collect();
 //!     sender.send(Lease { tasks }).unwrap();
 //! }
 //! drop(sender);
-//! piper.shutdown();
+//! pipefitter.shutdown();
 //! let mut results = 0;
 //! while let Ok((id, value)) = receiver.recv() {
 //!     assert_eq!(value, id as f32 * 2.0);
 //!     results += 1;
 //! }
-//! piper.join().unwrap();
+//! pipefitter.join().unwrap();
 //! let stats = devices.join();
 //! assert_eq!(results, 3_000);
 //! assert_eq!(stats[0].completed, 3_000);
@@ -417,7 +417,7 @@ pub struct DeviceConfig {
     /// starts when the slot becomes the oldest, so slots queued behind it do
     /// not count. `None` (the default) waits for ever,
     /// and then only `abort()` ends a stuck device. When it fails the run,
-    /// `join` returns [`crate::PiperError::NodeStuck`].
+    /// `join` returns [`crate::PipefitterError::NodeStuck`].
     pub submit_deadline: Option<Duration>,
     /// What to do when one device fails: an error from its factory or from
     /// `slots`, `submit`, `poll`, `wait` or `collect`, or a slot past
@@ -715,7 +715,7 @@ impl DeviceNodeHandle {
     }
 
     /// Waits for every device thread and returns the final counters.
-    /// Errors and panics go to the pipeline (`piper.join()` returns them,
+    /// Errors and panics go to the pipeline (`pipefitter.join()` returns them,
     /// and waits for these threads), and also show in each device's
     /// `error`.
     pub fn join(self) -> Vec<DeviceStats> {
@@ -786,7 +786,7 @@ where
         let counter = Arc::new(Counters::default());
         counters.push(Arc::clone(&counter));
         let thread = std::thread::Builder::new()
-            .name(format!("piper-device-{index}"))
+            .name(format!("pipe-device-{index}"))
             .spawn(move || {
                 run_device(index, node, factory, config, shared, counter, &*map_err)
             })

@@ -19,14 +19,14 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        backend: [crossbeam, kanal, feeder]
+        backend: [crossbeam, kanal, flowline]
         include:
           - backend: crossbeam
             features: ""
           - backend: kanal
             features: "--no-default-features --features channel-kanal"
-          - backend: feeder
-            features: "--features feeder"
+          - backend: flowline
+            features: "--features flowline"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -75,7 +75,7 @@ jobs:
       # As `rust-version` in Cargo.toml.
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --all-targets --features feeder,error-policy,control,epoch-data,device
+      - run: cargo check --all-targets --features flowline,error-policy,control,epoch-data,device
       - run: cargo check --all-targets --no-default-features --features channel-kanal,error-policy,control,epoch-data,device
 
   oldest-dependencies:
@@ -89,7 +89,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo +nightly update -Z direct-minimal-versions
-      - run: cargo +stable test --locked --features feeder,error-policy,control,epoch-data,device --lib --test runtime --test describe --test describe_macro --test profile
+      - run: cargo +stable test --locked --features flowline,error-policy,control,epoch-data,device --lib --test runtime --test describe --test describe_macro --test profile
       - run: cargo +stable check --locked --all-targets --no-default-features --features channel-kanal,error-policy,control,epoch-data,device
 
   lint:
@@ -106,13 +106,13 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: |
           cargo doc --no-deps
-          cargo doc --no-deps --features feeder,error-policy,control,epoch-data,device
+          cargo doc --no-deps --features flowline,error-policy,control,epoch-data,device
       - name: Every public item is documented
         env:
           RUSTFLAGS: -D missing-docs
-        run: cargo check --lib --features feeder,error-policy,control,epoch-data,device
+        run: cargo check --lib --features flowline,error-policy,control,epoch-data,device
       - name: The describe! macro's own tests
-        run: cargo test -p piper-macros
+        run: cargo test -p pipefitter-macros
       # Reported, not enforced yet: the existing code has about 50 style
       # warnings, mostly in the hot path, to be cleared on their own.
       - name: Clippy

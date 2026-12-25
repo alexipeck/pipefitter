@@ -1,16 +1,16 @@
 //! Shortcuts for the common cases: run a batch of inputs through a pipeline
 //! and collect what comes out, map a function over items in parallel, get a
-//! node's own error back out of a `PiperError`, and look telemetry up by name.
+//! node's own error back out of a `PipefitterError`, and look telemetry up by name.
 
 use crate::{
     BudgetSnapshot, CacheSnapshot, IntoNodeSpec, NodeContext, NodeSnapshot, PipelineGraphBuilder,
-    Piper, PiperConfig, PiperError, PiperSnapshot, PoolSnapshot, TelemetryLogConfig, inline_node,
+    Pipefitter, PipefitterConfig, PipefitterError, PipefitterSnapshot, PoolSnapshot, TelemetryLogConfig, inline_node,
 };
 use std::fmt::{Debug, Display};
 use std::thread;
 use std::time::Duration;
 
-impl<In, Out, E> Piper<In, Out, E>
+impl<In, Out, E> Pipefitter<In, Out, E>
 where
     In: Send + 'static,
     Out: Send + 'static,
@@ -27,9 +27,9 @@ where
     /// [`crate::parallel_map`] or epoch mode.
     ///
     /// It takes the pipeline, so an external node's handle has to be taken
-    /// ([`Piper::take_external_node`]) before the call. If one was not, its
+    /// ([`Pipefitter::take_external_node`]) before the call. If one was not, its
     /// input could never be worked off: nothing is sent, and the call returns
-    /// [`PiperError::InvalidGraph`].
+    /// [`PipefitterError::InvalidGraph`].
     pub fn run_all<I>(self, inputs: I) -> crate::Result<Vec<Out>, E>
     where
         I: IntoIterator<Item = In>,
@@ -38,7 +38,7 @@ where
         if untaken > 0 {
             self.abort();
             self.join()?;
-            return Err(PiperError::InvalidGraph {
+            return Err(PipefitterError::InvalidGraph {
                 message: format!(
                     "run_all: {untaken} external node(s) have no loop. Take each handle with \
                      `take_external_node` and move it to the thread that runs its loop first"
@@ -47,7 +47,7 @@ where
         }
         let receiver = self.receiver();
         let collector = thread::Builder::new()
-            .name("piper-collect".to_string())
+            .name("pipe-collect".to_string())
             .spawn(move || {
                 let mut outputs = Vec::new();
                 while let Ok(output) = receiver.recv() {
@@ -55,8 +55,8 @@ where
                 }
                 outputs
             })
-            .map_err(|source| PiperError::SpawnFailed {
-                worker: "piper-collect".to_string(),
+            .map_err(|source| PipefitterError::SpawnFailed {
+                worker: "pipe-collect".to_string(),
                 source,
             })?;
         let sender = self.sender();
@@ -75,8 +75,8 @@ where
         self.shutdown();
         // The collector ends when the last node's workers have finished and
         // the output link closes, also when the pipeline failed.
-        let outputs = collector.join().map_err(|payload| PiperError::WorkerPanicked {
-            worker: "piper-collect".to_string(),
+        let outputs = collector.join().map_err(|payload| PipefitterError::WorkerPanicked {
+            worker: "pipe-collect".to_string(),
             message: crate::panic_payload_to_string(payload),
         })?;
         self.join()?;
@@ -118,11 +118,11 @@ where
 ///
 /// The worker count is scaled to the work: cheap items use few threads. The
 /// first error stops the pipeline and is returned as
-/// `PiperError::UserProcess`; [`PiperError::into_user_error`] gives back
+/// `PipefitterError::UserProcess`; [`PipefitterError::into_user_error`] gives back
 /// `f`'s own error.
 ///
 /// ```
-/// let squares = piper::parallel_map(0..1000u64, 8, |x| Ok::<_, String>(x * x)).unwrap();
+/// let squares = pipefitter::parallel_map(0..1000u64, 8, |x| Ok::<_, String>(x * x)).unwrap();
 /// assert_eq!(squares[999], 999 * 999);
 /// ```
 pub fn parallel_map<In, Out, E, F>(
@@ -150,37 +150,37 @@ where
     .scalable_threads(1, max_threads.max(1));
     let input = builder.input();
     let output = builder.add_node(input, map);
-    let config = PiperConfig {
+    let config = PipefitterConfig {
         global_worker_cap: Some(max_threads.max(1).saturating_add(1)),
-        ..PiperConfig::default()
+        ..PipefitterConfig::default()
     };
-    let piper = Piper::start(config, builder.finish(output))?;
-    let mut indexed = piper.run_all(inputs.into_iter().enumerate())?;
+    let pipefitter = Pipefitter::start(config, builder.finish(output))?;
+    let mut indexed = pipefitter.run_all(inputs.into_iter().enumerate())?;
     indexed.sort_unstable_by_key(|(index, _)| *index);
     Ok(indexed.into_iter().map(|(_, output)| output).collect())
 }
 
-impl<E: Debug + Display> PiperError<E> {
+impl<E: Debug + Display> PipefitterError<E> {
     /// The error a node returned, when this error is one: from `init`,
     /// `process`, `cleanup`, a merge, `finalize` or an external node.
     pub fn user_error(&self) -> Option<&E> {
         match self {
-            PiperError::UserInit { error, .. }
-            | PiperError::UserProcess { error, .. }
-            | PiperError::UserCleanup { error, .. }
-            | PiperError::UserMerge { error, .. }
-            | PiperError::UserFinalize { error, .. }
-            | PiperError::ExternalNode { error, .. } => Some(error),
+            PipefitterError::UserInit { error, .. }
+            | PipefitterError::UserProcess { error, .. }
+            | PipefitterError::UserCleanup { error, .. }
+            | PipefitterError::UserMerge { error, .. }
+            | PipefitterError::UserFinalize { error, .. }
+            | PipefitterError::ExternalNode { error, .. } => Some(error),
             _ => None,
         }
     }
 
-    /// The error a node returned, or `Err(self)` when Piper itself failed
+    /// The error a node returned, or `Err(self)` when Pipefitter itself failed
     /// (an invalid graph, a panic, a budget deadlock, ...).
     ///
     /// ```
-    /// # use piper::PiperError;
-    /// let error: PiperError<std::io::Error> = PiperError::UserProcess {
+    /// # use pipefitter::PipefitterError;
+    /// let error: PipefitterError<std::io::Error> = PipefitterError::UserProcess {
     ///     worker: "read-0".into(),
     ///     error: std::io::Error::other("disk gone"),
     /// };
@@ -188,12 +188,12 @@ impl<E: Debug + Display> PiperError<E> {
     /// ```
     pub fn into_user_error(self) -> Result<E, Self> {
         match self {
-            PiperError::UserInit { error, .. }
-            | PiperError::UserProcess { error, .. }
-            | PiperError::UserCleanup { error, .. }
-            | PiperError::UserMerge { error, .. }
-            | PiperError::UserFinalize { error, .. }
-            | PiperError::ExternalNode { error, .. } => Ok(error),
+            PipefitterError::UserInit { error, .. }
+            | PipefitterError::UserProcess { error, .. }
+            | PipefitterError::UserCleanup { error, .. }
+            | PipefitterError::UserMerge { error, .. }
+            | PipefitterError::UserFinalize { error, .. }
+            | PipefitterError::ExternalNode { error, .. } => Ok(error),
             other => Err(other),
         }
     }
@@ -201,25 +201,25 @@ impl<E: Debug + Display> PiperError<E> {
     /// The node (or worker) the error came from, when it names one.
     pub fn source_name(&self) -> Option<&str> {
         match self {
-            PiperError::UserInit { worker, .. }
-            | PiperError::UserProcess { worker, .. }
-            | PiperError::UserCleanup { worker, .. }
-            | PiperError::UserMerge { worker, .. }
-            | PiperError::UserFinalize { worker, .. }
-            | PiperError::WorkerPanicked { worker, .. }
-            | PiperError::SpawnFailed { worker, .. }
-            | PiperError::Internal { worker, .. } => Some(worker),
-            PiperError::ExternalNode { node, .. }
-            | PiperError::NodePanicked { node, .. }
-            | PiperError::NodeStuck { node, .. }
-            | PiperError::Epoch { node, .. }
-            | PiperError::MissingStateMerge { node } => Some(node),
+            PipefitterError::UserInit { worker, .. }
+            | PipefitterError::UserProcess { worker, .. }
+            | PipefitterError::UserCleanup { worker, .. }
+            | PipefitterError::UserMerge { worker, .. }
+            | PipefitterError::UserFinalize { worker, .. }
+            | PipefitterError::WorkerPanicked { worker, .. }
+            | PipefitterError::SpawnFailed { worker, .. }
+            | PipefitterError::Internal { worker, .. } => Some(worker),
+            PipefitterError::ExternalNode { node, .. }
+            | PipefitterError::NodePanicked { node, .. }
+            | PipefitterError::NodeStuck { node, .. }
+            | PipefitterError::Epoch { node, .. }
+            | PipefitterError::MissingStateMerge { node } => Some(node),
             _ => None,
         }
     }
 }
 
-impl PiperSnapshot {
+impl PipefitterSnapshot {
     /// The node with this name. With several nodes of one name, the first.
     pub fn node(&self, name: &str) -> Option<&NodeSnapshot> {
         self.nodes.iter().find(|node| node.name == name)
@@ -255,12 +255,12 @@ impl PiperSnapshot {
 ///
 /// ```
 /// use std::time::Duration;
-/// let config = piper::PiperConfig::default()
+/// let config = pipefitter::PipefitterConfig::default()
 ///     .sample_interval(Duration::from_millis(2))
 ///     .global_worker_cap(16);
 /// assert_eq!(config.global_worker_cap, Some(16));
 /// ```
-impl PiperConfig {
+impl PipefitterConfig {
     /// How often the supervisor samples queues and rescales (default 10 ms).
     /// Shorter reacts faster to bursts, at a little more overhead.
     pub fn sample_interval(mut self, interval: Duration) -> Self {

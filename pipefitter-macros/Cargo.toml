@@ -1,9 +1,9 @@
 [package]
-name = "piper-macros"
+name = "pipefitter-macros"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
-description = "The code behind the `describe!` macro of the piper crate; not for use on its own"
+description = "The code behind the `describe!` macro of the pipefitter crate; not for use on its own"
 readme = "README.md"
 repository = "https://github.com/alexipeck/piper"
 license = "MIT OR Apache-2.0"

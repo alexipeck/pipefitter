@@ -1,9 +1,9 @@
 # Writing a device node for a GPU
 
-A device node runs a GPU (or any device you give work to and check on later) as one stage of a Piper pipeline. This guide is for whoever writes the `Device` implementation, a person or a model. Read the first six sections for any GPU; then the section for your API.
+A device node runs a GPU (or any device you give work to and check on later) as one stage of a Pipefitter pipeline. This guide is for whoever writes the `Device` implementation, a person or a model. Read the first six sections for any GPU; then the section for your API.
 
 1. [When to use a device node](#when-to-use-a-device-node)
-2. [The contract](#the-contract): what Piper calls and what each call may do
+2. [The contract](#the-contract): what Pipefitter calls and what each call may do
 3. [Six questions that map any GPU API onto it](#six-questions-for-any-gpu-api)
 4. [Keeping the GPU loaded](#keeping-the-gpu-loaded)
 5. [How to see whether it worked](#how-to-see-whether-it-worked)
@@ -13,7 +13,7 @@ A device node runs a GPU (or any device you give work to and check on later) as 
 9. [Checking your device node](#checking-your-device-node)
 10. Reference: [how the loop works](#reference-how-the-loop-works) · [settings](#reference-settings) · [tuning at run time](#reference-tuning-at-run-time) · [the statistics](#reference-the-statistics)
 
-Piper has no GPU dependency. The device code lives in your crate, and Piper only calls it. The API reference is the `piper::device` module documentation. Working code to copy:
+Pipefitter has no GPU dependency. The device code lives in your crate, and Pipefitter only calls it. The API reference is the `pipefitter::device` module documentation. Working code to copy:
 
 | Code | What it is |
 |---|---|
@@ -39,14 +39,14 @@ The measurements are in [`tools/gpu-devices/RESULTS.md`](../tools/gpu-devices/RE
 | Your device call | Use |
 |---|---|
 | Blocks until the work is done, and you want one call at a time per thread | A plain node with a few workers. Flow scaling charges it only the processor time it uses. |
-| Returns at once and finishes later (a GPU queue, a stream, a command buffer) | A device node (`piper::device::spawn`, feature `device`). |
+| Returns at once and finishes later (a GPU queue, a stream, a command buffer) | A device node (`pipefitter::device::spawn`, feature `device`). |
 | Has its own event loop or async runtime that must own the thread | An external node (`add_external_node`), with your loop calling `recv` and `send`. |
 
 A device node gives you, without writing the loop: batching to a capacity, several submissions in flight at once, staging so a free slot is refilled at once, shutdown that waits for work in flight, a deadline for stuck work, and handing a failed device's work to the others.
 
 ## The contract
 
-One thread per device (`piper-device-0`, `piper-device-1`, ...) runs a loop. Your factory runs on that thread, and the device and its slots are made, used and dropped there, so they need not be `Send`. That suits GPU APIs whose contexts belong to a thread.
+One thread per device (`pipe-device-0`, `pipe-device-1`, ...) runs a loop. Your factory runs on that thread, and the device and its slots are made, used and dropped there, so they need not be `Send`. That suits GPU APIs whose contexts belong to a thread.
 
 | Call | When the loop calls it | What it must do | What it must not do |
 |---|---|---|---|
@@ -95,7 +95,7 @@ The answers for each API, in short (the sections below give the detail):
 
 ## Keeping the GPU loaded
 
-A GPU is loaded when it always has the next submission queued before it finishes the current one. Piper's loop does that if the device code lets it, and if the host side can keep up. On the cards measured, a job whose kernel lasts milliseconds ran through the pipeline at 98 to 100 % of what a bare loop over the same device code reached, with the GPU at 99 to 100 %. Jobs with short kernels or large copies did not, and the reason was always on the host: see rules 6 and 7.
+A GPU is loaded when it always has the next submission queued before it finishes the current one. Pipefitter's loop does that if the device code lets it, and if the host side can keep up. On the cards measured, a job whose kernel lasts milliseconds ran through the pipeline at 98 to 100 % of what a bare loop over the same device code reached, with the GPU at 99 to 100 %. Jobs with short kernels or large copies did not, and the reason was always on the host: see rules 6 and 7.
 
 1. **Return two or three slots, never one.** With one slot the GPU is idle from the moment its work finishes until the loop has collected it, packed the next batch and submitted it. What that costs is the host's turnaround as a share of the kernel's time. Measured on GPU-limited jobs, one slot against two: 93 k against 100 k units a second with 40 ms kernels (Vulkan, RTX 3080 Ti Laptop), 176 k against 214 k with 19 ms kernels (OpenCL, same card, GPU at 85 % against 97 %), 707 k against 824 k with 5 ms kernels (Metal), 526 k against 832 k with 9 ms kernels and larger copies (Vulkan, RTX 4080 SUPER, GPU at 58 % against 95 %). A third slot added nothing to those jobs, and 10 to 20 % where a kernel lasted under a millisecond. Six added nothing to a GPU-limited job, and each slot costs host and card memory. Start with three, and measure.
 2. **Never wait in `submit`.** No synchronous copy, no "finish", no "synchronize", no blocking map. Each API section lists the calls to avoid.
@@ -103,7 +103,7 @@ A GPU is loaded when it always has the next submission queued before it finishes
 4. **Keep `poll` cheap.** It is called for every busy slot each time the loop comes round.
 5. **Choose `wait` by how long a kernel lasts.** The default polls and sleeps 100 µs in turn (the sleep ran nearer 250 µs in practice). For kernels of a millisecond or more it costs nothing: rates with the default and with the API's own wait were the same on every card, and the polling took about a tenth of a core. For kernels shorter than the sleep, the sleep is the limit: a bare loop that never slept ran up to 3.5 times as fast, at a whole core (and no faster where three slots already kept the loop from ever waiting: CUDA, 17.5 million either way). A wait that the driver ends the moment the work finishes can win most of that back without the core: 21 to 27 % more through the pipeline with Vulkan's `vkWaitForFences`, and 45 % more on Metal with a wait built from `addCompletedHandler`. A built one can also lose: on NVIDIA's OpenCL the wait built from `clSetEventCallback` made the short jobs a quarter to two thirds *slower*. An API's own wait need not sleep either: `glClientWaitSync` spun a whole core on NVIDIA's driver and slept on Mesa's, and CUDA's `cuEventSynchronize` spins unless the event was created to block. So: override `wait` when the API has a wait with a timeout and you have seen it sleep on your driver (Vulkan's did, and wgpu's on Metal); build one only for kernels under about a quarter of a millisecond; and measure it against the default both ways. Better still, make batches large enough that a kernel lasts a millisecond. Never sleep until the expected finish time instead (*simulated:* that woke late with every slot finished and cost 28 %).
 6. **Do as little as possible on the device thread.** One thread runs `unpack`, `submit`, `collect` and the freeing of collected units, one after another. Whatever they do on the host is serial, and it is the first thing to become the limit when kernels are short. Copy bytes there and nothing else:
-   - Parsing, packing into the layout the kernel reads, and decoding results belong in the CPU nodes before and after, which Piper scales across cores.
+   - Parsing, packing into the layout the kernel reads, and decoding results belong in the CPU nodes before and after, which Pipefitter scales across cores.
    - In `collect`, take a reusable buffer with `out.acquire()` (the stage is added with `add_external_node_with_reusable_output`), read the results into it and push it. A `Vec` made for every unit in `collect` took 681 µs for 4,096 units on the device thread, eight times what `submit` took.
    - Count the cost per unit. On the RTX 3080 Ti a job of 4,096 small units a submission ran at 22 million units a second in a bare loop and 8 to 10 million through the pipeline, with the device thread at 0.9 of a core and the GPU at 37 to 52 %. At those rates the device thread has about 100 ns for each unit. Make a unit larger (a block of records, not one record) when records are that small.
 7. **Copies are host work too.** A submission that moves 16 MiB each way spends 2 to 3.5 ms of the device thread in `submit` and `collect`, and for such a job the device thread was the limit on all three cards, at 0.9 to 1.0 of a core, with the GPU under 70 %. Two things help: pinned or host-cached transfer memory (each API section says how; the wrong memory type made a download 33 times slower on Vulkan), and a second device thread for the same GPU, which raised that job 8 to 23 %.
@@ -114,7 +114,7 @@ A GPU is loaded when it always has the next submission queued before it finishes
 
 ## How to see whether it worked
 
-Read the device's `stats()` together, never one counter alone, with two things Piper does not give you: the GPU's own utilisation (`nvidia-smi`, `intel_gpu_top`, `radeontop`; on macOS Activity Monitor's GPU history, since the figure `ioreg` gives read 0 % for whole runs of bursty work) and the device thread's processor time (`top -H`, or a clock around your calls as the harness in `tools/gpu-devices` does).
+Read the device's `stats()` together, never one counter alone, with two things Pipefitter does not give you: the GPU's own utilisation (`nvidia-smi`, `intel_gpu_top`, `radeontop`; on macOS Activity Monitor's GPU history, since the figure `ioreg` gives read 0 % for whole runs of bursty work) and the device thread's processor time (`top -H`, or a clock around your calls as the harness in `tools/gpu-devices` does).
 
 Ask in this order:
 
@@ -150,7 +150,7 @@ The tuner (if on) measures only in windows where every slot was busy 95 % of the
 
 A pipeline with a GPU stage also has CPU stages, and the program around it has other work.
 
-**Do not hold cores back for the device threads.** A device thread with the default `wait` used 0.1 to 0.6 of a core when the GPU was the limit (most of it copying), and the operating system gave it that whatever the CPU stages were doing. Capping the workers (`PiperConfig::global_worker_cap`) to leave cores free did not raise the rate beyond run-to-run noise in any run on three machines, and where the CPU stages were the limit it lowered it by what the removed workers would have done: 489 k units a second with no cap on 10 cores, 433 k with a cap of 9, 399 k with a cap of 8. Under a cap, flow scaling also gave the stage in front nearly all the workers, and the device node spent up to 45 % of its time blocked sending to the stage behind it. Leave the cap alone.
+**Do not hold cores back for the device threads.** A device thread with the default `wait` used 0.1 to 0.6 of a core when the GPU was the limit (most of it copying), and the operating system gave it that whatever the CPU stages were doing. Capping the workers (`PipefitterConfig::global_worker_cap`) to leave cores free did not raise the rate beyond run-to-run noise in any run on three machines, and where the CPU stages were the limit it lowered it by what the removed workers would have done: 489 k units a second with no cap on 10 cores, 433 k with a cap of 9, 399 k with a cap of 8. Under a cap, flow scaling also gave the stage in front nearly all the workers, and the device node spent up to 45 % of its time blocked sending to the stage behind it. Leave the cap alone.
 
 **What does take processor time beside the workers:**
 
@@ -161,11 +161,11 @@ A pipeline with a GPU stage also has CPU stages, and the program around it has o
 | A blocking wait that spins (`clWaitForEvents` on NVIDIA) | A whole core, for the same rate | Do not use it as `wait` |
 | The driver's own threads | 0.3 to 0.5 of a core in the Vulkan runs. A whole core more for OpenCL uploads from pageable memory, and for delivering OpenCL event callbacks. | Use pinned memory; keep the default `wait` on OpenCL |
 
-Neither Piper nor its scaler counts any of these. The telemetry's processor figures are the workers' only.
+Neither Pipefitter nor its scaler counts any of these. The telemetry's processor figures are the workers' only.
 
 **Memory the device node holds is outside every budget.** A link's charge ends when the device node receives the item. After that the node holds, per device: one batch being gathered, one input's leftover units, `slots × capacity` units in flight (once as units and once as their copy in the slot), and the outputs between `collect` and the send. One more capacity of units is staged in the queue the devices share. Work this out from your unit size and leave that much room beside the budgets. Charge the link into the device node and the link out of it to two **separate** budgets: with one budget on both sides, a fast producer fills it with inputs, the device node cannot send its outputs, and the run ends in `BudgetDeadlock`.
 
-**GPU memory and pinned memory are not counted at all.** Nothing in Piper reads the card. `devices × slots × capacity × (bytes in + bytes out per unit)` is allocated in `slots()` and must fit the card beside whatever else uses it. Transfer buffers come on top: with OpenCL's pinned buffers the card's memory in use was twice that product (64 MiB a slot for 16 MiB each way), because the driver counts them as card memory. Page-locked host memory cannot be swapped, and is taken from the operating system for the life of the slots.
+**GPU memory and pinned memory are not counted at all.** Nothing in Pipefitter reads the card. `devices × slots × capacity × (bytes in + bytes out per unit)` is allocated in `slots()` and must fit the card beside whatever else uses it. Transfer buffers come on top: with OpenCL's pinned buffers the card's memory in use was twice that product (64 MiB a slot for 16 MiB each way), because the driver counts them as card memory. Page-locked host memory cannot be swapped, and is taken from the operating system for the life of the slots.
 
 **Other users of the GPU.** A desktop's compositor and other programs use the same card. A device node shares it with them like any other program; the tuner notices the change as drift and holds.
 
@@ -173,7 +173,7 @@ Neither Piper nor its scaler counts any of these. The telemetry's processor figu
 
 Read this before relying on a device node in a long run.
 
-- **A kernel that never finishes holds the device for ever** unless `submit_deadline` is set. With a deadline, a slot that stays the oldest in flight for longer is a device failure, and `join` returns `PiperError::NodeStuck`. Set it always. A Metal submission that was never committed ended this way after the deadline; without one the run would never end.
+- **A kernel that never finishes holds the device for ever** unless `submit_deadline` is set. With a deadline, a slot that stays the oldest in flight for longer is a device failure, and `join` returns `PipefitterError::NodeStuck`. Set it always. A Metal submission that was never committed ended this way after the deadline; without one the run would never end.
 - **Nothing ends a device thread that is stuck inside a driver call.** The deadline, `abort()` and shutdown are all checked by the loop between calls. If `submit`, `poll`, `wait`, `collect` or the device's `Drop` never returns, the thread never returns, and `join` waits for it. A run with two Vulkan devices hung for ten minutes this way, inside `vkDestroyDevice`, with a 30 s deadline set. For a long-running service, watch the device's `stats()` from another thread and end the process if `completed` stops moving.
 - **Destroy shared driver objects after the device threads have ended.** That hang was two threads each destroying their own Vulkan logical device as they finished. Make what the threads share before `spawn`, give each factory a handle, and drop the last handle after `DeviceNodeHandle::join` has returned. What a factory makes for its own thread (pools, streams, queues, slots) is dropped on that thread, and that is fine.
 - **A slot that is still busy after `settle_timeout` is leaked**, and so is the device: freeing memory the GPU is still writing would be worse. A leak lasts for the life of the process. Restart the process after one. The same happens to a slot whose `wait` returns an error on the way out, because nothing then says that its memory is safe to free.
@@ -212,7 +212,7 @@ The measurements behind the tuner items are in [`tools/gpu-bench/RESULTS.md`](..
 - **A wait with a timeout can be built, and is not worth having.** `cuLaunchHostFunc` queued behind the event record, with a counter and a condition variable, sleeps until the submission has finished (the crate's `wait=native`). With kernels of 19 ms it changed nothing; with kernels under a millisecond it was inside the spread between runs (8.4 and 8.4 against 7.1 and 8.4 million).
 - **Compile for the card you have.** A module built for one card's architecture (`--gpu-architecture=compute_89`, say) is refused by an older card. Leave the option out, or take it from the device.
 - **An event that was never recorded queries as complete** (*NVIDIA's documentation; not run*), so the event alone could answer `poll` for an empty slot. The flag costs nothing and does not depend on it.
-- **Dropping the context.** Tearing a context down with work still in flight was *not run*. Piper leaks the device rather than dropping it when a slot is stuck, and the driver destroys a primary context only when its last holder has released it.
+- **Dropping the context.** Tearing a context down with work still in flight was *not run*. Pipefitter leaks the device rather than dropping it when a slot is stuck, and the driver destroys a primary context only when its last holder has released it.
 - **Several GPUs:** one factory per GPU, each making that card's context current on its own thread.
 
 ## OpenCL
@@ -341,7 +341,7 @@ OpenGL was the API where the two drivers disagreed most. Three of the choices be
 - **`glFlush`: keep it, for the rate.** The specification lets a driver hold queued commands, and a wait on an unflushed fence hang. No fence failed to signal on either driver without it. On NVIDIA's the rate was the same (19.2 against 19.7 to 20.0 million in a bare loop). On Mesa's a bare loop ran 29 % slower without it (0.84 against 1.18 million, twice each), and asking for the flush in the wait instead (`GL_SYNC_FLUSH_COMMANDS_BIT`) was as slow as none (*agent's run on a discrete AMD card*).
 - **How results come back.** A persistent mapping needs `glBufferStorage`; without it there is only `glBufferSubData` up and `glGetBufferSubData` down. On NVIDIA's driver `glGetBufferSubData` waited although the fence had signalled, for the other slots' work queued behind this one's: `collect` took 14 ms against 1.9 ms, the device thread went from 0.25 to 0.7 of a core, and the rate where the GPU was the limit fell from 252 to 188 thousand. In a bare loop over 16 MiB each way it moved half as much (0.59 against 1.2 to 1.6 million). On Mesa's it did not wait and was the fastest form (*agent's run on a discrete AMD card*). Copying through separate mapped transfer buffers (`glCopyBufferSubData`) against mapping the shader's own buffers was inside the spread between runs.
 - **`glMemoryBarrier` must name how the results will be read:** `GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT` for a mapping, `GL_BUFFER_UPDATE_BARRIER_BIT` for `glGetBufferSubData` or a copy. NVIDIA's driver gave right results with no barrier (*agent's run*); it is still what the specification requires.
-- **A context is current on one thread.** Piper makes, uses and drops the device on its own thread, which is what OpenGL needs. Two device threads are two contexts. Release the context (`eglMakeCurrent` with none), destroy it and call `eglReleaseThread` when the device is dropped.
+- **A context is current on one thread.** Pipefitter makes, uses and drops the device on its own thread, which is what OpenGL needs. Two device threads are two contexts. Release the context (`eglMakeCurrent` with none), destroy it and call `eglReleaseThread` when the device is dropped.
 - **The EGL display belongs to the process, not the thread.** `eglGetPlatformDisplay` gives every caller the same display and `eglTerminate` ends it for all of them. Initialise it before `spawn` and terminate it after the device threads have been joined, the same rule as [Vulkan's logical device](#vulkan). Two device threads ended cleanly in every run this way.
 - **EGL defaults that bite.** The bound API is per thread and starts as OpenGL ES. `eglChooseConfig` defaults to a window surface and OpenGL ES: give `EGL_SURFACE_TYPE` and `EGL_RENDERABLE_TYPE`. The device list can hold a software renderer and a device that fails `eglInitialize`: skip both, and let the user name the card.
 - **What is context state and what is not.** The bound program stays bound, and a uniform's value stays with its program: set them once. The shader-storage bindings differ from slot to slot: set them in every `submit`.
@@ -354,11 +354,11 @@ OpenGL was the API where the two drivers disagreed most. Three of the choices be
 
 ## WebGL and the browser
 
-Not applicable today. Piper runs on operating-system threads, and a device node is a thread that blocks on a queue. In a browser a page's main thread may not block, and Piper has not been built or tested for WebAssembly. WebGL 2 also has no compute shaders. For WebGPU-style code on a desktop or server, use [wgpu](#wgpu-webgpu) natively.
+Not applicable today. Pipefitter runs on operating-system threads, and a device node is a thread that blocks on a queue. In a browser a page's main thread may not block, and Pipefitter has not been built or tested for WebAssembly. WebGL 2 also has no compute shaders. For WebGPU-style code on a desktop or server, use [wgpu](#wgpu-webgpu) natively.
 
 ## Other APIs
 
-The six questions apply to any device with a queue: Direct3D 12 compute (command lists and fences), SYCL and oneAPI (events), HIP on AMD cards (the CUDA model), video encoders and decoders, FPGAs and network accelerators. None of these has been run with Piper.
+The six questions apply to any device with a queue: Direct3D 12 compute (command lists and fences), SYCL and oneAPI (events), HIP on AMD cards (the CUDA model), video encoders and decoders, FPGAs and network accelerators. None of these has been run with Pipefitter.
 
 ## Checking your device node
 
@@ -404,11 +404,11 @@ At shutdown the loop drains everything waiting and in flight. When every slot is
 
 ### Failures
 
-A device error or panic fails the pipeline by default. With `OnDeviceError::Retire`, a device whose factory, `submit`, `poll`, `wait` or `collect` returns an error, or that passes `submit_deadline`, stops, and every unit it held, waiting or in flight, goes back to the shared queue at once (before its stuck slots are waited for), and the other devices take them. Outputs are sent only after `collect` succeeds, so no unit is lost or emitted twice. Only the units of the call that failed count against them; a unit that was in `max_failures` (2) failing batches fails the run, so one bad unit retires at most one device. A device that runs out of work at the end stays until every other device has too, so a failure during the final drain still has somewhere to go. A device whose factory returns an error counts as failed. A panic anywhere in device code, the factory included, always fails the run, even under `Retire`: it is a bug, and another device would run the same code. A failed device hands its units on at once but then waits up to `settle_timeout` for a stuck slot, and `piper.join()` waits for it, so `join` can return up to that long after the other devices finish. A panic in `unpack` always fails the run: the input is gone, so its units cannot be retried.
+A device error or panic fails the pipeline by default. With `OnDeviceError::Retire`, a device whose factory, `submit`, `poll`, `wait` or `collect` returns an error, or that passes `submit_deadline`, stops, and every unit it held, waiting or in flight, goes back to the shared queue at once (before its stuck slots are waited for), and the other devices take them. Outputs are sent only after `collect` succeeds, so no unit is lost or emitted twice. Only the units of the call that failed count against them; a unit that was in `max_failures` (2) failing batches fails the run, so one bad unit retires at most one device. A device that runs out of work at the end stays until every other device has too, so a failure during the final drain still has somewhere to go. A device whose factory returns an error counts as failed. A panic anywhere in device code, the factory included, always fails the run, even under `Retire`: it is a bug, and another device would run the same code. A failed device hands its units on at once but then waits up to `settle_timeout` for a stuck slot, and `pipefitter.join()` waits for it, so `join` can return up to that long after the other devices finish. A panic in `unpack` always fails the run: the input is gone, so its units cannot be retried.
 
 ### Stuck devices
 
-Without a deadline, a kernel that never finishes keeps the device waiting until `abort()`, and `piper.join()` waits for it. That holds with budgets too: the budget deadlock watch counts a device with work in flight as computing. `submit_deadline` makes a slot that has been the oldest in flight for longer than that, and is still not finished when polled, a device failure (the clock starts when the slot becomes the oldest, so time queued behind other slots does not count). The slot and device are leaked only if the slot is still busy after `settle_timeout`. When it fails the run, `join` returns `PiperError::NodeStuck`, with a message naming the deadline. A unit that hangs every device fails the run after `max_failures` deadlines.
+Without a deadline, a kernel that never finishes keeps the device waiting until `abort()`, and `pipefitter.join()` waits for it. That holds with budgets too: the budget deadlock watch counts a device with work in flight as computing. `submit_deadline` makes a slot that has been the oldest in flight for longer than that, and is still not finished when polled, a device failure (the clock starts when the slot becomes the oldest, so time queued behind other slots does not count). The slot and device are leaked only if the slot is still busy after `settle_timeout`. When it fails the run, `join` returns `PipefitterError::NodeStuck`, with a message naming the deadline. A unit that hangs every device fails the run after `max_failures` deadlines.
 
 The same deadline catches a submission that was never handed to the device, such as a Metal command buffer that was never committed: nothing reports an error, the status never changes, and the run ends with `NodeStuck` when the deadline passes.
 

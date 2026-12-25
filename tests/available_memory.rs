@@ -2,7 +2,7 @@
 
 mod support;
 
-use piper::{Budget, available_memory_bytes};
+use pipefitter::{Budget, available_memory_bytes};
 use std::time::{Duration, Instant};
 
 const MIB: u64 = 1 << 20;

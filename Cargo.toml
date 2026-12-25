@@ -1,9 +1,9 @@
 [workspace]
-members = ["piper-macros"]
+members = ["pipefitter-macros"]
 exclude = ["tools/gpu-bench", "tools/gpu-devices"]
 
 [package]
-name = "piper"
+name = "pipefitter"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"  # the oldest toolchain CI checks; older may work
@@ -28,10 +28,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }
 default = ["channel-crossbeam"]
 channel-kanal = ["dep:kanal"]
 channel-crossbeam = ["dep:crossbeam-channel"]
-feeder = ["dep:feeder"]
+flowline = ["dep:flowline"]
 # Per-node error policy: skip or report a failed item instead of stopping.
 error-policy = []
-# PiperControl: change worker limits and the global cap while running.
+# PipefitterControl: change worker limits and the global cap while running.
 control = []
 # Data attached to an epoch: EpochSender::set_epoch_data, NodeContext::epoch_data.
 epoch-data = []
@@ -39,30 +39,30 @@ epoch-data = []
 device = []
 
 # The oldest versions that work, so that a project with an older lock file can
-# use Piper; CI builds with exactly these. crossbeam-channel before 0.5.15 can
+# use Pipefitter; CI builds with exactly these. crossbeam-channel before 0.5.15 can
 # free memory twice.
 [dependencies]
-feeder = { git = "https://github.com/alexipeck/feeder.git", rev = "849f7ac", optional = true }
+flowline = { git = "https://github.com/alexipeck/feeder.git", rev = "54038f9", optional = true }
 kanal = { version = "0.1.1", optional = true }
 crossbeam-channel = { version = "0.5.15", optional = true }
 parking_lot = "0.13"
-piper-macros = { path = "piper-macros", version = "=0.1.0" }
+pipefitter-macros = { path = "pipefitter-macros", version = "=0.1.0" }
 serde = { version = "1.0.190", features = ["derive"] }
 # float_roundtrip: a saved profile reads back to exactly the figures written.
 serde_json = { version = "1.0.59", features = ["float_roundtrip"] }
 thiserror = "2"
 
 [[example]]
-name = "fork_join_feeder"
-required-features = ["feeder"]
+name = "fork_join_flowline"
+required-features = ["flowline"]
 
 [[example]]
-name = "scaling_pipeline_feeder"
-required-features = ["feeder"]
+name = "scaling_pipeline_flowline"
+required-features = ["flowline"]
 
 [[example]]
-name = "feeder_bench"
-required-features = ["feeder"]
+name = "flowline_bench"
+required-features = ["flowline"]
 
 [dev-dependencies]
 anyhow = "1"

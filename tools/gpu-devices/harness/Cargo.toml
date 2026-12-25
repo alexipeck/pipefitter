@@ -3,13 +3,13 @@ name = "gpu-harness"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "One pipeline, one job and one set of measurements for Piper device nodes on real GPUs"
+description = "One pipeline, one job and one set of measurements for Pipefitter device nodes on real GPUs"
 
-# Not part of Piper's build: Piper has no GPU dependency (see the workspace
+# Not part of Pipefitter's build: Pipefitter has no GPU dependency (see the workspace
 # `exclude` in the repository's Cargo.toml).
 
 [dependencies]
-piper = { path = "../../..", features = ["device"] }
+pipefitter = { path = "../../..", features = ["device"] }
 libc = "0.2"
 
 [profile.release]

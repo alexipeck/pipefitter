@@ -20,7 +20,7 @@ python3 scripts/bench_variants.py --rounds "$rounds" \
   "control=--features control" \
   "epoch-data=--features epoch-data" \
   "all-three=--features $all" \
-  "feeder=--features feeder" \
+  "flowline=--features flowline" \
   "kanal=--no-default-features --features channel-kanal"
 
 echo

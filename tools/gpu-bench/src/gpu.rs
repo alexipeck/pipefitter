@@ -1,4 +1,4 @@
-//! A Piper `Device` on a real CUDA GPU. A slot is a stream, an event, pinned
+//! A Pipefitter `Device` on a real CUDA GPU. A slot is a stream, an event, pinned
 //! host buffers and device buffers, all sized at capacity and reused.
 //! `submit` queues the upload, the kernel(s) and the download, and records
 //! the event; `poll` queries it. Raw driver calls for copies, so nothing
@@ -13,7 +13,7 @@ use cudarc::driver::{
     CudaContext, CudaEvent, CudaFunction, CudaStream, DriverError, LaunchConfig, PinnedHostSlice, PushKernelArg,
     result,
 };
-use piper::device::{Device, Emit, Units};
+use pipefitter::device::{Device, Emit, Units};
 
 use crate::jobs::{Job, Kind, payload_word, unit_id, unit_weight};
 
@@ -97,7 +97,7 @@ pub struct GpuDevice {
 }
 
 impl GpuDevice {
-    /// Runs on the device's own thread (Piper calls the factory there).
+    /// Runs on the device's own thread (Pipefitter calls the factory there).
     pub fn new(opts: Options, grid_h: Arc<Vec<u8>>, prefix: Arc<Vec<u32>>) -> Result<Self, String> {
         let ctx = CudaContext::new(0).map_err(err)?;
         unsafe { ctx.disable_event_tracking() };
@@ -327,7 +327,7 @@ impl Device for GpuDevice {
 
 impl GpuDevice {
     /// `collect`, with outputs going to `push`: used directly (without
-    /// Piper) when calibrating.
+    /// Pipefitter) when calibrating.
     pub fn collect_into(&mut self, slot: &mut Slot, units: &[u64], mut push: impl FnMut(u64)) -> Result<(), String> {
         slot.busy = false;
         self.collects += 1;

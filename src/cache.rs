@@ -37,7 +37,7 @@ pub(crate) struct CacheShared {
 }
 
 /// A [`Cache`]'s counters at one moment, from [`Cache::snapshot`] or
-/// [`PiperSnapshot::caches`](crate::PiperSnapshot::caches). The three
+/// [`PipefitterSnapshot::caches`](crate::PipefitterSnapshot::caches). The three
 /// counts of events run from when the cache was made and are never reset.
 #[derive(Clone, Debug)]
 pub struct CacheSnapshot {

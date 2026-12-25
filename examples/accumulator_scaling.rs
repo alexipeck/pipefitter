@@ -1,6 +1,6 @@
-use piper::{
-    Node, NodeContext, NodeScalePolicy, PipelineGraphBuilder, PiperConfig, PiperError,
-    PiperWithState, anchor, node_with_state_merge,
+use pipefitter::{
+    Node, NodeContext, NodeScalePolicy, PipelineGraphBuilder, PipefitterConfig, PipefitterError,
+    PipefitterWithState, anchor, node_with_state_merge,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -23,7 +23,7 @@ static MERGE_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 type Batch = Vec<Sample>;
 type AccumulatorState = Vec<KahanState>;
-type AccumulatorRun = PiperWithState<Batch, usize, AccumulatorState, ExampleError, true>;
+type AccumulatorRun = PipefitterWithState<Batch, usize, AccumulatorState, ExampleError, true>;
 
 #[derive(Debug, Error)]
 enum ExampleError {
@@ -108,7 +108,7 @@ impl Node for Accumulate {
     }
 }
 
-fn start() -> piper::Result<AccumulatorRun, ExampleError> {
+fn start() -> pipefitter::Result<AccumulatorRun, ExampleError> {
     let mut builder = PipelineGraphBuilder::<Batch, ExampleError>::new();
     let input = builder.input();
     let counted = builder.add_node(
@@ -117,7 +117,7 @@ fn start() -> piper::Result<AccumulatorRun, ExampleError> {
             .with_scale_policy(scale_policy()),
     );
     let graph = builder.finish_with_merged_state::<usize, AccumulatorState>(counted);
-    PiperWithState::start(config(), graph)
+    PipefitterWithState::start(config(), graph)
 }
 
 #[derive(Clone, Copy)]
@@ -153,7 +153,7 @@ struct RunSummary {
     total_merge_calls: usize,
 }
 
-fn main() -> piper::Result<(), ExampleError> {
+fn main() -> pipefitter::Result<(), ExampleError> {
     let summary = run_workload(Workload::demo())?;
     let final_samples = state_sample_count(&summary.final_state);
     let checksum = state_checksum(&summary.final_state);
@@ -174,8 +174,8 @@ fn main() -> piper::Result<(), ExampleError> {
     Ok(())
 }
 
-fn config() -> PiperConfig {
-    PiperConfig {
+fn config() -> PipefitterConfig {
+    PipefitterConfig {
         sample_interval: MANAGER_SAMPLE_INTERVAL,
         poll_interval: Duration::from_millis(5),
         global_worker_cap: None,
@@ -201,13 +201,13 @@ fn max_parallelism() -> usize {
         .max(1)
 }
 
-fn run_workload(workload: Workload) -> piper::Result<RunSummary, ExampleError> {
+fn run_workload(workload: Workload) -> pipefitter::Result<RunSummary, ExampleError> {
     MERGE_CALLS.store(0, Ordering::Relaxed);
     let started = Instant::now();
 
-    let piper = start()?;
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+    let pipefitter = start()?;
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     let expected_batches = workload.batches;
     let drainer = thread::spawn(move || -> std::result::Result<usize, ExampleError> {
         let mut drained = 0usize;
@@ -217,30 +217,30 @@ fn run_workload(workload: Workload) -> piper::Result<RunSummary, ExampleError> {
         Ok(drained)
     });
 
-    let mut max_active_threads = active_accumulator_threads(&piper);
+    let mut max_active_threads = active_accumulator_threads(&pipefitter);
     let first_burst = workload.first_burst_batches.min(workload.batches);
     send_batch_range(&sender, 0, first_burst, workload.batch_size)?;
 
     let pause_deadline = Instant::now() + workload.pause_after_first_burst;
     while Instant::now() < pause_deadline {
-        max_active_threads = max_active_threads.max(active_accumulator_threads(&piper));
+        max_active_threads = max_active_threads.max(active_accumulator_threads(&pipefitter));
         thread::sleep(TELEMETRY_POLL_INTERVAL);
     }
 
     for batch_index in first_burst..workload.batches {
         send_batch(&sender, batch_index, workload.batch_size)?;
-        max_active_threads = max_active_threads.max(active_accumulator_threads(&piper));
+        max_active_threads = max_active_threads.max(active_accumulator_threads(&pipefitter));
     }
 
     while !drainer.is_finished() {
-        max_active_threads = max_active_threads.max(active_accumulator_threads(&piper));
+        max_active_threads = max_active_threads.max(active_accumulator_threads(&pipefitter));
         thread::sleep(TELEMETRY_POLL_INTERVAL);
     }
 
     let drained_samples = join_drainer(drainer)?;
     let merge_calls_before_join = MERGE_CALLS.load(Ordering::Relaxed);
-    piper.shutdown();
-    let final_state = piper.join_merged()?;
+    pipefitter.shutdown();
+    let final_state = pipefitter.join_merged()?;
     let total_merge_calls = MERGE_CALLS.load(Ordering::Relaxed);
 
     Ok(RunSummary {
@@ -254,11 +254,11 @@ fn run_workload(workload: Workload) -> piper::Result<RunSummary, ExampleError> {
 }
 
 fn send_batch_range(
-    sender: &piper::PiperSender<Batch>,
+    sender: &pipefitter::PipefitterSender<Batch>,
     start: usize,
     end: usize,
     batch_size: usize,
-) -> piper::Result<(), ExampleError> {
+) -> pipefitter::Result<(), ExampleError> {
     for batch_index in start..end {
         send_batch(sender, batch_index, batch_size)?;
     }
@@ -266,13 +266,13 @@ fn send_batch_range(
 }
 
 fn send_batch(
-    sender: &piper::PiperSender<Batch>,
+    sender: &pipefitter::PipefitterSender<Batch>,
     batch_index: usize,
     batch_size: usize,
-) -> piper::Result<(), ExampleError> {
+) -> pipefitter::Result<(), ExampleError> {
     sender
         .send(make_batch(batch_index, batch_size))
-        .map_err(|error| PiperError::Internal {
+        .map_err(|error| PipefitterError::Internal {
             worker: "producer".to_string(),
             message: error.to_string(),
         })
@@ -280,19 +280,19 @@ fn send_batch(
 
 fn join_drainer(
     drainer: thread::JoinHandle<std::result::Result<usize, ExampleError>>,
-) -> piper::Result<usize, ExampleError> {
-    let result = drainer.join().map_err(|payload| PiperError::WorkerPanicked {
+) -> pipefitter::Result<usize, ExampleError> {
+    let result = drainer.join().map_err(|payload| PipefitterError::WorkerPanicked {
         worker: "output-drainer".to_string(),
-        message: piper::panic_payload_to_string(payload),
+        message: pipefitter::panic_payload_to_string(payload),
     })?;
-    result.map_err(|error| PiperError::Internal {
+    result.map_err(|error| PipefitterError::Internal {
         worker: "output-drainer".to_string(),
         message: error.to_string(),
     })
 }
 
-fn active_accumulator_threads(piper: &AccumulatorRun) -> usize {
-    piper
+fn active_accumulator_threads(pipefitter: &AccumulatorRun) -> usize {
+    pipefitter
         .get_telemetry()
         .nodes
         .into_iter()

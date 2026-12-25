@@ -1,8 +1,8 @@
 //! Epoch mode with weighted, charged and byte-bounded links, and with keyed
 //! nodes: per-epoch results stay identical at any worker count.
 
-use piper::{
-    KeyStep, KeyedNode, Node, NodeContext, PipelineGraphBuilder, Piper, PiperConfig, inline_node,
+use pipefitter::{
+    KeyStep, KeyedNode, Node, NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig, inline_node,
     keyed_node, ordered_node,
 };
 use std::thread;
@@ -71,8 +71,8 @@ fn charged_run(workers: usize, epochs: u64) -> (Vec<(u64, Vec<u64>)>, u64) {
     builder.charge_link(blocks, &budget);
     builder.byte_bounded_link(blocks, 64 << 10);
     let digests = builder.add_node(blocks, ordered_node("digest", Digest));
-    let piper = Piper::start(PiperConfig::default(), builder.finish(digests)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(digests)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
     let feeder = thread::spawn(move || {
         for epoch in 0..epochs {
             for i in 0..(epoch % 9) * 5 {
@@ -81,11 +81,11 @@ fn charged_run(workers: usize, epochs: u64) -> (Vec<(u64, Vec<u64>)>, u64) {
             sender.close_epoch(epoch).unwrap();
         }
     });
-    let mut receiver = piper.epoch_receiver();
+    let mut receiver = pipefitter.epoch_receiver();
     let out: Vec<_> = (0..epochs).map(|_| receiver.recv_epoch().unwrap()).collect();
     feeder.join().unwrap();
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
     (out, budget.peak())
 }
 
@@ -164,12 +164,12 @@ fn keyed_run(workers: usize, scaled: bool, epochs: u64) -> (Vec<(u64, Vec<(u64, 
         node.fixed_threads(workers)
     };
     let output = builder.add_node(input, node);
-    let piper = Piper::start(
-        PiperConfig::default().sample_interval(Duration::from_millis(3)),
+    let pipefitter = Pipefitter::start(
+        PipefitterConfig::default().sample_interval(Duration::from_millis(3)),
         builder.finish(output),
     )
     .unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
     let feeder = thread::spawn(move || {
         for epoch in 0..epochs {
             for i in 0..40 + epoch % 50 {
@@ -178,22 +178,22 @@ fn keyed_run(workers: usize, scaled: bool, epochs: u64) -> (Vec<(u64, Vec<(u64, 
             sender.close_epoch(epoch).unwrap();
         }
     });
-    let mut receiver = piper.epoch_receiver();
+    let mut receiver = pipefitter.epoch_receiver();
     let mut out = Vec::new();
     for _ in 0..epochs {
         match receiver.recv_epoch() {
             Ok(epoch) => out.push(epoch),
-            Err(error) => panic!("{error:?}: {:?}", piper.join().err()),
+            Err(error) => panic!("{error:?}: {:?}", pipefitter.join().err()),
         }
     }
     feeder.join().unwrap();
-    let moved = piper
+    let moved = pipefitter
         .get_telemetry()
         .node("running")
         .and_then(|node| node.keys.as_ref().map(|keys| keys.keys_moved))
         .unwrap_or(0);
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
     (out, moved)
 }
 
@@ -212,7 +212,7 @@ fn keyed_nodes_keep_epochs_identical() {
 }
 
 /// A graph with `Running` behind a stage of `upstream` workers.
-fn keyed_behind(upstream: usize, commutative: bool, sources: usize, keyed_workers: usize) -> piper::PipelineGraph<u64, (u64, u64), String> {
+fn keyed_behind(upstream: usize, commutative: bool, sources: usize, keyed_workers: usize) -> pipefitter::PipelineGraph<u64, (u64, u64), String> {
     let mut builder = PipelineGraphBuilder::<u64, String>::new();
     builder.epoch_sources(sources).epoch_window(16);
     let input = builder.input();
@@ -238,8 +238,8 @@ fn keyed_behind(upstream: usize, commutative: bool, sources: usize, keyed_worker
 }
 
 fn run_keyed_behind(keyed_workers: usize) -> Vec<(u64, Vec<(u64, u64)>)> {
-    let piper = Piper::start(PiperConfig::default(), keyed_behind(1, false, 1, keyed_workers)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), keyed_behind(1, false, 1, keyed_workers)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
     let feeder = thread::spawn(move || {
         for epoch in 0..60 {
             for i in 0..40 + epoch % 50 {
@@ -248,11 +248,11 @@ fn run_keyed_behind(keyed_workers: usize) -> Vec<(u64, Vec<(u64, u64)>)> {
             sender.close_epoch(epoch).unwrap();
         }
     });
-    let mut receiver = piper.epoch_receiver();
+    let mut receiver = pipefitter.epoch_receiver();
     let out: Vec<_> = (0..60).map(|_| receiver.recv_epoch().unwrap()).collect();
     feeder.join().unwrap();
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
     out
 }
 
@@ -263,15 +263,15 @@ fn run_keyed_behind(keyed_workers: usize) -> Vec<(u64, Vec<(u64, u64)>)> {
 fn keyed_nodes_need_their_input_in_order() {
     let refused = |graph| {
         matches!(
-            Piper::start(PiperConfig::default(), graph),
-            Err(piper::PiperError::InvalidGraph { .. })
+            Pipefitter::start(PipefitterConfig::default(), graph),
+            Err(pipefitter::PipefitterError::InvalidGraph { .. })
         )
     };
     assert!(refused(keyed_behind(8, false, 1, 4)), "8 workers upstream");
     assert!(refused(keyed_behind(1, false, 2, 4)), "two epoch sources");
-    let piper = Piper::start(PiperConfig::default(), keyed_behind(8, true, 1, 4)).unwrap();
-    piper.shutdown();
-    piper.join().unwrap();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), keyed_behind(8, true, 1, 4)).unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
 
     // Behind a one-worker stage the order holds, at any keyed worker count.
     let one = run_keyed_behind(1);
@@ -385,8 +385,8 @@ fn run_sized(sizes: &[u64], window: Option<usize>, budget: u64, charge: bool) ->
     if charge {
         builder.charge_link(results, &out_budget);
     }
-    let piper = Piper::start(PiperConfig::default(), builder.finish(results)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(results)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
     LIVE_PEAK.store(LIVE.load(Relaxed), Relaxed);
     let started = Instant::now();
     let epochs = sizes.len() as u64;
@@ -399,18 +399,18 @@ fn run_sized(sizes: &[u64], window: Option<usize>, budget: u64, charge: bool) ->
             sender.close_epoch(epoch as u64).unwrap();
         }
     });
-    let mut receiver = piper.epoch_receiver();
+    let mut receiver = pipefitter.epoch_receiver();
     let mut most_open = 0;
     for epoch in 0..epochs {
         let (got, blocks) = receiver.recv_epoch().unwrap();
         assert_eq!((got, blocks.len()), (epoch, 1));
-        most_open = most_open.max(piper.open_epochs());
+        most_open = most_open.max(pipefitter.open_epochs());
     }
     let elapsed = started.elapsed();
     feeder.join().unwrap();
-    let (_, held_peak) = piper.held_epoch_bytes();
-    piper.shutdown();
-    piper.join().unwrap();
+    let (_, held_peak) = pipefitter.held_epoch_bytes();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
     if charge {
         assert!(out_budget.peak() >= 1024, "the results were weighed through their tags");
     }
@@ -523,9 +523,9 @@ fn a_plain_receiver_does_not_hold_epochs_back() {
     );
     builder.weigh_link(output, |_: &u64| 64);
     builder.charge_link(output, &budget);
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
-    let receiver = piper.receiver();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
+    let receiver = pipefitter.receiver();
     let feeder = thread::spawn(move || {
         for epoch in 0..40u64 {
             for i in 0..64 {
@@ -537,11 +537,11 @@ fn a_plain_receiver_does_not_hold_epochs_back() {
     let mut most_open = 0;
     for _ in 0..40 * 64 {
         receiver.recv().unwrap();
-        most_open = most_open.max(piper.open_epochs());
+        most_open = most_open.max(pipefitter.open_epochs());
     }
     feeder.join().unwrap();
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
     assert!(most_open >= 2, "only {most_open} epoch open at once");
 }
 
@@ -573,8 +573,8 @@ fn the_window_is_exact() {
             )
             .fixed_threads(1),
         );
-        let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-        let mut sender = piper.epoch_sender().unwrap();
+        let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+        let mut sender = pipefitter.epoch_sender().unwrap();
         // Epochs of one item. No epoch can end before the gate opens, so the
         // source gets as many in as the window lets it.
         let let_in = Arc::new(AtomicU64::new(0));
@@ -594,16 +594,16 @@ fn the_window_is_exact() {
         for _ in 0..50 {
             thread::sleep(Duration::from_millis(1));
             assert_eq!(let_in.load(Ordering::Acquire), window as u64, "window {window}");
-            assert_eq!(piper.open_epochs(), window, "window {window}");
+            assert_eq!(pipefitter.open_epochs(), window, "window {window}");
         }
         open.store(true, Ordering::Release);
-        let mut receiver = piper.epoch_receiver();
+        let mut receiver = pipefitter.epoch_receiver();
         for epoch in 0..20u64 {
             assert_eq!(receiver.recv_epoch().unwrap(), (epoch, vec![epoch]));
-            assert!(piper.open_epochs() <= window);
+            assert!(pipefitter.open_epochs() <= window);
         }
         feeder.join().unwrap();
-        piper.shutdown();
-        piper.join().unwrap();
+        pipefitter.shutdown();
+        pipefitter.join().unwrap();
     }
 }

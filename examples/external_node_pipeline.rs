@@ -1,5 +1,5 @@
-use piper::{
-    BufferLease, ExternalNode, Node, NodeContext, PipelineGraphBuilder, Piper, PiperConfig,
+use pipefitter::{
+    BufferLease, ExternalNode, Node, NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig,
     RecvOutputError, SendInputError, TelemetryLogConfig, anchor, node,
 };
 use std::sync::{
@@ -107,13 +107,13 @@ impl Node for Normalize {
 }
 
 type Started = (
-    Piper<Batch, Batch, ExampleError>,
+    Pipefitter<Batch, Batch, ExampleError>,
     ExternalNode<Batch, BatchLease, ExampleError>,
 );
 
-/// `prepare` feeds a node Piper runs and an external node, whose threads
+/// `prepare` feeds a node Pipefitter runs and an external node, whose threads
 /// belong to this program; both feed `normalize`.
-fn start() -> piper::Result<Started, ExampleError> {
+fn start() -> pipefitter::Result<Started, ExampleError> {
     let mut builder = PipelineGraphBuilder::<Batch, ExampleError>::new();
     let input = builder.input();
     let prepared = builder.link();
@@ -134,19 +134,19 @@ fn start() -> piper::Result<Started, ExampleError> {
         || Vec::<u64>::with_capacity(BATCH_SIZE),
     );
     builder.add_node_to(hashed, node("normalize", Normalize), normalized);
-    let mut piper = Piper::start(config(), builder.finish::<Batch>(normalized))?;
-    let external_hash = piper.take_external_node(external_hash);
-    Ok((piper, external_hash))
+    let mut pipefitter = Pipefitter::start(config(), builder.finish::<Batch>(normalized))?;
+    let external_hash = pipefitter.take_external_node(external_hash);
+    Ok((pipefitter, external_hash))
 }
 
-fn config() -> PiperConfig {
-    PiperConfig {
+fn config() -> PipefitterConfig {
+    PipefitterConfig {
         sample_interval: Duration::from_millis(5),
         poll_interval: Duration::from_millis(2),
         global_worker_cap: Some(max_parallelism().saturating_mul(2).max(4)),
         csv_telemetry: Some(
             TelemetryLogConfig::new(format!(
-                "piper_external_node_{}.piper.csv",
+                "pipefitter_external_node_{}.pipefitter.csv",
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
@@ -165,7 +165,7 @@ fn max_parallelism() -> usize {
 }
 
 fn spawn_external_hash_workers(
-    external_hash: piper::ExternalNode<Batch, BatchLease, ExampleError>,
+    external_hash: pipefitter::ExternalNode<Batch, BatchLease, ExampleError>,
 ) -> Vec<thread::JoinHandle<()>> {
     (0..EXTERNAL_WORKERS)
         .map(|_| {
@@ -217,7 +217,7 @@ fn hash_batch(input: &[u64], rounds: usize) -> Batch {
         .collect()
 }
 
-fn main() -> piper::Result<(), ExampleError> {
+fn main() -> pipefitter::Result<(), ExampleError> {
     let started = Instant::now();
     let (run, external_hash) = start()?;
     let sender = run.sender();

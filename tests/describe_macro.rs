@@ -1,7 +1,7 @@
 //! `describe!`: pipelines declared as named stages, with the stage values
 //! given at run time. The graphs here are shaped like real callers' graphs.
 
-use piper::{
+use pipefitter::{
     KeyStep, KeyedNode, Node, NodeContext, Profile, inline_node, keyed_node, map_stage,
     map_stage_with, node,
 };
@@ -14,7 +14,7 @@ use std::time::Duration;
 // --- bound on what is in flight: what a caller otherwise writes as a window
 // --- of sent minus received and a reorder map.
 
-piper::describe! {
+pipefitter::describe! {
     /// Decodes chunks of a file.
     struct Decode {
         decode: (usize, Vec<u8>) => Vec<u32>,
@@ -82,7 +82,7 @@ struct Batch {
     points: Vec<u64>,
 }
 
-piper::describe! {
+pipefitter::describe! {
     /// Places points on tiles and writes one summary per tile.
     pub struct Tiles {
         type Error = String;
@@ -125,7 +125,7 @@ impl KeyedNode for TileWriter {
 /// The bare struct name is a type: every stage as a `NodeSpec`. An
 /// `inline_node` becomes one through a thread setter or `into_node_spec`.
 fn tiles_as_a_type(written: Arc<AtomicUsize>) -> Tiles {
-    use piper::IntoNodeSpec;
+    use pipefitter::IntoNodeSpec;
     Tiles {
         place: inline_node(
             "place",
@@ -200,12 +200,12 @@ fn a_capturing_closure_and_a_keyed_stage() {
 // --- Three plain functions, one with a state per worker, and a profile kept
 // --- in a file named in the declaration.
 
-piper::describe! {
+pipefitter::describe! {
     struct Scores {
         parse: String => u64,
         fetch: u64 => (u64, u64),
         score: (u64, u64) => u64,
-        profile = std::env::temp_dir().join(format!("piper-describe-macro-{}.json", std::process::id()));
+        profile = std::env::temp_dir().join(format!("pipefitter-describe-macro-{}.json", std::process::id()));
     }
 }
 
@@ -227,7 +227,7 @@ fn scores() -> Scores {
 
 #[test]
 fn a_declared_profile_file_is_trained_and_used() {
-    let path = std::env::temp_dir().join(format!("piper-describe-macro-{}.json", std::process::id()));
+    let path = std::env::temp_dir().join(format!("pipefitter-describe-macro-{}.json", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let lines = |count: u64| (0..count).map(|id| format!(" {id} "));
 
@@ -262,19 +262,19 @@ fn a_declared_profile_file_is_trained_and_used() {
 
 // --- Batching named in the declaration.
 
-piper::describe! {
+pipefitter::describe! {
     struct Tally {
         parse: String => u64,
         square: u64 => u64,
         ordered;
-        batching = piper::Batching::fixed(32);
+        batching = pipefitter::Batching::fixed(32);
     }
 }
 
-piper::describe! {
+pipefitter::describe! {
     struct OneAtATime {
         pass: u64 => u64,
-        batching = piper::Batching::Off;
+        batching = pipefitter::Batching::Off;
     }
 }
 
@@ -307,17 +307,17 @@ fn batching_is_set_in_the_declaration() {
 
 // --- The backlog limit named in the declaration.
 
-piper::describe! {
+pipefitter::describe! {
     struct NeverWaits {
         pass: u64 => u64,
-        batching = piper::Batching::Off;
-        backlog_limit = piper::BacklogLimit::Unbounded;
+        batching = pipefitter::Batching::Off;
+        backlog_limit = pipefitter::BacklogLimit::Unbounded;
     }
 }
 
 #[test]
 fn the_backlog_limit_is_set_in_the_declaration() {
-    let (mut feed, outputs, run) = NeverWaits { pass: piper::map_stage(|x: u64| Ok(x)) }
+    let (mut feed, outputs, run) = NeverWaits { pass: pipefitter::map_stage(|x: u64| Ok(x)) }
         .start()
         .unwrap();
     // Far more than the default limit lets wait, with nobody reading yet.

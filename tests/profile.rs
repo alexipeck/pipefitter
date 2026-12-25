@@ -2,8 +2,8 @@
 
 mod support;
 
-use piper::{
-    IntoNodeSpec, NodeContext, NodeSpec, PipelineGraphBuilder, Piper, PiperConfig, Profile,
+use pipefitter::{
+    IntoNodeSpec, NodeContext, NodeSpec, PipelineGraphBuilder, Pipefitter, PipefitterConfig, Profile,
     inline_node,
 };
 use std::sync::Arc;
@@ -43,17 +43,17 @@ fn chain(seed: Option<&Profile>) -> PipelineGraphBuilder<u64, String> {
     builder
 }
 
-fn start_chain(names: [&str; 3], seed: Option<&Profile>) -> Piper<u64, u64, String> {
+fn start_chain(names: [&str; 3], seed: Option<&Profile>) -> Pipefitter<u64, u64, String> {
     start_timed_chain(names, seed, support::Sleeper::default())
 }
 
-fn start_timed_chain(names: [&str; 3], seed: Option<&Profile>, sleeps: support::Sleeper) -> Piper<u64, u64, String> {
+fn start_timed_chain(names: [&str; 3], seed: Option<&Profile>, sleeps: support::Sleeper) -> Pipefitter<u64, u64, String> {
     let mut builder = chain(seed);
     let input = builder.input();
     let a = builder.add_node(input, sleeper(names[0], 0, 1));
     let b = builder.add_node(a, timed_sleeper(names[1], 1_000, 2, sleeps));
     let c = builder.add_node(b, sleeper(names[2], 0, 1));
-    Piper::start(PiperConfig::default(), builder.finish(c)).unwrap()
+    Pipefitter::start(PipefitterConfig::default(), builder.finish(c)).unwrap()
 }
 
 /// Feeds `items`, waits for `2 * items` outputs, and returns the profile and
@@ -68,9 +68,9 @@ fn run_timed_chain(
     items: u64,
     sleeps: support::Sleeper,
 ) -> (Profile, bool, u64) {
-    let piper = start_timed_chain(names, seed, sleeps);
-    let seeded = piper.seeded();
-    let (sender, receiver) = (piper.sender(), piper.receiver());
+    let pipefitter = start_timed_chain(names, seed, sleeps);
+    let seeded = pipefitter.seeded();
+    let (sender, receiver) = (pipefitter.sender(), pipefitter.receiver());
     let feeder = std::thread::spawn(move || {
         for x in 0..items {
             sender.send(x).unwrap();
@@ -84,9 +84,9 @@ fn run_timed_chain(
     feeder.join().unwrap();
     // One more sample, so the totals cover the last items.
     std::thread::sleep(Duration::from_millis(40));
-    let profile = piper.profile();
-    piper.shutdown();
-    piper.join().unwrap();
+    let profile = pipefitter.profile();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
     (profile, seeded, received)
 }
 
@@ -121,7 +121,7 @@ fn a_run_records_each_node_and_link() {
 
     // The text form reads back to the same profile, from a string and a file.
     assert_eq!(Profile::from_json(&profile.to_json()).unwrap(), profile);
-    let path = std::env::temp_dir().join(format!("piper-profile-test-{}.json", std::process::id()));
+    let path = std::env::temp_dir().join(format!("pipefitter-profile-test-{}.json", std::process::id()));
     profile.save(&path).unwrap();
     assert_eq!(Profile::load(&path).unwrap(), profile);
 
@@ -142,23 +142,23 @@ fn a_run_records_each_node_and_link() {
 #[test]
 fn a_seeded_pipeline_without_input_holds_one_worker_a_node() {
     let (profile, _, _) = run_chain(NAMES, None, 2_000);
-    let piper = start_chain(NAMES, Some(&profile));
-    assert!(piper.seeded());
+    let pipefitter = start_chain(NAMES, Some(&profile));
+    assert!(pipefitter.seeded());
     for _ in 0..30 {
-        let snapshot = piper.get_telemetry();
+        let snapshot = pipefitter.get_telemetry();
         assert!(snapshot.nodes.iter().all(|node| node.active_threads == 1), "{:?}", snapshot.nodes);
         std::thread::sleep(Duration::from_millis(5));
     }
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
 }
 
 /// Feeds the chain `per_second` items a second for `for_millis` and returns
 /// the most workers the waiting node had.
 fn paced_peak(seed: Option<&Profile>, per_second: u64, for_millis: u64) -> usize {
-    let piper = start_chain(NAMES, seed);
-    assert_eq!(piper.seeded(), seed.is_some());
-    let (sender, receiver) = (piper.sender(), piper.receiver());
+    let pipefitter = start_chain(NAMES, seed);
+    assert_eq!(pipefitter.seeded(), seed.is_some());
+    let (sender, receiver) = (pipefitter.sender(), pipefitter.receiver());
     let drain = std::thread::spawn(move || while receiver.recv().is_ok() {});
     let started = Instant::now();
     let (mut sent, mut peak) = (0u64, 0usize);
@@ -168,13 +168,13 @@ fn paced_peak(seed: Option<&Profile>, per_second: u64, for_millis: u64) -> usize
             sender.send(sent).unwrap();
             sent += 1;
         }
-        peak = peak.max(piper.get_telemetry().node("wait").unwrap().active_threads);
+        peak = peak.max(pipefitter.get_telemetry().node("wait").unwrap().active_threads);
         std::thread::sleep(Duration::from_millis(1));
     }
     drop(sender);
-    piper.shutdown();
+    pipefitter.shutdown();
     drain.join().unwrap();
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
     peak
 }
 
@@ -246,7 +246,7 @@ impl Gate {
     }
 }
 
-fn start_gated(seed: Option<&Profile>, sticky: bool, cap: usize, places: usize) -> Piper<u64, u64, String> {
+fn start_gated(seed: Option<&Profile>, sticky: bool, cap: usize, places: usize) -> Pipefitter<u64, u64, String> {
     let gate = std::sync::Arc::new(Gate {
         sticky,
         free: std::sync::Mutex::new(vec![None; places]),
@@ -270,7 +270,7 @@ fn start_gated(seed: Option<&Profile>, sticky: bool, cap: usize, places: usize) 
         )
         .into_node_spec(),
     );
-    Piper::start(PiperConfig::default().global_worker_cap(cap), builder.finish(call)).unwrap()
+    Pipefitter::start(PipefitterConfig::default().global_worker_cap(cap), builder.finish(call)).unwrap()
 }
 
 /// Worker caps the seeded runs are tried with: what machines of 10 and of 32
@@ -296,13 +296,13 @@ fn shrinks_to(seed: &Profile, sticky: bool, cap: usize, most: usize) -> Result<(
     let may_exceed = most + 8 < cap;
     let mut peak = 0;
     let mut now = 0;
-    with_gated(Some(seed), sticky, cap, 8, |piper| {
+    with_gated(Some(seed), sticky, cap, 8, |pipefitter| {
         let since = Instant::now();
         while since.elapsed() < LIMIT
             && (now > most || if may_exceed { peak <= most } else { since.elapsed() < Duration::from_secs(1) })
         {
             std::thread::sleep(Duration::from_millis(10));
-            now = piper.get_telemetry().node("call").unwrap().active_threads;
+            now = pipefitter.get_telemetry().node("call").unwrap().active_threads;
             peak = peak.max(now);
         }
     });
@@ -319,11 +319,11 @@ fn with_gated(
     sticky: bool,
     cap: usize,
     places: usize,
-    body: impl FnOnce(&Piper<u64, u64, String>),
+    body: impl FnOnce(&Pipefitter<u64, u64, String>),
 ) -> (Profile, usize) {
-    let piper = start_gated(seed, sticky, cap, places);
-    assert_eq!(piper.seeded(), seed.is_some());
-    let (sender, receiver) = (piper.sender(), piper.receiver());
+    let pipefitter = start_gated(seed, sticky, cap, places);
+    assert_eq!(pipefitter.seeded(), seed.is_some());
+    let (sender, receiver) = (pipefitter.sender(), pipefitter.receiver());
     // The items that came out; `u64::MAX` once the run is over.
     let done = Arc::new(AtomicU64::new(0));
     let came_out = done.clone();
@@ -343,14 +343,14 @@ fn with_gated(
             count.fetch_add(1, Ordering::Relaxed);
         }
     });
-    body(&piper);
-    let workers = piper.get_telemetry().node("call").unwrap().active_threads;
-    let profile = piper.profile();
-    piper.abort();
+    body(&pipefitter);
+    let workers = pipefitter.get_telemetry().node("call").unwrap().active_threads;
+    let profile = pipefitter.profile();
+    pipefitter.abort();
     drain.join().unwrap();
     done.store(u64::MAX, Ordering::Relaxed);
     feeder.join().unwrap();
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
     (profile, workers)
 }
 
@@ -405,11 +405,11 @@ fn a_node_behind_a_limit_stays_near_it() {
     // and the node was at the cap a second after the start.
     support::load_sensitive("a node behind a limit stays near it", || {
         let mut peak = 0;
-        with_gated(None, false, 512, 100, |piper| {
+        with_gated(None, false, 512, 100, |pipefitter| {
             let since = Instant::now();
             while since.elapsed() < Duration::from_millis(2_500) {
                 std::thread::sleep(Duration::from_millis(5));
-                peak = peak.max(piper.get_telemetry().node("call").unwrap().active_threads);
+                peak = peak.max(pipefitter.get_telemetry().node("call").unwrap().active_threads);
             }
         });
         support::expect(peak >= 48, || format!("never grew: {peak} workers"))?;
@@ -420,9 +420,9 @@ fn a_node_behind_a_limit_stays_near_it() {
 #[test]
 fn a_seeded_run_gives_every_item_once() {
     let (profile, _, _) = run_chain(NAMES, None, 1_000);
-    let piper = start_chain(NAMES, Some(&profile));
-    assert!(piper.seeded());
-    let mut outputs = piper.run_all(0..3_000u64).unwrap();
+    let pipefitter = start_chain(NAMES, Some(&profile));
+    assert!(pipefitter.seeded());
+    let mut outputs = pipefitter.run_all(0..3_000u64).unwrap();
     outputs.sort_unstable();
     let expected: Vec<u64> = (0..3_000u64).flat_map(|x| [x, x]).collect();
     assert_eq!(outputs, expected);
@@ -433,30 +433,30 @@ fn a_profile_of_another_graph_is_ignored() {
     let (profile, _, _) = run_chain(NAMES, None, 500);
 
     // Another node name.
-    let piper = start_chain(["first", "other", "last"], Some(&profile));
-    assert!(!piper.seeded());
+    let pipefitter = start_chain(["first", "other", "last"], Some(&profile));
+    assert!(!pipefitter.seeded());
     std::thread::sleep(Duration::from_millis(30));
-    assert_eq!(piper.get_telemetry().node("other").unwrap().active_threads, 1);
-    piper.shutdown();
-    piper.join().unwrap();
+    assert_eq!(pipefitter.get_telemetry().node("other").unwrap().active_threads, 1);
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
 
     // Another format version.
     let mut old = profile.clone();
     old.version += 1;
-    let piper = start_chain(NAMES, Some(&old));
-    assert!(!piper.seeded());
-    piper.shutdown();
-    piper.join().unwrap();
+    let pipefitter = start_chain(NAMES, Some(&old));
+    assert!(!pipefitter.seeded());
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
 
     // No measurements.
     let mut empty = profile.clone();
     for node in &mut empty.nodes {
         node.items = 0;
     }
-    let piper = start_chain(NAMES, Some(&empty));
-    assert!(!piper.seeded());
-    piper.shutdown();
-    piper.join().unwrap();
+    let pipefitter = start_chain(NAMES, Some(&empty));
+    assert!(!pipefitter.seeded());
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
 
     // Outside flow scaling.
     let mut builder = PipelineGraphBuilder::<u64, String>::new();
@@ -465,10 +465,10 @@ fn a_profile_of_another_graph_is_ignored() {
     let a = builder.add_node(input, sleeper("first", 0, 1));
     let b = builder.add_node(a, sleeper("wait", 1_000, 2));
     let c = builder.add_node(b, sleeper("last", 0, 1));
-    let piper = Piper::start(PiperConfig::default(), builder.finish(c)).unwrap();
-    assert!(!piper.seeded());
-    piper.shutdown();
-    piper.join().unwrap();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(c)).unwrap();
+    assert!(!pipefitter.seeded());
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
 }
 
 #[test]
@@ -477,17 +477,17 @@ fn fixed_mode_records_nothing() {
     builder.fixed_mode();
     let input = builder.input();
     let out = builder.add_node(input, sleeper("only", 100, 1).fixed_threads(2));
-    let piper = Piper::start(PiperConfig::default(), builder.finish(out)).unwrap();
-    let (sender, receiver) = (piper.sender(), piper.receiver());
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(out)).unwrap();
+    let (sender, receiver) = (pipefitter.sender(), pipefitter.receiver());
     for x in 0..200u64 {
         sender.send(x).unwrap();
     }
     for _ in 0..200 {
         receiver.recv().unwrap();
     }
-    let profile = piper.profile();
-    piper.shutdown();
-    piper.join().unwrap();
+    let profile = pipefitter.profile();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
     assert!(!profile.is_measured());
     assert_eq!(profile.nodes[0].name, "only");
 }
@@ -506,14 +506,14 @@ fn limits_hold_in_a_seeded_run() {
         let a = builder.add_node(input, sleeper("fixed", 1_000, 1).fixed_threads(12));
         let b = builder.add_node(a, sleeper("capped", 1_000, 1).scalable_threads(1, 5));
         let c = builder.add_node(b, sleeper("free", 1_000, 1));
-        Piper::start(PiperConfig::default(), builder.finish(c)).unwrap()
+        Pipefitter::start(PipefitterConfig::default(), builder.finish(c)).unwrap()
     };
     // Feeds 3,000 items and returns the profile and the most workers each
     // node had while they ran.
     let run = |seed: Option<&Profile>| {
-        let piper = build(seed);
-        let seeded = piper.seeded();
-        let (sender, receiver) = (piper.sender(), piper.receiver());
+        let pipefitter = build(seed);
+        let seeded = pipefitter.seeded();
+        let (sender, receiver) = (pipefitter.sender(), pipefitter.receiver());
         let feeder = std::thread::spawn(move || {
             for x in 0..3_000u64 {
                 sender.send(x).unwrap();
@@ -533,7 +533,7 @@ fn limits_hold_in_a_seeded_run() {
         // links: its last sample may be from before the items were sent.
         let mut most = [0usize; 3];
         while came_out.load(Ordering::Relaxed) < 3_000 {
-            let snapshot = piper.get_telemetry();
+            let snapshot = pipefitter.get_telemetry();
             for (slot, name) in most.iter_mut().zip(["fixed", "capped", "free"]) {
                 *slot = (*slot).max(snapshot.node(name).unwrap().active_threads);
             }
@@ -541,10 +541,10 @@ fn limits_hold_in_a_seeded_run() {
         }
         feeder.join().unwrap();
         std::thread::sleep(Duration::from_millis(40));
-        let profile = piper.profile();
-        piper.shutdown();
+        let profile = pipefitter.profile();
+        pipefitter.shutdown();
         assert_eq!(drain.join().unwrap(), 3_000);
-        piper.join().unwrap();
+        pipefitter.join().unwrap();
         (profile, seeded, most)
     };
     let (profile, _, _) = run(None);
@@ -572,9 +572,9 @@ fn a_wrong_profile_is_corrected_while_running() {
     wrong.nodes[2].name = "last".to_string();
 
     support::load_sensitive("workers move to the node that needs them", || {
-        let piper = start_chain(NAMES, Some(&wrong));
-        assert!(piper.seeded());
-        let (sender, receiver) = (piper.sender(), piper.receiver());
+        let pipefitter = start_chain(NAMES, Some(&wrong));
+        assert!(pipefitter.seeded());
+        let (sender, receiver) = (pipefitter.sender(), pipefitter.receiver());
         // There is work for as long as the test looks: about 40,000 inputs
         // are kept in the pipeline until it is aborted. With a fixed number
         // the waiting node is through them in a quarter of a second, and
@@ -605,7 +605,7 @@ fn a_wrong_profile_is_corrected_while_running() {
         let started = Instant::now();
         let mut moved = None;
         while started.elapsed() < 3 * limit {
-            let snapshot = piper.get_telemetry();
+            let snapshot = pipefitter.get_telemetry();
             let wait = snapshot.node("wait").unwrap().active_threads;
             let last = snapshot.node("last").unwrap().active_threads;
             if wait >= 16 && last <= 4 {
@@ -614,10 +614,10 @@ fn a_wrong_profile_is_corrected_while_running() {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        piper.abort();
+        pipefitter.abort();
         feeder.join().unwrap();
         drain.join().unwrap();
-        piper.join().unwrap();
+        pipefitter.join().unwrap();
         match moved {
             Some(after) if after < limit => Ok(()),
             Some(after) => Err(format!("workers moved only after {after:?} (limit {limit:?})")),
@@ -640,7 +640,7 @@ fn a_seeded_stage_has_its_workers_before_its_first_item_ends() {
         }
         let input = builder.input();
         let output = builder.add_node(input, sleeper("wait", ITEM.as_micros() as u64, 1).scalable_threads(1, 64));
-        Piper::start(PiperConfig::default(), builder.finish(output)).unwrap()
+        Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap()
     };
     let first = start(None);
     for x in 0..2 {
@@ -657,13 +657,13 @@ fn a_seeded_stage_has_its_workers_before_its_first_item_ends() {
 
     support::load_sensitive("a seeded stage takes its workers at once", || {
         let workers_before_an_item = |profile: Option<&Profile>| {
-            let piper = start(profile);
+            let pipefitter = start(profile);
             for x in 0..400 {
-                piper.sender().send(x).unwrap();
+                pipefitter.sender().send(x).unwrap();
             }
             let mut most = 0;
             loop {
-                let snapshot = piper.get_telemetry();
+                let snapshot = pipefitter.get_telemetry();
                 let node = snapshot.node("wait").unwrap();
                 if node.processed_count > 0 {
                     break;
@@ -671,8 +671,8 @@ fn a_seeded_stage_has_its_workers_before_its_first_item_ends() {
                 most = most.max(node.active_threads);
                 std::thread::sleep(Duration::from_millis(1));
             }
-            piper.abort();
-            piper.join().unwrap();
+            pipefitter.abort();
+            pipefitter.join().unwrap();
             most
         };
         let (cold, seeded) = (workers_before_an_item(None), workers_before_an_item(Some(&profile)));

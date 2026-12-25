@@ -1,5 +1,5 @@
-use piper::{
-    BufferLease, Node, NodeContext, NodeExt, PipelineGraphBuilder, Piper, PiperConfig,
+use pipefitter::{
+    BufferLease, Node, NodeContext, NodeExt, PipelineGraphBuilder, Pipefitter, PipefitterConfig,
     TelemetryLogConfig, anchor, node,
 };
 use std::sync::{
@@ -132,7 +132,7 @@ impl Node for Normalize {
 /// `prepare` feeds two hashing nodes (a fork) and both feed `normalize` (a
 /// join). A link is made first with `link()` when more than one node reads
 /// or writes it.
-fn start() -> piper::Result<Piper<Batch, BatchLease, ExampleError>, ExampleError> {
+fn start() -> pipefitter::Result<Pipefitter<Batch, BatchLease, ExampleError>, ExampleError> {
     let mut builder = PipelineGraphBuilder::<Batch, ExampleError>::new();
     let input = builder.input();
     let prepared = builder.link();
@@ -158,17 +158,17 @@ fn start() -> piper::Result<Piper<Batch, BatchLease, ExampleError>, ExampleError
         hashed,
     );
     builder.add_node_to(hashed, node("normalize", Normalize), normalized);
-    Piper::start(config(), builder.finish::<BatchLease>(normalized))
+    Pipefitter::start(config(), builder.finish::<BatchLease>(normalized))
 }
 
-fn config() -> PiperConfig {
-    PiperConfig {
+fn config() -> PipefitterConfig {
+    PipefitterConfig {
         sample_interval: Duration::from_millis(5),
         poll_interval: Duration::from_millis(2),
         global_worker_cap: Some(max_parallelism().saturating_mul(2).max(4)),
         csv_telemetry: Some(
             TelemetryLogConfig::new(format!(
-                "piper_fork_join_{}.piper.csv",
+                "pipefitter_fork_join_{}.pipefitter.csv",
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
@@ -191,7 +191,7 @@ fn output_drainers() -> usize {
 }
 
 fn spawn_output_drainers(
-    receiver: piper::PiperReceiver<BatchLease>,
+    receiver: pipefitter::PipefitterReceiver<BatchLease>,
     received_batches: Arc<AtomicUsize>,
 ) -> Vec<thread::JoinHandle<()>> {
     (0..output_drainers())
@@ -205,11 +205,11 @@ fn spawn_output_drainers(
                             drop(batch);
                             received_batches.fetch_add(1, Ordering::Relaxed);
                         }
-                        Err(piper::TryRecvOutputError::Empty) => {
+                        Err(pipefitter::TryRecvOutputError::Empty) => {
                             std::hint::spin_loop();
                         }
-                        Err(piper::TryRecvOutputError::Closed) => break,
-                        Err(piper::TryRecvOutputError::TypeMismatch) => {
+                        Err(pipefitter::TryRecvOutputError::Closed) => break,
+                        Err(pipefitter::TryRecvOutputError::TypeMismatch) => {
                             panic!("pipeline output type mismatch");
                         }
                     }
@@ -232,10 +232,10 @@ fn hash_batch(input: &[u64], output: &mut Vec<u64>, rounds: usize) {
     }));
 }
 
-fn main() -> piper::Result<(), ExampleError> {
-    let piper = start()?;
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+fn main() -> pipefitter::Result<(), ExampleError> {
+    let pipefitter = start()?;
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     let received_batches = Arc::new(AtomicUsize::new(0));
     let output_drainers = spawn_output_drainers(receiver, Arc::clone(&received_batches));
     thread::yield_now();
@@ -257,10 +257,10 @@ fn main() -> piper::Result<(), ExampleError> {
             .expect("output drainer thread should not panic");
     }
     let received = received_batches.load(Ordering::Relaxed);
-    piper.shutdown();
+    pipefitter.shutdown();
 
-    let telemetry = piper.get_telemetry();
-    piper.join()?;
+    let telemetry = pipefitter.get_telemetry();
+    pipefitter.join()?;
 
     let heavy = HEAVY_BATCHES.load(Ordering::Relaxed);
     let fixed = FIXED_BATCHES.load(Ordering::Relaxed);

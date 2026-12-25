@@ -10,7 +10,7 @@
 //! cargo run --release --example ordered_stream_bench
 //! ```
 
-use piper::{EpochEvent, NodeContext, PipelineGraphBuilder, Piper, PiperConfig, inline_node};
+use pipefitter::{EpochEvent, NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig, inline_node};
 use std::collections::BTreeMap;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -47,9 +47,9 @@ fn plain(items: u64, unit: u64, reorder: bool) -> (f64, usize) {
         )
         .fixed_threads(WORKERS),
     );
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     let started = Instant::now();
     let feeder = thread::spawn(move || {
         for x in 0..items {
@@ -70,8 +70,8 @@ fn plain(items: u64, unit: u64, reorder: bool) -> (f64, usize) {
     }
     let seconds = started.elapsed().as_secs_f64();
     feeder.join().unwrap();
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
     (seconds * 1e9 / items as f64, most)
 }
 
@@ -91,9 +91,9 @@ fn epochs(items: u64, unit: u64, per_epoch: u64) -> f64 {
         )
         .fixed_threads(WORKERS),
     );
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
-    let mut receiver = piper.epoch_receiver();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
+    let mut receiver = pipefitter.epoch_receiver();
     let started = Instant::now();
     let feeder = thread::spawn(move || {
         let mut epoch = 0;
@@ -114,8 +114,8 @@ fn epochs(items: u64, unit: u64, per_epoch: u64) -> f64 {
     }
     let seconds = started.elapsed().as_secs_f64();
     feeder.join().unwrap();
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
     seconds * 1e9 / items as f64
 }
 

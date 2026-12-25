@@ -4,7 +4,7 @@
 //! By default the first error stops the pipeline. With
 //! [`NodeSpec::on_error`](crate::NodeSpec::on_error) a node can instead skip
 //! the failed item and carry on, optionally reporting each error on
-//! [`Piper::errors`](crate::Piper::errors) and stopping after a limit.
+//! [`Pipefitter::errors`](crate::Pipefitter::errors) and stopping after a limit.
 //!
 //! Only errors returned by `process` are covered. A panic, or an error from
 //! `init`, `cleanup` or a merge, still stops the pipeline: the node's state
@@ -20,7 +20,7 @@ pub enum OnError {
     Stop,
     /// Drop the item, count the error, carry on.
     Skip,
-    /// Like `Skip`, and send the error to [`Piper::errors`](crate::Piper::errors).
+    /// Like `Skip`, and send the error to [`Pipefitter::errors`](crate::Pipefitter::errors).
     Report,
 }
 
@@ -29,7 +29,7 @@ pub enum OnError {
 pub struct NodeError<E> {
     /// The node's name.
     pub node: String,
-    /// The worker that failed (`node/piper-worker-N`).
+    /// The worker that failed (`node/pipe-worker-N`).
     pub worker: String,
     /// The epoch of the failed item, in epoch mode.
     pub epoch: Option<u64>,
@@ -38,7 +38,7 @@ pub struct NodeError<E> {
 }
 
 /// Reported errors. Up to [`REPORT_QUEUE`] wait here; further reports while
-/// it is full are counted in [`Piper::error_counts`](crate::Piper::error_counts)
+/// it is full are counted in [`Pipefitter::error_counts`](crate::Pipefitter::error_counts)
 /// but not queued, so a pipeline nobody reads errors from keeps its memory.
 pub struct ErrorReceiver<E> {
     pub(crate) receiver: channel::Receiver<NodeError<E>>,
@@ -77,7 +77,7 @@ impl<E> Clone for ErrorReceiver<E> {
     }
 }
 
-/// Errors skipped by one node, from [`Piper::error_counts`](crate::Piper::error_counts).
+/// Errors skipped by one node, from [`Pipefitter::error_counts`](crate::Pipefitter::error_counts).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ErrorCount {
     /// The node's name.

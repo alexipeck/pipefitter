@@ -10,7 +10,7 @@
 //! cargo run --release --example keyed_groups
 //! ```
 
-use piper::{KeyStep, KeyedNode, NodeContext, PipelineGraphBuilder, Piper, PiperConfig, keyed_node};
+use pipefitter::{KeyStep, KeyedNode, NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig, keyed_node};
 use std::time::{Duration, Instant};
 
 const SENSORS: u64 = 500;
@@ -97,7 +97,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     builder.flow_scaling();
     let input = builder.input();
     let output = builder.add_node(input, keyed_node("summarise", Summarise).scalable_threads(1, 8));
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output))?;
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output))?;
 
     // Readings interleaved across all sensors, as they would arrive.
     let readings = (0..READINGS).flat_map(|round| {
@@ -109,7 +109,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let started = Instant::now();
-    let mut summaries = piper.run_all(readings)?;
+    let mut summaries = pipefitter.run_all(readings)?;
     summaries.sort_by_key(|summary| summary.sensor);
     println!(
         "{} sensors summarised from {} readings in {:.2} s",

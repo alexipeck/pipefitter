@@ -1,11 +1,11 @@
-//! Reading the CSV telemetry log back with `piper::telemetry_log`.
+//! Reading the CSV telemetry log back with `pipefitter::telemetry_log`.
 
-use piper::telemetry_log::TelemetryLog;
-use piper::{NodeContext, PiperConfig, TelemetryLogConfig, inline_node};
+use pipefitter::telemetry_log::TelemetryLog;
+use pipefitter::{NodeContext, PipefitterConfig, TelemetryLogConfig, inline_node};
 use std::time::{Duration, Instant};
 
-fn config() -> PiperConfig {
-    PiperConfig::default().sample_interval(Duration::from_millis(2))
+fn config() -> PipefitterConfig {
+    PipefitterConfig::default().sample_interval(Duration::from_millis(2))
 }
 
 fn spin(micros: u64) {
@@ -17,10 +17,10 @@ fn spin(micros: u64) {
 
 #[test]
 fn telemetry_log_reads_back_what_a_run_wrote() {
-    let path = std::env::temp_dir().join(format!("piper_log_read_{}.csv", std::process::id()));
+    let path = std::env::temp_dir().join(format!("pipefitter_log_read_{}.csv", std::process::id()));
     let _ = std::fs::remove_file(&path);
-    let mut builder = piper::PipelineGraphBuilder::<u64, String>::new();
-    let work = piper::IntoNodeSpec::into_node_spec(inline_node(
+    let mut builder = pipefitter::PipelineGraphBuilder::<u64, String>::new();
+    let work = pipefitter::IntoNodeSpec::into_node_spec(inline_node(
         "work",
         || -> Result<(), String> { Ok(()) },
         |_: &mut (), x: u64, ctx: &mut NodeContext<u64, String>| {
@@ -33,8 +33,8 @@ fn telemetry_log_reads_back_what_a_run_wrote() {
     let input = builder.input();
     let output = builder.add_node(input, work);
     let config = config().csv_telemetry(TelemetryLogConfig::new(&path).interval(Duration::from_millis(5)));
-    let piper = piper::Piper::start(config, builder.finish(output)).unwrap();
-    piper.run_all(0..1_000u64).unwrap();
+    let pipefitter = pipefitter::Pipefitter::start(config, builder.finish(output)).unwrap();
+    pipefitter.run_all(0..1_000u64).unwrap();
 
     let log = TelemetryLog::read(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
@@ -56,4 +56,11 @@ fn telemetry_log_reads_back_what_a_run_wrote() {
 fn telemetry_log_refuses_other_files() {
     let error = TelemetryLog::from_reader("a,b\n1,2\n".as_bytes()).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+}
+
+/// Logs written before the library was renamed from Piper stay readable.
+#[test]
+fn a_log_with_the_old_name_is_read() {
+    let log = "# piper-telemetry-log-v2\n# manifest {}\na,b\n1,2\n";
+    assert!(TelemetryLog::from_reader(log.as_bytes()).is_ok());
 }

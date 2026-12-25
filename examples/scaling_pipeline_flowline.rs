@@ -1,6 +1,6 @@
-use piper::{
-    BufferLease, FeederLinkConfig, Node, NodeContext, NodeExt, PipelineGraphBuilder, Piper,
-    PiperConfig, TelemetryLogConfig, anchor, node,
+use pipefitter::{
+    BufferLease, FlowlineLinkConfig, Node, NodeContext, NodeExt, PipelineGraphBuilder, Pipefitter,
+    PipefitterConfig, TelemetryLogConfig, anchor, node,
 };
 use std::io::{self, Write};
 use std::sync::{
@@ -146,7 +146,7 @@ fn compute_batch(input: &[u64], output: &mut Vec<u64>, rounds: usize) {
     }
 }
 
-fn build_graph() -> piper::PipelineGraph<Batch, BatchLease, ExampleError> {
+fn build_graph() -> pipefitter::PipelineGraph<Batch, BatchLease, ExampleError> {
     let mut builder = PipelineGraphBuilder::<Batch, ExampleError>::new();
     let input = builder.input();
     let fork = builder.link();
@@ -164,7 +164,7 @@ fn build_graph() -> piper::PipelineGraph<Batch, BatchLease, ExampleError> {
     builder.add_node_to(fork, compute, joined);
     builder.add_node_to(fork, fixed_compute, joined);
     let out = builder.add_node(joined, emit);
-    builder.feeder_link(fork, FeederLinkConfig::default());
+    builder.flowline_link(fork, FlowlineLinkConfig::default());
     builder.finish(out)
 }
 
@@ -179,14 +179,14 @@ fn output_drainers() -> usize {
     max_parallelism().div_ceil(4).max(2)
 }
 
-fn config() -> PiperConfig {
-    PiperConfig {
+fn config() -> PipefitterConfig {
+    PipefitterConfig {
         sample_interval: MANAGER_SAMPLE_INTERVAL,
         poll_interval: Duration::from_millis(5),
         global_worker_cap: None,
         csv_telemetry: Some(
             TelemetryLogConfig::new(format!(
-                "piper_scaling_pipeline_feeder_{}.piper.csv",
+                "pipefitter_scaling_pipeline_flowline_{}.pipefitter.csv",
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
@@ -197,11 +197,11 @@ fn config() -> PiperConfig {
     }
 }
 
-fn main() -> piper::Result<(), ExampleError> {
+fn main() -> pipefitter::Result<(), ExampleError> {
     let graph = build_graph();
-    let piper = Piper::start(config(), graph)?;
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+    let pipefitter = Pipefitter::start(config(), graph)?;
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     let received_batches = Arc::new(AtomicUsize::new(0));
     let output_drainers = spawn_output_drainers(receiver, Arc::clone(&received_batches));
 
@@ -249,10 +249,10 @@ fn main() -> piper::Result<(), ExampleError> {
     }
 
     let received = received_batches.load(Ordering::Relaxed);
-    piper.shutdown();
+    pipefitter.shutdown();
 
-    let telemetry = piper.get_telemetry();
-    piper.join()?;
+    let telemetry = pipefitter.get_telemetry();
+    pipefitter.join()?;
 
     let compute = COMPUTE_BATCHES.load(Ordering::Relaxed);
     let fixed = FIXED_BATCHES.load(Ordering::Relaxed);
@@ -266,7 +266,7 @@ fn main() -> piper::Result<(), ExampleError> {
 }
 
 fn spawn_output_drainers(
-    receiver: piper::PiperReceiver<BatchLease>,
+    receiver: pipefitter::PipefitterReceiver<BatchLease>,
     received_batches: Arc<AtomicUsize>,
 ) -> Vec<thread::JoinHandle<()>> {
     (0..output_drainers())
@@ -280,9 +280,9 @@ fn spawn_output_drainers(
                             drop(batch);
                             received_batches.fetch_add(1, Ordering::Relaxed);
                         }
-                        Err(piper::RecvOutputError::Timeout) => {}
-                        Err(piper::RecvOutputError::Closed) => break,
-                        Err(piper::RecvOutputError::TypeMismatch) => {
+                        Err(pipefitter::RecvOutputError::Timeout) => {}
+                        Err(pipefitter::RecvOutputError::Closed) => break,
+                        Err(pipefitter::RecvOutputError::TypeMismatch) => {
                             panic!("pipeline output type mismatch");
                         }
                     }

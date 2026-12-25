@@ -1,4 +1,4 @@
-//! A Piper device node on Vulkan compute, through the `ash` bindings.
+//! A Pipefitter device node on Vulkan compute, through the `ash` bindings.
 //!
 //! ```bash
 //! cargo run --release -- raw secs=5
@@ -41,7 +41,7 @@
 
 use ash::vk;
 use gpu_harness::{Backend, Out, Spec, Unit, pack};
-use piper::device::{Device, Emit, Units};
+use pipefitter::device::{Device, Emit, Units};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -71,7 +71,7 @@ fn failed(call: &'static str) -> impl Fn(vk::Result) -> String {
 /// that thread, also work while they run, but hung on the way out on
 /// NVIDIA's driver: `vkDestroyDevice` on one thread deadlocked inside the
 /// driver with another device thread that was exiting at that moment.
-/// Nothing in Piper ends a device thread that is stuck in its `drop`.
+/// Nothing in Pipefitter ends a device thread that is stuck in its `drop`.
 /// Destroying the device when no thread that used it is still exiting
 /// avoids that.
 struct Context {
@@ -247,7 +247,7 @@ impl Drop for Context {
     fn drop(&mut self) {
         let d = &self.device;
         // SAFETY: every device thread's pools, slots and buffers hold an `Arc`
-        // of this, so all of them have gone, and Piper drops a slot only when
+        // of this, so all of them have gone, and Pipefitter drops a slot only when
         // its work has finished (a slot that never finishes is leaked, and
         // this with it).
         unsafe {

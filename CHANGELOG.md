@@ -4,6 +4,12 @@ There are no tagged releases yet. Depend on a commit, and use this file to see w
 
 ## Unreleased
 
+Renamed: the library is now **Pipefitter** (it was Piper) and the queue crate behind feeder links is **Flowline** (it was Feeder). What is written below, and further down for earlier commits, uses the old names. To move a project over:
+- The crate `piper` is `pipefitter`, and `Piper` in every type name is `Pipefitter`: `Pipefitter`, `PipefitterConfig`, `PipefitterError` and so on. `piper-macros` is `pipefitter-macros`.
+- The feature `feeder` is `flowline`, `feeder_link` is `flowline_link`, and `FeederLinkConfig` is `FlowlineLinkConfig`.
+- Threads are named `pipe-worker-N`, `pipe-supervisor` and so on, which is also how `source_name()` shows them. Linux keeps 15 characters of a thread's name, so a longer prefix would hide the number.
+- Telemetry logs begin with `# pipefitter-telemetry-log-v2`. `TelemetryLog` and `tools/csv-viewer.html` read logs with the old first line as well.
+
 From a complete review of the library. Nearly every fix has a test that fails on the code before it, most of them in `tests/last_items.rs`, `tests/shared_budgets.rs`, `tests/endings.rs` and `tests/scaling_reach.rs`.
 
 Fixed, results that were lost while `join` returned `Ok`:

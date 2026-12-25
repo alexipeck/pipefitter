@@ -32,8 +32,8 @@
 //! totals and skipped lines equal the single-threaded reference
 //! ```
 
-use piper::{
-    ErrorCount, Node, NodeContext, OnError, PipelineGraphBuilder, PiperConfig, PiperWithState,
+use pipefitter::{
+    ErrorCount, Node, NodeContext, OnError, PipelineGraphBuilder, PipefitterConfig, PipefitterWithState,
     RecvOutputError, inline_node, node_with_state_merge,
 };
 use std::collections::HashMap;
@@ -43,7 +43,7 @@ const LINES: u64 = 150_000;
 const CUSTOMERS: u64 = 4_000;
 const REGIONS: [&str; 4] = ["north", "south", "east", "west"];
 const NODES: [&str; 3] = ["parse", "score", "totals"];
-/// Piper's default sample interval: how often its telemetry is refreshed.
+/// Pipefitter's default sample interval: how often its telemetry is refreshed.
 const TICK: Duration = Duration::from_millis(10);
 
 struct Order {
@@ -149,7 +149,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut builder = PipelineGraphBuilder::<String, String>::new();
     // Flow scaling sizes every node from its measured cost, so no node below
     // sets a thread count. Such a node starts with one worker and may grow to
-    // the pipeline's worker cap (`PiperConfig::global_worker_cap`, by default
+    // the pipeline's worker cap (`PipefitterConfig::global_worker_cap`, by default
     // 16 threads per core under flow scaling). What limits it in practice is
     // processor time: one core's worth per core, shared among the nodes.
     builder.flow_scaling();
@@ -173,7 +173,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         },
     );
-    // The closure folds one worker's map into another's. Piper calls it when
+    // The closure folds one worker's map into another's. Pipefitter calls it when
     // scaling retires a worker of this node, so that its map goes to a worker
     // that stays, and in `join_merged()` to make one map of those left. The
     // order of the merges changes from run to run. Integer sums do not depend
@@ -192,17 +192,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // node (the one that writes `output`) and of no other node. `State` must
     // be that node's `Node::State`. This is not checked at compile time: a
     // wrong type compiles and starts, and `join_merged()` then returns an
-    // error. `Piper::start` does not accept this kind of graph;
-    // `PiperWithState::start` does.
+    // error. `Pipefitter::start` does not accept this kind of graph;
+    // `PipefitterWithState::start` does.
     let graph = builder.finish_with_merged_state::<(), Totals>(output);
     // The sample interval is the default, written out because the loop below
-    // reads the telemetry at the rate Piper refreshes it.
-    let piper = PiperWithState::start(PiperConfig::default().sample_interval(TICK), graph)?;
+    // reads the telemetry at the rate Pipefitter refreshes it.
+    let pipefitter = PipefitterWithState::start(PipefitterConfig::default().sample_interval(TICK), graph)?;
 
     // `run_all` would do the feeding and draining, but it consumes the
-    // pipeline and exists only on `Piper`. A batch that wants the state, the
+    // pipeline and exists only on `Pipefitter`. A batch that wants the state, the
     // telemetry or the skip counts writes this loop instead.
-    let sender = piper.sender();
+    let sender = pipefitter.sender();
     let feeder = std::thread::spawn(move || {
         for line in lines {
             if sender.send(line).is_err() {
@@ -214,20 +214,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the pipeline has shut down and the last node's workers have finished.
     // `totals` emits nothing, so nothing arrives, and the pipeline would
     // finish without this read (`join_merged()` alone waits for it). The
-    // close is the "all done" signal that leaves `piper` usable for the skip
+    // close is the "all done" signal that leaves `pipefitter` usable for the skip
     // counts and the telemetry, which the join would consume. With no output,
     // each pass of this loop is one timeout: the 10 ms monitor tick.
-    let receiver = piper.receiver();
+    let receiver = pipefitter.receiver();
     let (mut peak, mut sum, mut samples) = ([0; 3], [0; 3], 0);
     let mut shut_down = false;
     while !matches!(receiver.recv_timeout(TICK), Err(RecvOutputError::Closed)) {
         if !shut_down && feeder.is_finished() {
             // Every line is queued: stop taking input and drain. Nodes can
             // still be given more workers while the queues drain.
-            piper.shutdown();
+            pipefitter.shutdown();
             shut_down = true;
         }
-        let snapshot = piper.get_telemetry();
+        let snapshot = pipefitter.get_telemetry();
         samples += 1;
         for (i, name) in NODES.iter().enumerate() {
             let workers = snapshot.node(name).map_or(0, |node| node.active_threads);
@@ -238,21 +238,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     feeder.join().expect("the feeder thread panicked");
 
     // Read after the output has closed, when `parse` has finished and its
-    // count is final, and before the join, which consumes `piper`.
-    let error_counts: Vec<ErrorCount> = piper.error_counts(); // one per node with a policy
+    // count is final, and before the join, which consumes `pipefitter`.
+    let error_counts: Vec<ErrorCount> = pipefitter.error_counts(); // one per node with a policy
     let skipped: u64 = error_counts.iter().map(|count| count.skipped).sum();
     // The snapshot is refreshed once per sample interval, so the one current
     // as the output closes can be a sample old. The one that shows no workers
     // left has every node's whole time split.
     let last = loop {
-        let snapshot = piper.get_telemetry();
+        let snapshot = pipefitter.get_telemetry();
         if snapshot.nodes.iter().all(|node| node.active_threads == 0) {
             break snapshot;
         }
         std::thread::sleep(Duration::from_millis(1));
     };
     // The first error if a node failed; otherwise the workers' maps as one.
-    let totals: Totals = piper.join_merged()?;
+    let totals: Totals = pipefitter.join_merged()?;
     let pipeline_s = started.elapsed().as_secs_f64();
 
     // The pipeline has ended: the top 20 is ordinary code on its result.

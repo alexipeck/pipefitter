@@ -1,6 +1,6 @@
 # Results: device nodes on an RTX 4080 SUPER
 
-2026-12-12. NVIDIA GeForce RTX 4080 SUPER (16 GiB, compute 8.9), driver 620.85, CUDA 13.5 NVRTC, 32-core host. Piper `next` with unit weights and run-time tuning. Default `TuneConfig` (500 ms windows, 32 completions, 5 % dead band), 3 slots (streams), inputs of 64 units, unless stated. Logs: `results/` on the machine that ran them (`campaign.sh`).
+2026-12-12. NVIDIA GeForce RTX 4080 SUPER (16 GiB, compute 8.9), driver 620.85, CUDA 13.5 NVRTC, 32-core host. Pipefitter `next` with unit weights and run-time tuning. Default `TuneConfig` (500 ms windows, 32 completions, 5 % dead band), 3 slots (streams), inputs of 64 units, unless stated. Logs: `results/` on the machine that ran them (`campaign.sh`).
 
 No run lost, duplicated or miscomputed a unit: every unit was checked exactly once, and a sample of results (millions of units in all) was recomputed on the host with no mismatch.
 
@@ -15,7 +15,7 @@ No run lost, duplicated or miscomputed a unit: every unit was checked exactly on
 | `stream` | Flat at 22 GB/s each way (PCIe), weights 1–64 KiB | (tie) | Seven probes, no move, one drift. 95 % (the rate fell from 22.7 to 19.2 GB/s late in the run, the same for every setting). |
 | `tiny` | Full best: 3.1M units/s at 64, 0.57M at 4 | 64 | Never probed: the loop, not the GPU, is the limit (GPU 22 % busy), so the busy gate holds. Correct, but blind. |
 | `march` | Full best: 6.5M at 4,096, 3.5M below | 4,096 | Never probed, as `tiny` (GPU 54 %). |
-| `burn` | 45 TFLOP/s FP32, 98–99 % busy, 258 W | (tie) | No move. Piper holds the GPU as fully as a raw loop. |
+| `burn` | 45 TFLOP/s FP32, 98–99 % busy, 258 W | (tie) | No move. Pipefitter holds the GPU as fully as a raw loop. |
 
 **Real window noise is far below what the simulation assumed.** Held windows on `cliff` stayed within 0.5 % (1,078k to 1,083k units/s), `compute` within 0.1 %, `stream` within about 2.5 %. The simulation used 2 to 5 %. So on a dedicated GPU the 5 % dead band, not noise, sets what the tuner can see: it will not move for a gain under 5 % a step.
 

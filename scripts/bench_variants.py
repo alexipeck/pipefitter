@@ -19,7 +19,7 @@ in so the cases match) instead of the working tree:
 Environment settings apply to the build and to every run of the variant.
 
 Each variant gets its own target directory (under $BENCH_WORK, default
-$TMPDIR/piper-bench), so builds never overwrite each other. The first
+$TMPDIR/pipefitter-bench), so builds never overwrite each other. The first
 variant is the baseline. It is also run twice per round as `A/A`, a second
 copy of the same binary: the spread between the baseline and its copy is the
 noise floor, and a difference smaller than it is not a difference.
@@ -40,7 +40,7 @@ import subprocess
 import sys
 
 ROOT = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
-WORK = os.environ.get("BENCH_WORK", os.path.join(os.environ.get("TMPDIR", "/tmp"), "piper-bench"))
+WORK = os.environ.get("BENCH_WORK", os.path.join(os.environ.get("TMPDIR", "/tmp"), "pipefitter-bench"))
 
 
 def parse_variant(spec):

@@ -1,4 +1,4 @@
-//! The channels Piper's links are built on: a thin wrapper over the channel
+//! The channels Pipefitter's links are built on: a thin wrapper over the channel
 //! backend chosen by cargo feature.
 //!
 //! The backend is `crossbeam-channel` with the feature `channel-crossbeam`

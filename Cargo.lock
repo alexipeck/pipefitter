@@ -56,9 +56,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
-name = "feeder"
+name = "flowline"
 version = "0.2.0"
-source = "git+https://github.com/alexipeck/feeder.git?rev=849f7ac#849f7ac47308af3187f91d45b0e46e459750a0f8"
+source = "git+https://github.com/alexipeck/feeder.git?rev=54038f9#54038f93dbd92d276c82fc4de488edb52fd14909"
 dependencies = [
  "crossbeam-channel",
  "crossbeam-utils",
@@ -153,16 +153,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "piper"
+name = "pipefitter"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
- "feeder",
+ "flowline",
  "kanal",
  "libc",
  "parking_lot",
- "piper-macros",
+ "pipefitter-macros",
  "rand",
  "serde",
  "serde_json",
@@ -170,7 +170,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "piper-macros"
+name = "pipefitter-macros"
 version = "0.1.0"
 dependencies = [
  "proc-macro2",

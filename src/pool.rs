@@ -150,7 +150,7 @@ impl<T: Send + 'static> Clone for Pool<T> {
 }
 
 /// A [`Pool`]'s counters at one moment, from [`Pool::snapshot`] or
-/// [`PiperSnapshot::pools`](crate::PiperSnapshot::pools).
+/// [`PipefitterSnapshot::pools`](crate::PipefitterSnapshot::pools).
 #[derive(Clone, Debug)]
 pub struct PoolSnapshot {
     /// The pool's name.

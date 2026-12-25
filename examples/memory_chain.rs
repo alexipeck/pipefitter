@@ -25,7 +25,7 @@
 //!
 //! Every run is compared with a single-threaded reference. `links` and
 //! `charge-first` also check that the live heap, counted by
-//! `piper::testing::CountingAllocator`, stayed within the budgets plus one
+//! `pipefitter::testing::CountingAllocator`, stayed within the budgets plus one
 //! item. A failed check exits with status 1. `links` prints about this:
 //!
 //! ```text
@@ -35,9 +35,9 @@
 //!   node filter: 7.4 workers (mean), 0.22 s blocked on budgets   (one per node)
 //! ```
 
-use piper::testing::{CountingAllocator, HeapWatch};
-use piper::{Budget, Charge, NodeContext, PipelineGraphBuilder, Piper, PiperConfig};
-use piper::{RecvOutputError, inline_node};
+use pipefitter::testing::{CountingAllocator, HeapWatch};
+use pipefitter::{Budget, Charge, NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig};
+use pipefitter::{RecvOutputError, inline_node};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -119,7 +119,7 @@ fn new_buffer(budget: &Option<Budget>) -> Result<(Vec<u8>, Option<Charge>), Stri
 
 /// Builds the graph for `layout` and starts it. `sizes` are the capacities of
 /// the budgets for the decoded and the filtered link.
-fn start(layout: Layout, sizes: [u64; 2]) -> piper::Result<(Piper<u64, Summary>, Vec<Budget>)> {
+fn start(layout: Layout, sizes: [u64; 2]) -> pipefitter::Result<(Pipefitter<u64, Summary>, Vec<Budget>)> {
     let mut builder = PipelineGraphBuilder::<u64, String>::new();
     // Flow scaling starts each node with one worker and adds workers from
     // measured rates, but not one that could not get memory anyway. Starting
@@ -203,13 +203,13 @@ fn start(layout: Layout, sizes: [u64; 2]) -> piper::Result<(Piper<u64, Summary>,
             // A charge larger than a whole budget is let in when the budget
             // is empty, so a budget smaller than one item neither stops the
             // run nor bounds memory. With the item size declared,
-            // `Piper::start` refuses such a budget instead.
+            // `Pipefitter::start` refuses such a budget instead.
             builder.max_item_bytes(link, ITEM as u64);
         }
     }
     // Sampled often, because the whole run takes well under a second.
-    let config = PiperConfig::default().sample_interval(SAMPLE);
-    Ok((Piper::start(config, builder.finish(output))?, budgets))
+    let config = PipefitterConfig::default().sample_interval(SAMPLE);
+    Ok((Pipefitter::start(config, builder.finish(output))?, budgets))
 }
 
 fn run(mode: &str, layout: Layout) -> Result<bool, Box<dyn std::error::Error>> {
@@ -217,13 +217,13 @@ fn run(mode: &str, layout: Layout) -> Result<bool, Box<dyn std::error::Error>> {
     let expected = reference();
     let watch = HeapWatch::start();
     let started = Instant::now();
-    let (piper, budgets) = start(layout, BUDGETS)?;
+    let (pipefitter, budgets) = start(layout, BUDGETS)?;
 
     // `run_all` consumes the pipeline, so reading telemetry during the run
     // needs this loop: a feeder thread, a drain loop, `shutdown`, `join`.
-    let sender = piper.sender();
+    let sender = pipefitter.sender();
     let feeder = std::thread::spawn(move || (0..ITEMS).all(|id| sender.send(id).is_ok()));
-    let receiver = piper.receiver();
+    let receiver = pipefitter.receiver();
     let mut results: Vec<Summary> = Vec::with_capacity(ITEMS as usize);
     let (mut nodes, mut workers, mut samples) = (Vec::new(), [0usize; 3], 0u32);
     while results.len() < ITEMS as usize {
@@ -235,7 +235,7 @@ fn run(mode: &str, layout: Layout) -> Result<bool, Box<dyn std::error::Error>> {
         }
         // The snapshot is refreshed once per sample interval.
         if started.elapsed() >= SAMPLE * samples {
-            nodes = piper.get_telemetry().nodes;
+            nodes = pipefitter.get_telemetry().nodes;
             for (sum, node) in workers.iter_mut().zip(&nodes) {
                 *sum += node.active_threads;
             }
@@ -245,8 +245,8 @@ fn run(mode: &str, layout: Layout) -> Result<bool, Box<dyn std::error::Error>> {
     let secs = started.elapsed().as_secs_f64();
     feeder.join().expect("the feeder does not panic");
     // `shutdown` lets queued work finish; `join` returns a node's error.
-    piper.shutdown();
-    piper.join()?;
+    pipefitter.shutdown();
+    pipefitter.join()?;
     let heap = watch.finish();
 
     results.sort_unstable();

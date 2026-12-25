@@ -2,7 +2,7 @@
 //! after a shutdown, an abort or a mistake in the graph, nothing panics at an
 //! extreme setting, and the error returned is the one that stopped the run.
 
-use piper::*;
+use pipefitter::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -35,7 +35,7 @@ fn pass(name: &str) -> NodeSpec<u64, u64, String> {
 }
 
 fn log_path(name: &str) -> std::path::PathBuf {
-    let path = std::env::temp_dir().join(format!("piper-{name}-{}.csv", std::process::id()));
+    let path = std::env::temp_dir().join(format!("pipefitter-{name}-{}.csv", std::process::id()));
     let _ = std::fs::remove_file(&path);
     path
 }
@@ -45,8 +45,8 @@ fn an_external_node_on_the_input_sees_an_abort() {
     let mut builder = PipelineGraphBuilder::<u64, String>::new();
     let input = builder.input();
     let (output, token) = builder.add_external_node::<u64, u64>(input, "ext");
-    let mut piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    let node = piper.take_external_node(token);
+    let mut pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    let node = pipefitter.take_external_node(token);
     let waiting = node.clone();
     let (echoed, seen) = mpsc::channel();
     let ends = [
@@ -67,15 +67,15 @@ fn an_external_node_on_the_input_sees_an_abort() {
         }),
     ];
     // A sender kept alive is what keeps the input link open.
-    let sender = piper.sender();
+    let sender = pipefitter.sender();
     while seen.try_recv().is_err() {
         sender.send(1).unwrap();
         thread::sleep(Duration::from_millis(1));
     }
-    piper.abort();
+    pipefitter.abort();
     let joined = within(move || {
         let closed = ends.map(|end| end.join().unwrap());
-        (closed, piper.join().is_ok())
+        (closed, pipefitter.join().is_ok())
     });
     assert_eq!(joined, Some(([true, true], true)));
 }
@@ -87,11 +87,11 @@ fn run_all_refuses_an_external_node_without_a_loop() {
         let input = builder.input();
         let output = builder.add_node(input, pass("cpu"));
         let _token = builder.add_external_node_to::<u64, u64>(input, "gpu", output);
-        let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-        piper.run_all(0..10u64)
+        let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+        pipefitter.run_all(0..10u64)
     });
     let result = result.expect("run_all did not return");
-    assert!(matches!(result, Err(PiperError::InvalidGraph { .. })), "{result:?}");
+    assert!(matches!(result, Err(PipefitterError::InvalidGraph { .. })), "{result:?}");
 }
 
 #[test]
@@ -117,8 +117,8 @@ fn a_limited_link_that_nothing_reads_is_refused() {
         let output = builder.add_node(input, pass("read"));
         let unread = builder.add_node(input, pass("unread"));
         limit(&mut builder, unread);
-        match Piper::start(PiperConfig::default(), builder.finish(output)) {
-            Err(PiperError::InvalidGraph { message }) => {
+        match Pipefitter::start(PipefitterConfig::default(), builder.finish(output)) {
+            Err(PipefitterError::InvalidGraph { message }) => {
                 assert!(message.contains("`unread`") && message.contains(name), "{message}")
             }
             Err(error) => panic!("{name}: {error}"),
@@ -135,9 +135,9 @@ fn an_unlimited_link_that_nothing_reads_is_allowed() {
     let input = builder.input();
     let output = builder.add_node(input, pass("read"));
     let _unread = builder.add_node(input, pass("unread"));
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    piper.shutdown();
-    piper.join().unwrap();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
 }
 
 #[test]
@@ -148,10 +148,10 @@ fn telemetry_can_be_logged_for_a_graph_with_an_unused_link() {
     let _unused = builder.link::<u64>();
     let output = builder.add_node(input, pass("a"));
     let _unread = builder.add_node(input, pass("b"));
-    let config = PiperConfig::default().csv_telemetry(TelemetryLogConfig::new(&path));
-    let piper = Piper::start(config, builder.finish(output)).unwrap();
-    piper.shutdown();
-    piper.join().unwrap();
+    let config = PipefitterConfig::default().csv_telemetry(TelemetryLogConfig::new(&path));
+    let pipefitter = Pipefitter::start(config, builder.finish(output)).unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
     let log = std::fs::read_to_string(&path).unwrap();
     let _ = std::fs::remove_file(&path);
     assert!(log.contains("input -> "), "{log}");
@@ -163,10 +163,10 @@ fn join_does_not_wait_out_the_log_interval() {
     let mut builder = PipelineGraphBuilder::<u64, String>::new();
     let input = builder.input();
     let output = builder.add_node(input, pass("a"));
-    let config = PiperConfig::default()
+    let config = PipefitterConfig::default()
         .csv_telemetry(TelemetryLogConfig::new(&path).interval(Duration::from_secs(3600)));
-    let piper = Piper::start(config, builder.finish(output)).unwrap();
-    let joined = within(move || piper.join().map_err(|error| error.to_string()));
+    let pipefitter = Pipefitter::start(config, builder.finish(output)).unwrap();
+    let joined = within(move || pipefitter.join().map_err(|error| error.to_string()));
     let log = std::fs::read_to_string(&path).unwrap();
     let _ = std::fs::remove_file(&path);
     joined.expect("join waited for the interval").unwrap();
@@ -227,11 +227,11 @@ fn join_returns_the_failure_that_stopped_the_run() {
         };
         let middle = builder.add_node(input, first);
         let output = builder.add_node(middle, second);
-        let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-        let sender = piper.sender();
+        let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+        let sender = pipefitter.sender();
         sender.send(1).unwrap();
         sender.send(2).unwrap();
-        let error = piper.join().unwrap_err();
+        let error = pipefitter.join().unwrap_err();
         drop(held);
         assert_eq!(error.into_user_error().unwrap(), "root");
     }
@@ -251,15 +251,15 @@ fn a_huge_in_flight_limit_or_epoch_window_is_no_limit() {
     builder.epoch_window(usize::MAX);
     let input = builder.input();
     let output = builder.add_node(input, pass("a"));
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
     sender.send(7).unwrap();
     sender.close_epoch(0).unwrap();
-    let mut receiver = piper.epoch_receiver();
+    let mut receiver = pipefitter.epoch_receiver();
     assert!(matches!(receiver.recv(), Ok(EpochEvent::Item { value: 7, .. })));
     drop(sender);
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
 }
 
 /// A run without an in-flight limit whose outputs are dropped goes on as a
@@ -322,9 +322,9 @@ fn a_generic_node_is_named_after_its_type() {
     let one = builder.add_node(input, Generic::<Vec<u8>>(Default::default()));
     let two = builder.add_node(one, Generic::<(String, [Option<u8>; 2])>(Default::default()));
     let output = builder.add_node(two, Generic::<u8>(Default::default()));
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    let names: Vec<String> = piper.get_telemetry().nodes.iter().map(|node| node.name.clone()).collect();
-    piper.join().unwrap();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    let names: Vec<String> = pipefitter.get_telemetry().nodes.iter().map(|node| node.name.clone()).collect();
+    pipefitter.join().unwrap();
     assert_eq!(names, ["Generic<Vec<u8>>", "Generic<(String, [Option<u8>; 2])>", "Generic<u8>"]);
 }
 
@@ -374,16 +374,16 @@ fn epoch_totals_pass_through_nodes_that_multiply() {
     let doubled = builder.add_node(totals, twice("twice"));
     let totals = builder.add_node(doubled, ordered_node("again", Total));
     let output = builder.add_node(totals, twice("twice more"));
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
     for epoch in 0..3 {
         sender.send(1).unwrap();
         sender.send(2).unwrap();
         sender.close_epoch(epoch).unwrap();
     }
     drop(sender);
-    let mut receiver = piper.epoch_receiver();
-    piper.shutdown();
+    let mut receiver = pipefitter.epoch_receiver();
+    pipefitter.shutdown();
     let mut epochs = vec![Vec::new()];
     while let Ok(event) = receiver.recv() {
         match event {
@@ -392,7 +392,7 @@ fn epoch_totals_pass_through_nodes_that_multiply() {
             EpochEvent::Untagged(value) => panic!("untagged {value}"),
         }
     }
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
     // 1, 2 and their total 1003, each twice; the total of those is 2012.
     let each = vec![1, 1, 1, 1, 2, 2, 2, 2, 1003, 1003, 1003, 1003, 3012, 3012];
     assert_eq!(epochs, [each.clone(), each.clone(), each, Vec::new()]);
@@ -420,17 +420,17 @@ mod errors {
         .into_node_spec()
         .on_error(OnError::Report);
         let output = builder.add_node(input, node);
-        let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-        let errors = piper.errors().unwrap();
+        let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+        let errors = pipefitter.errors().unwrap();
         for x in 0..20 {
-            piper.sender().send(x).unwrap();
+            pipefitter.sender().send(x).unwrap();
         }
-        piper.shutdown();
+        pipefitter.shutdown();
         // The pipeline's handle is still held: the end is that of the run.
         let read = within(move || std::iter::from_fn(|| errors.recv()).count());
         assert_eq!(read, Some(10), "reports read before the receiver ended");
-        assert_eq!(piper.error_counts()[0].skipped, 10);
-        piper.join().unwrap();
+        assert_eq!(pipefitter.error_counts()[0].skipped, 10);
+        pipefitter.join().unwrap();
     }
 
     struct Keys(Arc<AtomicUsize>);
@@ -467,37 +467,37 @@ mod errors {
         let input = builder.input();
         let node = keyed_node("keys", Keys(Arc::clone(&ended))).fixed_threads(1).on_error(OnError::Skip);
         let output = builder.add_node(input, node);
-        let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
+        let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
         for x in 0..4 {
-            piper.sender().send(x).unwrap();
+            pipefitter.sender().send(x).unwrap();
         }
-        piper.shutdown();
-        let receiver = piper.receiver();
+        pipefitter.shutdown();
+        let receiver = pipefitter.receiver();
         let mut outputs: Vec<u64> = std::iter::from_fn(|| receiver.recv().ok()).collect();
         outputs.sort_unstable();
-        let counts = piper.error_counts();
-        piper.join().unwrap();
+        let counts = pipefitter.error_counts();
+        pipefitter.join().unwrap();
         assert_eq!((ended.load(Ordering::SeqCst), outputs), (4, vec![0, 2, 3]));
         assert_eq!(counts[0].skipped, 1);
     }
 }
 
-#[cfg(feature = "feeder")]
+#[cfg(feature = "flowline")]
 #[test]
-fn an_external_handle_can_be_cloned_after_its_feeder_link_ended() {
+fn an_external_handle_can_be_cloned_after_its_flowline_link_ended() {
     let mut builder = PipelineGraphBuilder::<u64, String>::new();
     let input = builder.input();
     let middle = builder.add_node(input, pass("a").fixed_threads(1));
-    builder.feeder_link(middle, FeederLinkConfig::default());
+    builder.flowline_link(middle, FlowlineLinkConfig::default());
     let (output, token) = builder.add_external_node::<u64, u64>(middle, "ext");
-    let mut piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    let node = piper.take_external_node(token);
-    piper.abort();
+    let mut pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    let node = pipefitter.take_external_node(token);
+    pipefitter.abort();
     // The link has ended once `recv` says so.
     let clone = within(move || {
         while node.recv().is_ok() {}
         node.clone().recv()
     });
     assert!(matches!(clone, Some(Err(RecvOutputError::Closed))), "{clone:?}");
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
 }

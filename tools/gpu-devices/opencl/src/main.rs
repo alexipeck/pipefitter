@@ -1,4 +1,4 @@
-//! A Piper device node for OpenCL.
+//! A Pipefitter device node for OpenCL.
 //!
 //! ```bash
 //! cargo run --release -- raw secs=5
@@ -48,7 +48,7 @@ use opencl3::program::Program;
 use opencl3::types::{
     CL_BLOCKING, CL_NON_BLOCKING, cl_device_id, cl_event, cl_int, cl_mem, cl_uint,
 };
-use piper::device::{Device, Emit, Units};
+use pipefitter::device::{Device, Emit, Units};
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, Condvar, Mutex};
@@ -170,7 +170,7 @@ struct Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        // Piper drops a slot only after `wait` said it had finished (one
+        // Pipefitter drops a slot only after `wait` said it had finished (one
         // that never finishes is leaked), so nothing uses the memory now.
         self.host_in.unmap(&self.queue);
         self.host_out.unmap(&self.queue);

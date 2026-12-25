@@ -3,15 +3,15 @@ name = "gpu-wgpu"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "A Piper device node on wgpu (WebGPU) compute, run by the gpu-harness crate"
+description = "A Pipefitter device node on wgpu (WebGPU) compute, run by the gpu-harness crate"
 
-# Not part of Piper's build: Piper has no GPU dependency (see the workspace
+# Not part of Pipefitter's build: Pipefitter has no GPU dependency (see the workspace
 # `exclude` in the repository's Cargo.toml). Named gpu-wgpu so that the
 # package does not clash with the `wgpu` dependency.
 
 [dependencies]
 gpu-harness = { path = "../harness" }
-piper = { path = "../../..", features = ["device"] }
+pipefitter = { path = "../../..", features = ["device"] }
 # Exact: wgpu renames and re-shapes calls between major versions (the forms
 # of `Device::poll`, what the mapping calls return). main.rs was written
 # against this one. Its default features bring the Metal, Vulkan, Direct3D 12

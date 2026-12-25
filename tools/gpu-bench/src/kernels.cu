@@ -1,4 +1,4 @@
-// Synthetic jobs for Piper device nodes. Every kernel takes the batch's
+// Synthetic jobs for Pipefitter device nodes. Every kernel takes the batch's
 // units (u64: id in the low 40 bits, a weight above) and writes one u32 per
 // unit that the host can recompute, so results are checked, not trusted.
 // Integer arithmetic throughout, except `burn` and `march`, which are built

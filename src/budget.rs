@@ -64,7 +64,7 @@ impl Drop for PipelineGuard {
     }
 }
 
-/// `enter_pipeline` for a thread Piper does not run: one that receives from
+/// `enter_pipeline` for a thread Pipefitter does not run: one that receives from
 /// an external node works for that node's pipeline from then on.
 #[inline]
 pub(crate) fn adopt_pipeline(abort: &Arc<AtomicBool>) {
@@ -78,7 +78,7 @@ pub(crate) fn adopt_pipeline(abort: &Arc<AtomicBool>) {
 
 /// Whether a wait of the current thread must give up because its pipeline
 /// aborted. `attached` are the flags of the pipelines that were told about
-/// the resource. A thread that works for no pipeline Piper knows of cannot
+/// the resource. A thread that works for no pipeline Pipefitter knows of cannot
 /// say whose abort concerns it, so it gives up once every pipeline that is
 /// still there has aborted.
 pub(crate) fn pipeline_aborted(attached: &[Weak<AtomicBool>]) -> bool {
@@ -779,7 +779,7 @@ impl Budget {
             return;
         }
         let node = Arc::downgrade(&self.node);
-        let name = format!("piper-budget-{}", self.node.name);
+        let name = format!("pipe-budget-{}", self.node.name);
         let _ = std::thread::Builder::new().name(name).spawn(move || {
             loop {
                 let Some(node) = node.upgrade() else { return };
@@ -1143,7 +1143,7 @@ impl Budget {
 }
 
 /// A [`Budget`]'s counters at one moment, from [`Budget::snapshot`] or
-/// [`PiperSnapshot::budgets`](crate::PiperSnapshot::budgets). Amounts are in
+/// [`PipefitterSnapshot::budgets`](crate::PipefitterSnapshot::budgets). Amounts are in
 /// the budget's unit (bytes, for memory).
 #[derive(Clone, Debug)]
 pub struct BudgetSnapshot {

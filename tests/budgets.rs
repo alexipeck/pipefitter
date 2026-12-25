@@ -3,9 +3,9 @@
 
 mod support;
 
-use piper::{
-    Budget, Charge, IntoNodeSpec, NodeContext, NodeSpec, PipelineGraphBuilder, Piper, PiperConfig,
-    PiperError, Pool, PoolLease, PoolLimits, TelemetryLogConfig, forward_input_charge, inline_node,
+use pipefitter::{
+    Budget, Charge, IntoNodeSpec, NodeContext, NodeSpec, PipelineGraphBuilder, Pipefitter, PipefitterConfig,
+    PipefitterError, Pool, PoolLease, PoolLimits, TelemetryLogConfig, forward_input_charge, inline_node,
     take_input_charge,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-fn config() -> PiperConfig {
-    PiperConfig {
+fn config() -> PipefitterConfig {
+    PipefitterConfig {
         sample_interval: Duration::from_millis(2),
         poll_interval: Duration::from_millis(1),
         global_worker_cap: None,
@@ -73,8 +73,8 @@ fn link_bytes_equal_the_weights_of_queued_items() {
         .fixed_threads(1)
     };
     let output = builder.add_node(input, hold);
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let sender = piper.sender();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let sender = pipefitter.sender();
     let sizes = [10usize, 200, 3000, 45, 70_000];
     for size in sizes {
         sender.send(Vec::with_capacity(size)).unwrap();
@@ -83,25 +83,25 @@ fn link_bytes_equal_the_weights_of_queued_items() {
     wait_until("the first item to be taken", || taken.load(Ordering::SeqCst) == 1);
     let queued: u64 = sizes[1..].iter().map(|size| *size as u64).sum();
     wait_until("the snapshot to show the queue", || {
-        let link = &piper.get_telemetry().links[0];
+        let link = &pipefitter.get_telemetry().links[0];
         link.len == 4 && link.bytes == queued
     });
     release.store(true, Ordering::Release);
-    let receiver = piper.receiver();
+    let receiver = pipefitter.receiver();
     for size in sizes {
         assert_eq!(receiver.recv().unwrap(), size);
     }
-    wait_until("the link to empty", || piper.get_telemetry().links[0].bytes == 0);
+    wait_until("the link to empty", || pipefitter.get_telemetry().links[0].bytes == 0);
     // The peak includes the first item only if the worker had not taken it
     // yet when the last one arrived; both orders are correct.
-    let peak = piper.get_telemetry().links[0].peak_bytes;
+    let peak = pipefitter.get_telemetry().links[0].peak_bytes;
     let all: u64 = sizes.iter().map(|size| *size as u64).sum();
     assert!(
         peak == all || peak == queued,
         "peak {peak}: expected all items ({all}) or all but the first ({queued})"
     );
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
 }
 
 /// A byte-bounded link holds senders back, and an item heavier than
@@ -129,9 +129,9 @@ fn byte_bounded_link_stays_within_its_bound() {
         mid,
         pass::<u64>("take", Duration::from_micros(200)).fixed_threads(1),
     );
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     let feeder = {
         let sizes = sizes.clone();
         thread::spawn(move || {
@@ -146,14 +146,14 @@ fn byte_bounded_link_stays_within_its_bound() {
     }
     feeder.join().unwrap();
     assert_eq!(total, sizes.iter().sum::<u64>());
-    let snapshot = piper.get_telemetry();
+    let snapshot = pipefitter.get_telemetry();
     let link = &snapshot.links[1];
     assert!(link.peak_bytes <= BOUND.max(LARGEST), "peak {}", link.peak_bytes);
     assert!(link.peak_bytes > BOUND / 2);
     // The producer was held up by the link, and it shows as such.
     assert!(snapshot.nodes[0].time.blocked_on_output > Duration::from_millis(5));
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
 }
 
 /// A charge to a nested budget shows in both budgets, the
@@ -171,16 +171,16 @@ fn nested_budget_is_charged_in_both_and_blocks_at_the_tighter() {
         mid,
         pass::<u64>("slow", Duration::from_millis(3)).fixed_threads(1),
     );
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     for item in 0..60 {
         sender.send(item).unwrap();
     }
     let mut peak_both = (0u64, 0u64);
     for _ in 0..60 {
         receiver.recv().unwrap();
-        let snapshot = piper.get_telemetry();
+        let snapshot = pipefitter.get_telemetry();
         let total_now = snapshot.budgets.iter().find(|b| b.name == "total").unwrap();
         let frames_now = snapshot.budgets.iter().find(|b| b.name == "frames").unwrap();
         assert_eq!(frames_now.parent.as_deref(), Some("total"));
@@ -188,8 +188,8 @@ fn nested_budget_is_charged_in_both_and_blocks_at_the_tighter() {
     }
     wait_until("the charges to be released", || total.charged() == 0);
     // The snapshot is refreshed every sample interval.
-    wait_until("the snapshot to catch up", || piper.get_telemetry().charged_bytes == 0);
-    let snapshot = piper.get_telemetry();
+    wait_until("the snapshot to catch up", || pipefitter.get_telemetry().charged_bytes == 0);
+    let snapshot = pipefitter.get_telemetry();
     // The outer budget is the smaller one: neither ever held more.
     assert_eq!(total.peak(), 3_000);
     assert_eq!(frames.peak(), 3_000);
@@ -205,8 +205,8 @@ fn nested_budget_is_charged_in_both_and_blocks_at_the_tighter() {
     assert!(snapshot.charged_bytes == 0);
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     assert!(snapshot.process_rss_bytes.is_some_and(|rss| rss > 1 << 20));
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
 }
 
 /// A node that keeps an item takes over its charge; one that re-emits it
@@ -252,9 +252,9 @@ fn kept_and_forwarded_items_keep_one_charge() {
         .fixed_threads(1)
     };
     let output = builder.add_node(mid, keep);
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     let feeder = thread::spawn(move || {
         for item in 0..8 {
             sender.send(item).unwrap();
@@ -270,8 +270,8 @@ fn kept_and_forwarded_items_keep_one_charge() {
     assert_eq!(kept.lock().unwrap()[0].amount(), 100);
     kept.lock().unwrap().clear();
     assert_eq!(budget.charged(), 0);
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
 }
 
 /// A pool capped at three frames never has more out,
@@ -325,9 +325,9 @@ fn bounded_pool_caps_frames_in_flight() {
         .fixed_threads(1)
     };
     let output = builder.add_node(frames, sample);
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     for item in 0..100 {
         sender.send(item).unwrap();
     }
@@ -335,15 +335,15 @@ fn bounded_pool_caps_frames_in_flight() {
         receiver.recv().unwrap();
     }
     assert!(peak.load(Ordering::SeqCst) <= 3);
-    let snapshot = piper.get_telemetry();
+    let snapshot = pipefitter.get_telemetry();
     assert_eq!(snapshot.pools[0].name, "frames");
     assert_eq!(snapshot.pools[0].peak_buffers, 3);
     assert_eq!(snapshot.pools[0].max_buffers, Some(3));
     let decode_time = &snapshot.nodes[0].time;
     assert!(decode_time.blocked_on_pool > Duration::from_millis(20));
     assert_eq!(decode_time.pools[0].0, "frames");
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
 }
 
 /// A pipeline whose node cannot hold one item's worth of a budget
@@ -358,8 +358,8 @@ fn start_is_refused_when_one_item_cannot_fit() {
         input,
         pass::<u64>("reduce", Duration::ZERO).requires(&buffers, 2_000),
     );
-    match Piper::start(config(), builder.finish(output)) {
-        Err(PiperError::InvalidGraph { message }) => {
+    match Pipefitter::start(config(), builder.finish(output)) {
+        Err(PipefitterError::InvalidGraph { message }) => {
             assert!(message.contains("reduce") && message.contains("buffers"), "{message}");
         }
         other => panic!("expected a refusal, got {:?}", other.err()),
@@ -373,8 +373,8 @@ fn start_is_refused_when_one_item_cannot_fit() {
     builder.charge_link(mid, &frames);
     builder.max_item_bytes(mid, 4_000);
     let output = builder.add_node(mid, pass::<u64>("sample", Duration::ZERO));
-    match Piper::start(config(), builder.finish(output)) {
-        Err(PiperError::InvalidGraph { message }) => {
+    match Pipefitter::start(config(), builder.finish(output)) {
+        Err(PipefitterError::InvalidGraph { message }) => {
             assert!(message.contains("decode") && message.contains("frames"), "{message}");
         }
         other => panic!("expected a refusal, got {:?}", other.err()),
@@ -386,8 +386,8 @@ fn start_is_refused_when_one_item_cannot_fit() {
     builder.byte_bounded_link(input, 100);
     let output = builder.add_node(input, pass::<u64>("node", Duration::ZERO));
     assert!(matches!(
-        Piper::start(config(), builder.finish(output)),
-        Err(PiperError::InvalidGraph { .. })
+        Pipefitter::start(config(), builder.finish(output)),
+        Err(PipefitterError::InvalidGraph { .. })
     ));
 }
 
@@ -436,12 +436,12 @@ fn budget_deadlock_is_reported_with_holders_and_waiters() {
         .fixed_threads(1)
     };
     let output = builder.add_node(mid, b);
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
-    piper.sender().send(1).unwrap();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
+    pipefitter.sender().send(1).unwrap();
     let started = Instant::now();
-    let error = piper.join().expect_err("the deadlock is reported");
+    let error = pipefitter.join().expect_err("the deadlock is reported");
     assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
-    let PiperError::BudgetDeadlock { report } = error else {
+    let PipefitterError::BudgetDeadlock { report } = error else {
         panic!("expected a budget deadlock, got {error:?}");
     };
     for expected in [
@@ -484,15 +484,15 @@ fn long_item_holding_a_budget_is_not_a_deadlock() {
         .fixed_threads(3)
     };
     let output = builder.add_node(input, work);
-    let piper = Piper::start(config(), builder.finish(output)).unwrap();
+    let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
     for item in 0..3 {
-        piper.sender().send(item).unwrap();
+        pipefitter.sender().send(item).unwrap();
     }
     for _ in 0..3 {
-        piper.receiver().recv().unwrap();
+        pipefitter.receiver().recv().unwrap();
     }
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
 }
 
 /// Benchmark criterion 6: abort with 100 workers blocked on a budget returns
@@ -522,8 +522,8 @@ fn abort_with_a_hundred_workers_blocked_returns_quickly() {
             .fixed_threads(100)
         };
         let output = builder.add_node(input, work);
-        let piper = Piper::start(
-            PiperConfig {
+        let pipefitter = Pipefitter::start(
+            PipefitterConfig {
                 global_worker_cap: Some(128),
                 ..config()
             },
@@ -531,12 +531,12 @@ fn abort_with_a_hundred_workers_blocked_returns_quickly() {
         )
         .unwrap();
         for item in 0..100 {
-            piper.sender().send(item).unwrap();
+            pipefitter.sender().send(item).unwrap();
         }
         wait_until("all hundred workers to block", || budget.snapshot().waiters == 100);
         let started = Instant::now();
-        piper.abort();
-        piper.join().expect("an abort that was asked for is not a failure");
+        pipefitter.abort();
+        pipefitter.join().expect("an abort that was asked for is not a failure");
         let elapsed = started.elapsed();
         drop(held);
         assert_eq!(budget.charged(), 0);
@@ -570,23 +570,23 @@ fn scalers_do_not_grow_a_memory_bound_node() {
         )
         .into_node_spec()
         .scalable_threads(1, 12);
-        let mid = builder.add_node(input, piper::anchor(decode));
+        let mid = builder.add_node(input, pipefitter::anchor(decode));
         builder.weigh_link(mid, |_: &u64| 1_000);
         builder.charge_link(mid, &frames);
         let output = builder.add_node(
             mid,
             pass::<u64>("sample", Duration::from_millis(2)).fixed_threads(1),
         );
-        let piper = Piper::start(
-            PiperConfig {
+        let pipefitter = Pipefitter::start(
+            PipefitterConfig {
                 global_worker_cap: Some(16),
                 ..config()
             },
             builder.finish(output),
         )
         .unwrap();
-        let sender = piper.sender();
-        let receiver = piper.receiver();
+        let sender = pipefitter.sender();
+        let receiver = pipefitter.receiver();
         const ITEMS: u64 = 600;
         for item in 0..ITEMS {
             sender.send(item).unwrap();
@@ -595,17 +595,17 @@ fn scalers_do_not_grow_a_memory_bound_node() {
         let mut seen_bound = false;
         for _ in 0..ITEMS {
             receiver.recv().unwrap();
-            let snapshot = piper.get_telemetry();
+            let snapshot = pipefitter.get_telemetry();
             peak_threads = peak_threads.max(snapshot.nodes[0].active_threads);
-            seen_bound |= snapshot.nodes[0].scaling_state == piper::NodeScalingState::MemoryBound;
+            seen_bound |= snapshot.nodes[0].scaling_state == pipefitter::NodeScalingState::MemoryBound;
         }
         assert!(frames.peak() <= 4_000);
         assert!(seen_bound, "flow={flow}: decode was never reported memory-bound");
         // 600 items queued at 300 us each would otherwise call for every
         // worker the node may have.
         assert!(peak_threads <= 4, "flow={flow}: decode grew to {peak_threads}");
-        piper.shutdown();
-        piper.join().unwrap();
+        pipefitter.shutdown();
+        pipefitter.join().unwrap();
     }
 }
 
@@ -613,7 +613,7 @@ fn scalers_do_not_grow_a_memory_bound_node() {
 #[test]
 fn csv_log_has_the_budget_columns() {
     let path = std::env::temp_dir().join(format!(
-        "piper-budget-log-{}-{:?}.csv",
+        "pipefitter-budget-log-{}-{:?}.csv",
         std::process::id(),
         thread::current().id()
     ));
@@ -625,8 +625,8 @@ fn csv_log_has_the_budget_columns() {
     builder.weigh_link(mid, |_: &u64| 1_000);
     builder.charge_link(mid, &frames);
     let output = builder.add_node(mid, pass::<u64>("slow", Duration::from_millis(1)));
-    let piper = Piper::start(
-        PiperConfig {
+    let pipefitter = Pipefitter::start(
+        PipefitterConfig {
             csv_telemetry: Some(TelemetryLogConfig::new(&path).interval(Duration::from_millis(5))),
             ..config()
         },
@@ -635,18 +635,18 @@ fn csv_log_has_the_budget_columns() {
     .unwrap();
     let total = Arc::new(AtomicU64::new(0));
     for item in 0..40 {
-        piper.sender().send(item).unwrap();
+        pipefitter.sender().send(item).unwrap();
     }
     for _ in 0..40 {
-        total.fetch_add(piper.receiver().recv().unwrap(), Ordering::Relaxed);
+        total.fetch_add(pipefitter.receiver().recv().unwrap(), Ordering::Relaxed);
     }
     assert_eq!(total.load(Ordering::Relaxed), (0..40).sum::<u64>());
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
     let log = std::fs::read_to_string(&path).unwrap();
     let _ = std::fs::remove_file(&path);
     let mut lines = log.lines();
-    assert!(lines.next().unwrap().starts_with("# piper-telemetry-log"));
+    assert!(lines.next().unwrap().starts_with("# pipefitter-telemetry-log"));
     let manifest = lines.next().unwrap();
     assert!(manifest.contains("\"object_kind\":\"budget\""));
     assert!(manifest.contains("frames charged"));
@@ -689,21 +689,21 @@ fn budget_is_usable_after_an_aborted_pipeline() {
         builder.weigh_link(mid, |_: &u64| 1_000);
         builder.charge_link(mid, &budget);
         let output = builder.add_node(mid, pass::<u64>("slow", Duration::from_millis(1)));
-        let piper = Piper::start(config(), builder.finish(output)).unwrap();
+        let pipefitter = Pipefitter::start(config(), builder.finish(output)).unwrap();
         for item in 0..20 {
-            piper.sender().send(item).unwrap();
+            pipefitter.sender().send(item).unwrap();
         }
         if round == 0 {
-            piper.receiver().recv().unwrap();
-            piper.abort();
-            piper.join().unwrap();
+            pipefitter.receiver().recv().unwrap();
+            pipefitter.abort();
+            pipefitter.join().unwrap();
         } else {
             // Every emit here waits for the budget; none may be cancelled.
             for _ in 0..20 {
-                piper.receiver().recv().unwrap();
+                pipefitter.receiver().recv().unwrap();
             }
-            piper.shutdown();
-            piper.join().unwrap();
+            pipefitter.shutdown();
+            pipefitter.join().unwrap();
         }
         wait_until("charges to be released", || budget.charged() == 0);
     }

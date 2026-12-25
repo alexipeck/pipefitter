@@ -1,11 +1,11 @@
-//! One job, one pipeline and one set of measurements for Piper device nodes
+//! One job, one pipeline and one set of measurements for Pipefitter device nodes
 //! on real GPUs, so that a device node written for CUDA, OpenCL, Vulkan,
 //! Metal, wgpu or OpenGL can be run and compared the same way.
 //!
-//! A backend crate implements [`piper::device::Device`] for its GPU API (and
+//! A backend crate implements [`pipefitter::device::Device`] for its GPU API (and
 //! the one extra method of [`Backend`]) and calls [`main`]. Everything else is
 //! here: the units, the CPU stages around the device node, the checks, a raw
-//! loop with no Piper to compare against, and the measurements.
+//! loop with no Pipefitter to compare against, and the measurements.
 //!
 //! **The job.** A [`Unit`] is `words` 32-bit words. The device replaces every
 //! word with [`hash`]`(word, rounds)`: `rounds` sets how long the kernel runs
@@ -14,7 +14,7 @@
 //!
 //! **Modes** (first argument):
 //!
-//! - `raw`: no Piper. One thread keeps every slot of one device in flight
+//! - `raw`: no Pipefitter. One thread keeps every slot of one device in flight
 //!   with full batches. This is the most the device code can do.
 //! - `pipe`: source, `prepare` (CPU), the device node, `check` (CPU). With
 //!   the default `prep=1` the CPU stages are cheap, so the device should be
@@ -44,8 +44,8 @@
 //! not the polls inside a default `wait`. Rates are timed from when every
 //! device has been opened and has made its slots.
 
-use piper::device::{self, Device, DeviceConfig, DeviceStats, Emit, Sizing, TuneConfig, Units};
-use piper::{BufferLease, NodeContext, PipelineGraphBuilder, Piper, PiperConfig, Recycle, inline_node};
+use pipefitter::device::{self, Device, DeviceConfig, DeviceStats, Emit, Sizing, TuneConfig, Units};
+use pipefitter::{BufferLease, NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig, Recycle, inline_node};
 use std::collections::VecDeque;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -550,7 +550,7 @@ fn backend_options(spec: &Spec) -> String {
 /// How long a run goes on with nothing finishing before it is called stuck.
 const STUCK: Duration = Duration::from_secs(30);
 
-/// No Piper: keep every slot of one device in flight with full batches.
+/// No Pipefitter: keep every slot of one device in flight with full batches.
 fn raw<D: Backend>(backend: &str, opts: &Opts, open: impl Fn(&Spec) -> Result<D, String>) -> Result<bool, String> {
     let spec = &opts.spec;
     let meter = Arc::new(Meter::default());
@@ -723,11 +723,11 @@ where
     let output = builder.add_node(results, checker);
     builder.bounded_link(output, queue_batches);
 
-    let mut config = PiperConfig::default();
+    let mut config = PipefitterConfig::default();
     if opts.cap > 0 {
         config = config.global_worker_cap(opts.cap);
     }
-    let mut piper = Piper::start(config, builder.finish(output)).map_err(|e| e.to_string())?;
+    let mut pipefitter = Pipefitter::start(config, builder.finish(output)).map_err(|e| e.to_string())?;
 
     let meters: Vec<Arc<Meter>> = (0..opts.devices).map(|_| Arc::new(Meter::default())).collect();
     let factories: Vec<_> = (0..opts.devices)
@@ -750,7 +750,7 @@ where
         ..Default::default()
     };
     let opening = Instant::now();
-    let devices = device::spawn(piper.take_external_node(token), factories, device_config);
+    let devices = device::spawn(pipefitter.take_external_node(token), factories, device_config);
     // Opening a device (compiling a kernel, allocating slots) is not part of
     // the rate. A device that panics while opening never says it is ready, so
     // this stops waiting after a while and lets the run report the failure.
@@ -764,7 +764,7 @@ where
     let start = Instant::now();
     let deadline = start + Duration::from_secs_f64(opts.secs);
 
-    let sender = piper.sender();
+    let sender = pipefitter.sender();
     let source = std::thread::spawn(move || {
         let mut next = 0u64;
         while Instant::now() < deadline {
@@ -775,7 +775,7 @@ where
         }
         next
     });
-    let receiver = piper.receiver();
+    let receiver = pipefitter.receiver();
     let collector = std::thread::spawn(move || {
         // One bit a unit: set when its id comes out.
         let (mut seen, mut count, mut twice, mut wrong, mut words) = (Vec::<u64>::new(), 0u64, 0u64, 0u64, 0u64);
@@ -800,19 +800,19 @@ where
     let (mut samples, mut prepare_workers, mut check_workers) = (0u64, 0u64, 0u64);
     while !source.is_finished() {
         std::thread::sleep(Duration::from_millis(50));
-        let snapshot = piper.get_telemetry();
+        let snapshot = pipefitter.get_telemetry();
         let workers = |name| snapshot.node(name).map_or(0, |node| node.active_threads as u64);
         prepare_workers += workers("prepare");
         check_workers += workers("check");
         samples += 1;
     }
     let sent = source.join().map_err(|_| "the source thread panicked")?;
-    piper.shutdown();
+    pipefitter.shutdown();
     let (count, twice, highest, wrong, checked_words, end) = collector.join().map_err(|_| "the collector thread panicked")?;
     let seconds = (end - start).as_secs_f64();
     let process = (process_cpu_seconds() - cpu_before) / seconds;
     let gpu = watch.finish();
-    let joined = piper.join();
+    let joined = pipefitter.join();
     let stats: Vec<DeviceStats> = devices.join();
     // From the last output to every thread joined: the drain's tail and the
     // devices' teardown.

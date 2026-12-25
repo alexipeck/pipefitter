@@ -5,7 +5,7 @@
 //! cargo run --release --features epoch-data --example epoch_data_bench
 //! ```
 
-use piper::{NodeContext, PipelineGraphBuilder, Piper, PiperConfig, inline_node};
+use pipefitter::{NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig, inline_node};
 use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
@@ -38,9 +38,9 @@ fn with_epoch_data(workers: usize, by_ref: bool) -> f64 {
         )
         .fixed_threads(workers),
     );
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
-    let mut receiver = piper.epoch_receiver();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
+    let mut receiver = pipefitter.epoch_receiver();
     let started = Instant::now();
     let feeder = thread::spawn(move || {
         for epoch in 0..EPOCHS {
@@ -56,8 +56,8 @@ fn with_epoch_data(workers: usize, by_ref: bool) -> f64 {
     }
     let seconds = started.elapsed().as_secs_f64();
     feeder.join().unwrap();
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
     seconds
 }
 
@@ -77,9 +77,9 @@ fn with_arc_per_item(workers: usize) -> f64 {
         )
         .fixed_threads(workers),
     );
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    let mut sender = piper.epoch_sender().unwrap();
-    let mut receiver = piper.epoch_receiver();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    let mut sender = pipefitter.epoch_sender().unwrap();
+    let mut receiver = pipefitter.epoch_receiver();
     let started = Instant::now();
     let feeder = thread::spawn(move || {
         for epoch in 0..EPOCHS {
@@ -95,8 +95,8 @@ fn with_arc_per_item(workers: usize) -> f64 {
     }
     let seconds = started.elapsed().as_secs_f64();
     feeder.join().unwrap();
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
     seconds
 }
 

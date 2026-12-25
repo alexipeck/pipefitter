@@ -2,8 +2,8 @@
 //! project needs from them: live totals while running, a source that stops
 //! when the pipeline does, and several kinds of input and output.
 
-use piper::{
-    EpochEvent, Node, NodeContext, PipelineGraphBuilder, Piper, PiperConfig, PiperWithState,
+use pipefitter::{
+    EpochEvent, Node, NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig, PipefitterWithState,
     inline_node, node_with_state_merge,
 };
 use std::sync::Arc;
@@ -70,13 +70,13 @@ fn live_totals_from_periodic_flushes() {
         })
         .scalable_threads(1, 8),
     );
-    let piper = PiperWithState::start(
-        PiperConfig::default().sample_interval(Duration::from_millis(5)),
+    let pipefitter = PipefitterWithState::start(
+        PipefitterConfig::default().sample_interval(Duration::from_millis(5)),
         builder.finish_with_merged_state::<u64, u64>(output),
     )
     .unwrap();
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     let fed = Arc::new(AtomicU64::new(0));
     let (resume, resumed) = std::sync::mpsc::channel::<()>();
     let feeder = {
@@ -91,7 +91,7 @@ fn live_totals_from_periodic_flushes() {
             }
         })
     };
-    let workers = || piper.get_telemetry().node("count").unwrap().active_threads;
+    let workers = || pipefitter.get_telemetry().node("count").unwrap().active_threads;
     let (mut out, mut last, mut most_workers) = (0u64, 0u64, 0);
     while out < ITEMS {
         receiver.recv().unwrap();
@@ -119,8 +119,8 @@ fn live_totals_from_periodic_flushes() {
         }
     }
     feeder.join().unwrap();
-    piper.shutdown();
-    let rest: u64 = piper.join_merged().unwrap();
+    pipefitter.shutdown();
+    let rest: u64 = pipefitter.join_merged().unwrap();
     assert!(most_workers > 1, "the node never scaled up, so nothing was merged");
     assert_eq!(total.load(Ordering::Relaxed) + rest, ITEMS);
 }
@@ -149,13 +149,13 @@ fn a_source_thread_follows_backpressure_and_abort() {
         )
         .fixed_threads(2),
     );
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    let receiver = piper.receiver();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    let receiver = pipefitter.receiver();
     let drain = thread::spawn(move || while receiver.recv().is_ok() {});
     let sent = Arc::new(AtomicU64::new(0));
     let ended = Arc::new(AtomicBool::new(false));
     let source = {
-        let sender = piper.sender();
+        let sender = pipefitter.sender();
         let (sent, ended) = (Arc::clone(&sent), Arc::clone(&ended));
         thread::spawn(move || {
             let mut x = 0;
@@ -173,12 +173,12 @@ fn a_source_thread_follows_backpressure_and_abort() {
         sent_now <= done_now + 64 + 2 + 4,
         "the source ran ahead: {sent_now} sent, {done_now} processed"
     );
-    piper.abort();
+    pipefitter.abort();
     let stopped = Instant::now();
     source.join().unwrap();
     assert!(ended.load(Ordering::Acquire));
     assert!(stopped.elapsed() < Duration::from_secs(1), "the source took {:?} to stop", stopped.elapsed());
-    piper.join().unwrap();
+    pipefitter.join().unwrap();
     drain.join().unwrap();
 }
 
@@ -221,9 +221,9 @@ fn mixed(workers: usize) -> Vec<(u64, Vec<Out>)> {
         )
         .fixed_threads(workers),
     );
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
-    let mut sensor = piper.epoch_sender().unwrap();
-    let mut operator = piper.epoch_sender().unwrap();
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(output)).unwrap();
+    let mut sensor = pipefitter.epoch_sender().unwrap();
+    let mut operator = pipefitter.epoch_sender().unwrap();
     let sensor = thread::spawn(move || {
         for epoch in 0..30u64 {
             for i in 0..25 {
@@ -240,7 +240,7 @@ fn mixed(workers: usize) -> Vec<(u64, Vec<Out>)> {
             operator.close_epoch(epoch).unwrap();
         }
     });
-    let mut receiver = piper.epoch_receiver();
+    let mut receiver = pipefitter.epoch_receiver();
     let mut out = Vec::new();
     let mut current = Vec::new();
     while out.len() < 30 {
@@ -252,8 +252,8 @@ fn mixed(workers: usize) -> Vec<(u64, Vec<Out>)> {
     }
     sensor.join().unwrap();
     operator.join().unwrap();
-    piper.shutdown();
-    piper.join().unwrap();
+    pipefitter.shutdown();
+    pipefitter.join().unwrap();
     out
 }
 

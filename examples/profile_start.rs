@@ -1,7 +1,7 @@
 //! Starting a pipeline from a profile of an earlier run.
 //!
 //! A run on input that looks like the real input records what each stage
-//! costs (`Piper::profile`). The profile is saved as JSON and given to a
+//! costs (`Pipefitter::profile`). The profile is saved as JSON and given to a
 //! later run of the same graph (`seed_profile`), which then knows its
 //! stages' costs before its first item: it takes its worker counts in one
 //! step when work arrives, where a cold start grows by judged steps.
@@ -13,7 +13,7 @@
 //! cargo run --release --example profile_start
 //! ```
 
-use piper::{IntoNodeSpec, NodeContext, NodeSpec, PipelineGraphBuilder, Piper, PiperConfig, Profile, inline_node};
+use pipefitter::{IntoNodeSpec, NodeContext, NodeSpec, PipelineGraphBuilder, Pipefitter, PipefitterConfig, Profile, inline_node};
 use std::time::{Duration, Instant};
 
 fn stage(name: &'static str, wait: Duration) -> NodeSpec<u64, u64, String> {
@@ -31,7 +31,7 @@ fn stage(name: &'static str, wait: Duration) -> NodeSpec<u64, u64, String> {
     .into_node_spec()
 }
 
-fn start(seed: Option<&Profile>) -> piper::Result<Piper<u64, u64, String>, String> {
+fn start(seed: Option<&Profile>) -> pipefitter::Result<Pipefitter<u64, u64, String>, String> {
     let mut builder = PipelineGraphBuilder::<u64, String>::new();
     builder.flow_scaling(); // a profile is used by flow scaling only
     if let Some(seed) = seed {
@@ -42,15 +42,15 @@ fn start(seed: Option<&Profile>) -> piper::Result<Piper<u64, u64, String>, Strin
     let parsed = builder.add_node(input, stage("parse", Duration::ZERO));
     let fetched = builder.add_node(parsed, stage("fetch", Duration::from_millis(2)));
     let scored = builder.add_node(fetched, stage("score", Duration::ZERO));
-    Piper::start(PiperConfig::default(), builder.finish(scored))
+    Pipefitter::start(PipefitterConfig::default(), builder.finish(scored))
 }
 
 /// Runs `items` through the graph; returns the seconds it took, the profile
 /// it recorded and whether it started from one.
 fn run(seed: Option<&Profile>, items: u64) -> Result<(f64, Profile, bool), Box<dyn std::error::Error>> {
-    let piper = start(seed)?;
-    let seeded = piper.seeded();
-    let (sender, receiver) = (piper.sender(), piper.receiver());
+    let pipefitter = start(seed)?;
+    let seeded = pipefitter.seeded();
+    let (sender, receiver) = (pipefitter.sender(), pipefitter.receiver());
     let started = Instant::now();
     let feeder = std::thread::spawn(move || {
         for x in 0..items {
@@ -70,9 +70,9 @@ fn run(seed: Option<&Profile>, items: u64) -> Result<(f64, Profile, bool), Box<d
     assert_eq!(sum, expected, "wrong results");
     // The profile is refreshed once per sample: give it one more.
     std::thread::sleep(Duration::from_millis(30));
-    let profile = piper.profile(); // before `join`, which consumes the pipeline
-    piper.shutdown();
-    piper.join()?;
+    let profile = pipefitter.profile(); // before `join`, which consumes the pipeline
+    pipefitter.shutdown();
+    pipefitter.join()?;
     Ok((seconds, profile, seeded))
 }
 
@@ -80,7 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. A training run on a sample of the input. Keep what it measured.
     let (_, profile, _) = run(None, 3_000)?;
     assert!(profile.is_measured());
-    let path = std::env::temp_dir().join(format!("piper-profile-example-{}.json", std::process::id()));
+    let path = std::env::temp_dir().join(format!("pipefitter-profile-example-{}.json", std::process::id()));
     profile.save(&path)?;
     println!("profile saved to {}:", path.display());
     for node in &profile.nodes {

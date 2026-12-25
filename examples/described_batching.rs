@@ -26,7 +26,7 @@
 //! cargo run --release --example described_batching -- fusion 1us    # one case
 //! ```
 //!
-//! Piper does not fuse stages. This mode measures what fusing could gain at
+//! Pipefitter does not fuse stages. This mode measures what fusing could gain at
 //! most: each case runs as its stages apart (one `map` each, so one node and
 //! one hop between threads per stage) and as one `map` whose function calls
 //! the same functions one after another (one node). The second is what a
@@ -42,7 +42,7 @@
 //! Besides three equal stages at five costs, there are the cases where
 //! fusing might do harm: a stage that waits (it sleeps a millisecond) beside
 //! one that computes, and a heavy stage beside near-empty ones.
-use piper::{Batching, NodeContext, inline_node};
+use pipefitter::{Batching, NodeContext, inline_node};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -63,7 +63,7 @@ fn run(iters: u64, items: u64, batching: Batching, ordered: bool, head: bool) ->
     let step = move |x: u64| -> Result<u64, String> {
         Ok(if iters == 0 { x.wrapping_mul(3).wrapping_add(1) } else { burn(iters, x) })
     };
-    let d = piper::describe::<u64, String>().map("a", step).map("b", step);
+    let d = pipefitter::describe::<u64, String>().map("a", step).map("b", step);
     let d = if head {
         d.stage(inline_node(
             "c",
@@ -107,7 +107,7 @@ fn waits(time: Duration) -> Step {
 /// One run of `steps`, apart or fused by hand: nanoseconds per input, inputs
 /// per message (0 with batching off), and the most workers seen.
 fn run_steps(steps: &[Step], items: u64, batching: Batching, ordered: bool, fused: bool) -> (f64, f64, usize) {
-    let mut d = piper::describe::<u64, String>();
+    let mut d = pipefitter::describe::<u64, String>();
     if fused {
         let steps = steps.to_vec();
         d = d.map("all", move |mut x| {
