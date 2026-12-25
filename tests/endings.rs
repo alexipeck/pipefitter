@@ -410,7 +410,7 @@ mod errors {
             "odd",
             || -> Res<()> { Ok(()) },
             |_: &mut (), x: u64, ctx: &mut NodeContext<u64, String>| {
-                if x % 2 == 0 {
+                if x.is_multiple_of(2) {
                     return Err(format!("even {x}"));
                 }
                 ctx.emit(x);

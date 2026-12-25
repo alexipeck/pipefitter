@@ -10,6 +10,12 @@
 //!   [`ordered_node`]) gives identical results at any worker count.
 //! - **Per-key state:** [`keyed_node`] sends every item of a key to the same
 //!   worker.
+//! - **Pipelines from a description:** [`describe()`] and `describe!` build
+//!   a chain of stages from what each does, with flow scaling and batching.
+//! - **Profiles:** [`Piper::profile`] keeps what a run measured, for the next
+//!   run to start from.
+//! - **Devices:** the `device` module (feature `device`) runs a GPU or other
+//!   submit-and-poll device as a stage.
 //! - **Telemetry:** [`Piper::get_telemetry`] and a CSV log say where each
 //!   node's time goes.
 //!
@@ -5393,7 +5399,7 @@ where
     /// share of the cores, and by default flow scaling then asks for more
     /// threads, because more threads get a larger share: it multiplies the
     /// budget by how far short of a processor each its computing workers
-    /// fall (at most fourfold), tries that for about half a second, and
+    /// fall (at most fourfold), tries that for 0.6 s, and
     /// keeps it only if the pipeline then processes at least 5 % more. It
     /// goes back when the workers get their processors again. What it gains
     /// it takes from the other work.
@@ -5452,7 +5458,9 @@ where
     /// per sensor thread. Take them with [`Piper::epoch_sender`], once each.
     /// Each numbers its own items, and an epoch closes once every sender has
     /// closed it, so every sender must close every epoch, in order, even
-    /// one it sent nothing to. Outputs are ordered by seq, then by sender,
+    /// one it sent nothing to. A sender that is dropped counts as having
+    /// closed every epoch it had not; the epoch it was in the middle of is
+    /// then marked ([`EpochReceiver::was_cut_short`]). Outputs are ordered by seq, then by sender,
     /// so results stay identical at any worker count.
     pub fn epoch_sources(&mut self, sources: usize) -> &mut Self {
         self.extras.epochs = true;
@@ -6635,7 +6643,7 @@ where
 {
     /// Checks the graph, makes the links, and starts the supervisor and every
     /// node's starting workers. It returns when those threads have been
-    /// started.
+    /// started and the first telemetry is there to read.
     ///
     /// It does not wait for [`Node::init`], which each worker runs afterwards
     /// on its own thread: an error from `init` stops the pipeline and is
@@ -7757,8 +7765,14 @@ where
 
     /// Asks for a graceful stop and returns at once.
     ///
-    /// From now on `send` fails. Everything already queued is still processed
-    /// and its outputs delivered: the nodes that read the input link stop when
+    /// From now on a new `send` fails. Everything already accepted is still
+    /// processed and its outputs delivered, a `send` that another thread was
+    /// in the middle of included: one that waits for room on the input link
+    /// goes in. One that waits for a budget fails instead, because nothing
+    /// says that there will be room. In epoch mode an epoch that is still
+    /// open ends with the items it has ([`EpochReceiver::was_cut_short`]).
+    ///
+    /// The rest goes in order: the nodes that read the input link stop when
     /// it is empty, and each later node stops when the nodes before it have
     /// finished and its own queue is empty. Workers then run
     /// [`Node::cleanup`], and receivers get `Closed` after the last output.
@@ -7817,9 +7831,13 @@ where
     /// Each worker stops after the item it is processing (a `process` call is
     /// not interrupted; a long one can check `ctx.is_aborting()`). Items still
     /// queued for a node are dropped; outputs already on the output link can
-    /// still be received before it reads `Closed`. Waits on full links,
-    /// budgets and pools are cancelled, and a node that returns the error of
-    /// such a cancelled wait makes `join` return that error. [`Node::cleanup`] is not called, and no state is returned.
+    /// still be received before it reads `Closed`. This pipeline's waits on
+    /// full links, budgets and pools end with an error; another pipeline that
+    /// shares a budget or pool with it goes on. If no node had failed before
+    /// and a node returns the error of a wait that ended this way, `join`
+    /// returns that error; to have it return `Ok(())`, let the node return
+    /// `Ok(())` when `ctx.is_aborting()`. [`Node::cleanup`] is not called,
+    /// and no state is returned.
     ///
     /// An abort is not an error: [`Piper::join`] afterwards returns `Ok(())`
     /// unless a node failed. The same stop happens by itself when a node

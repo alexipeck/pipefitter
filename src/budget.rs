@@ -11,6 +11,18 @@
 //! waiter is held up on, so a large request is not starved by a stream of
 //! small ones. A request larger than a whole budget is admitted when that
 //! budget is empty, so it can neither be refused nor deadlock.
+//!
+//! The exception is an `emit` by a worker that already holds room in the
+//! same tree: the charge of the item it is processing, or what it paid ahead
+//! for the one it emits. It gives that up only when the `emit` has returned,
+//! so others may be waiting for it. It does not queue behind them; it waits
+//! only while something its node has sent earlier is still charged, and is
+//! otherwise let in past the limit. A budget can therefore be exceeded by up
+//! to one output of each node that emits into it.
+//!
+//! A wait ends when the pipeline it is made for aborts, not when another
+//! pipeline on the same budget does. A thread that works for no pipeline
+//! waits until every pipeline that uses the budget has aborted.
 
 use parking_lot::{Condvar, Mutex};
 use std::cell::{Cell, RefCell};
@@ -708,7 +720,8 @@ impl Budget {
 
     /// The capacity now, in the budget's unit (bytes, for memory). It is not
     /// a hard ceiling: a request larger than the whole capacity is admitted
-    /// when the budget is empty, and charges held when
+    /// when the budget is empty, a worker that holds room in the budget
+    /// already may be let in past it to `emit` its item, and charges held when
     /// [`set_capacity`](Self::set_capacity) lowers it stay. So
     /// [`charged`](Self::charged) and [`peak`](Self::peak) can exceed it.
     pub fn capacity(&self) -> u64 {
@@ -778,8 +791,8 @@ impl Budget {
 
     /// The most that was ever charged at once: the highest value
     /// [`charged`](Self::charged) has reached. It is never reset. It can
-    /// exceed the capacity, because a request larger than the whole budget
-    /// is admitted when the budget is empty.
+    /// exceed the capacity, for the reasons given at
+    /// [`capacity`](Self::capacity).
     pub fn peak(&self) -> u64 {
         self.node.peak.load(Ordering::Relaxed)
     }
@@ -975,6 +988,9 @@ impl Budget {
 
     /// Wakes every waiter with `BudgetError::Cancelled`, on this budget and
     /// all others of its tree. Later waits fail the same way.
+    ///
+    /// Do this once the pipelines that use the budget are done. An item that
+    /// waits for it in a running pipeline is lost, so that run fails.
     pub fn cancel(&self) {
         self.node.root.cancelled.store(true, Ordering::Release);
         let _guard = self.node.root.accountant.lock();

@@ -14,6 +14,12 @@ use std::time::{Duration, Instant};
 type Res<T> = std::result::Result<T, String>;
 type Node = NodeSpec<u64, u64, String>;
 
+/// Workers here wait, so the cap that goes by the number of cores is raised:
+/// with three cores it would let an anchor have six workers.
+fn config() -> PiperConfig {
+    PiperConfig::default().global_worker_cap(64)
+}
+
 /// Long enough for a slow machine; only a failure takes this long.
 const LIMIT: Duration = Duration::from_secs(15);
 
@@ -104,7 +110,7 @@ fn a_node_grows_behind_a_full_link() {
                 } else {
                     builder.add_node(input, work)
                 };
-                let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
+                let piper = Piper::start(config(), builder.finish(output)).unwrap();
                 while_fed(piper, |piper| reaches(piper, "work", 8))
                     .map_err(|error| format!("bound by {name}, anchor {anchored}: {error}"))
             });
@@ -121,7 +127,7 @@ fn a_node_does_not_grow_against_a_full_output() {
     let middle = builder.add_node(input, anchor(wait_for("work", Duration::ZERO).scalable_threads(1, 8)));
     builder.bounded_link(middle, 8);
     let output = builder.add_node(middle, wait_for("slow", Duration::from_millis(2)).fixed_threads(1));
-    let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
+    let piper = Piper::start(config(), builder.finish(output)).unwrap();
     while_fed(piper, |piper| {
         thread::sleep(Duration::from_secs(1));
         let grown = workers(piper, "work");
@@ -140,7 +146,7 @@ fn an_anchor_grows_behind_a_feeder_link() {
         builder.feeder_link(middle, FeederLinkConfig::default());
         let work = wait_for("work", Duration::from_millis(1)).scalable_threads(1, 8);
         let output = builder.add_node(middle, anchor(work));
-        let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
+        let piper = Piper::start(config(), builder.finish(output)).unwrap();
         while_fed(piper, |piper| reaches(piper, "work", 8))
     });
 }
@@ -158,7 +164,7 @@ fn flow_scaling_grows_a_stage_with_long_items() {
         let input = builder.input();
         let work = wait_for("work", Duration::from_millis(400)).scalable_threads(1, MOST);
         let output = builder.add_node(input, work);
-        let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
+        let piper = Piper::start(config(), builder.finish(output)).unwrap();
         for x in 0..ITEMS {
             piper.sender().send(x).unwrap();
         }
@@ -198,8 +204,8 @@ fn time_per_item_leaves_out_the_waits() {
         builder.bounded_link(middle, 1);
         let slow = builder.add_node(middle, wait_for("slow", Duration::from_millis(60)).fixed_threads(1));
         let output = builder.add_node(slow, wait_for("idle", Duration::from_millis(1)).fixed_threads(2));
-        let config = PiperConfig::default().sample_interval(Duration::from_millis(5));
-        let piper = Piper::start(config, builder.finish(output)).unwrap();
+        let settings = config().sample_interval(Duration::from_millis(5));
+        let piper = Piper::start(settings, builder.finish(output)).unwrap();
         for x in 0..40 {
             piper.sender().send(x).unwrap();
         }
@@ -226,8 +232,8 @@ mod limits {
         }
         let input = builder.input();
         let output = builder.add_node(input, work);
-        let config = PiperConfig::default().sample_interval(Duration::from_millis(2));
-        Piper::start(config, builder.finish(output)).unwrap()
+        let settings = config().sample_interval(Duration::from_millis(2));
+        Piper::start(settings, builder.finish(output)).unwrap()
     }
 
     fn settles_at(piper: &Piper<u64, u64, String>, count: usize) {

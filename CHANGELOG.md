@@ -4,6 +4,44 @@ There are no tagged releases yet. Depend on a commit, and use this file to see w
 
 ## Unreleased
 
+From a complete review of the library. Each fix has a test that fails on the code before it, most of them in `tests/last_items.rs`, `tests/shared_budgets.rs`, `tests/endings.rs` and `tests/scaling_reach.rs`.
+
+Fixed, results that were lost while `join` returned `Ok`:
+- An item whose `send` was under way at `shutdown()` could be accepted and then dropped. Every item whose `send` returned `Ok` is now processed.
+- The items of an epoch still open at `shutdown()`, or whose `EpochSender` was dropped, were dropped. They are delivered now, and `EpochReceiver::was_cut_short(epoch)` (new) says that the epoch was not closed by its source.
+- An ordered node could release an epoch while another node reading the same link still worked on one of its items.
+- An abort of one pipeline ended the budget and pool waits of every other pipeline that shared them, which lost those items. It ends only its own.
+- `Budget::cancel()` under a running pipeline lost the items that waited. The run now fails.
+- `try_send` on a keyed or weighted input returned `Ok` after an abort. It gives the input back.
+- What `end_epoch` emitted was put in the wrong place by later nodes with `max_outputs_per_item` above 1, when epochs were long. The seqs given to such outputs now start at 2^48 and not at 2^63.
+- An error policy did not cover `end_key` for keys still open at shutdown: one failure ended the run, and the remaining keys with it.
+
+Fixed, runs that never ended:
+- Workers that had paid ahead on a full budget could wait for each other for ever, as could an item larger than the budget after a smaller one, and any stage with its input and output links on one budget: they ended in `BudgetDeadlock`. A worker that already holds room in the budget is now let in past the limit when nothing its node has sent is still charged. The budget is then exceeded by up to one output per node, and `peak()` shows it.
+- A consumer that paused for longer than `budget_deadlock_timeout` was taken for a deadlock.
+- An external node on the pipeline's input link did not see an abort or, during a long `recv_timeout`, a shutdown.
+- `Piper::errors()` never ended while the pipeline was kept.
+- `join` waited out the interval of the CSV telemetry log.
+- An abort did not end a wait on a pool the pipeline had not been told of, nor stop an ordered node before the end of its queue.
+
+Fixed, crashes:
+- `Duration::MAX` as a timeout of a send, a receive, a budget or pool wait or a device setting; a CSV log for a graph with an unread or unwritten link; a very large `in_flight` or `epoch_window` (both now stop at 1,048,576); a clone of an external node's handle after its feeder link had ended.
+
+Fixed, scaling:
+- Behind a bounded, byte-bounded or feeder link, anchor scaling saw no demand and left the node at its starting workers. In `examples/scaler_bench.rs` with bounded links, a load that moves between stages took 1.2 s where it took 2.3 to 4.0 s.
+- Items that take longer than a sample were measured short, so flow scaling added workers late or took them away with work still queued. Waits for input and for room in the output no longer count as time per item.
+- `set_worker_limits` could not raise a node above the maximum in its graph, its minimum did not hold on an idle anchor, and a `fixed_threads` node did not get its workers back after a cap or limit was lifted.
+- A device node waited on its oldest slot while others stood finished. It now refills those (feature `device`).
+
+Changed (breaking):
+- `run_all` returns `PiperError::InvalidGraph` when an external node's handle has not been taken. It used to hang.
+- `Piper::start` refuses a link that a node writes, that nothing reads and that has a limit (a bound, a byte bound or a budget). The node would have stopped for ever once it was full.
+- A `send` that is waiting for a budget when `shutdown()` is called fails. One that waits for room on a bounded link still goes in.
+- `join` returns the first failure of a run. It could return one that followed from it.
+- A pool that was closed hands out nothing, idle buffers included.
+- A node without a name that has type parameters is named with them, and without paths: `Decode<Vec<u8>>`. Before, it was named after what followed the last path separator, `Vec<u8>>`. A profile saved under the old name does not fit.
+- `Outputs` of a described pipeline dropped before the end: what still comes out is thrown away as it comes and no longer kept until the run ends.
+
 Added:
 - A licence: MIT or Apache-2.0, at your choice (`LICENSE-MIT`, `LICENSE-APACHE`). `feeder` has the same.
 - Profiles. `Piper::profile()` returns what a run measured about each node (time per item, processor time per item, time off the processors) and each link (outputs per input) as a `Profile`, which saves to and loads from JSON (`Profile::save`, `load`, `to_json`, `from_json`). `PipelineGraphBuilder::seed_profile(&profile)` starts a later run of the same graph from it under flow scaling, and `Piper::seeded()` says whether it was used. A profile holds no worker counts; a seeded node takes the count planned for the work that arrives in one step, where a cold one grows by judged steps. A profile of another graph (by a fingerprint of node names and links), one with no measurements, or one given outside flow scaling is ignored. New `examples/profile_start.rs`, `tests/profile.rs`. `PiperWithState` has the same two methods.

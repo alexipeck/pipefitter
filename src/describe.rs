@@ -964,10 +964,10 @@ where
     /// may be busy with other work: with a small limit, a worker that loses
     /// its processor while holding the oldest input stops the whole
     /// pipeline until it runs again. Measured on a 10-core machine beside
-    /// ten busy threads, with 0.18 ms of work per input: 800 to 1,100
-    /// inputs a second at a limit of 16 and 3,000 to 3,600 at 64, against
-    /// 22,000 with no small limit (and 42,000 at any of them on the quiet
-    /// machine). The limit also turns ordered output
+    /// ten busy threads, with 0.18 ms of work per input: 7,500 to 10,600
+    /// inputs a second at a limit of 16, 10,000 at 64 and 28,000 with no
+    /// limit given, against 41,000 to 44,000 at any of them on the quiet
+    /// machine. The limit also turns ordered output
     /// on: both are the same mechanism (one epoch per input), so see [`Description::ordered`] for what it
     /// costs and refuses. Without a limit and without `ordered`, the feed
     /// is held back by the backlog limit instead
