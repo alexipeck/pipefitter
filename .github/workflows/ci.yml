@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master, epoch-ticks, standalone]
+    branches: [master]
   pull_request:
   workflow_dispatch:
 
@@ -38,10 +38,11 @@ jobs:
       - name: Tests, optional features on
         run: cargo test --release --no-fail-fast ${{ matrix.features }} --features error-policy,control,epoch-data,device
       - name: Examples build
-        run: cargo build --release --examples ${{ matrix.features }}
+        run: cargo build --release --examples ${{ matrix.features }} --features error-policy,control,epoch-data,device
 
   memory:
     name: memory budget (${{ matrix.os }})
+    timeout-minutes: 30
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -58,13 +59,27 @@ jobs:
           cargo run --release --example large_items -- run --blobs-mib 128 --work-mib 128 --groups 60 --check
           cargo run --release --example large_items -- run --blobs-mib 64 --work-mib 64 --groups 30 --check
       - name: Budget deadlock is reported, abort is prompt
+        shell: bash # with pipefail, so that `tee` hides no failure
         run: |
           cargo run --release --example large_items -- deadlock | tee deadlock.txt
           grep -q "deadlock diagnosed" deadlock.txt
           cargo run --release --example large_items -- abort | tee abort.txt
           grep -q ": ok" abort.txt
 
+  oldest-rust:
+    name: builds on the oldest supported Rust
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # As `rust-version` in Cargo.toml.
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --all-targets --features feeder,error-policy,control,epoch-data,device
+      - run: cargo check --all-targets --no-default-features --features channel-kanal,error-policy,control,epoch-data,device
+
   lint:
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -73,7 +88,17 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Docs build without warnings
-        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo doc --no-deps
+          cargo doc --no-deps --features feeder,error-policy,control,epoch-data,device
+      - name: Every public item is documented
+        env:
+          RUSTFLAGS: -D missing-docs
+        run: cargo check --lib --features feeder,error-policy,control,epoch-data,device
+      - name: The describe! macro's own tests
+        run: cargo test -p piper-macros
       # Reported, not enforced yet: the existing code has about 50 style
       # warnings, mostly in the hot path, to be cleared on their own.
       - name: Clippy

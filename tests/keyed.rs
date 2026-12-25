@@ -140,7 +140,7 @@ impl KeyedNode for Reducer {
     }
 }
 
-/// KEY-1: 10,000 keys, 8 workers: every key's items reach exactly one worker.
+/// 10,000 keys, 8 workers: every key's items reach exactly one worker.
 #[test]
 fn every_key_reaches_exactly_one_worker() {
     const KEYS: u32 = 10_000;
@@ -183,7 +183,7 @@ fn every_key_reaches_exactly_one_worker() {
     piper.join().unwrap();
 }
 
-/// KEY-2: exactly one start and one end per key, and everything a key held
+/// Exactly one start and one end per key, and everything a key held
 /// is free once it ended. Keys left open are ended at shutdown.
 #[test]
 fn one_start_and_one_end_per_key_and_memory_is_freed() {
@@ -354,7 +354,7 @@ fn run_reduce(scaling: bool) -> ScalingRun {
     }
 }
 
-/// KEY-3: results while the node scales up and down are bit-identical to a
+/// Results while the node scales up and down are bit-identical to a
 /// run at a fixed worker count.
 #[test]
 fn results_under_scaling_match_a_fixed_worker_count() {

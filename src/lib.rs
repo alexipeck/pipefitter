@@ -62,6 +62,8 @@
 //! assert_eq!(outputs.first().map(String::as_str), Some("0"));
 //! assert_eq!(outputs.last().map(String::as_str), Some("18"));
 //! ```
+#![warn(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 #[cfg(not(any(feature = "channel-kanal", feature = "channel-crossbeam")))]
 compile_error!("enable `channel-kanal` or `channel-crossbeam`");

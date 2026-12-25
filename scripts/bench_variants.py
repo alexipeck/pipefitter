@@ -12,7 +12,7 @@ in so the cases match) instead of the working tree:
     errors=--features error-policy
     cgu1=CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1;
     all=--features error-policy,control,epoch-data
-    old@next=                               branch `next`, default features
+    old@master=                               branch `master`, default features
     used=OVERHEAD_USE=errors;same:all       the binary of `all`, run with
                                             OVERHEAD_USE=errors
 

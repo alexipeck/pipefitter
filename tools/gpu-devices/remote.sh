@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # Copies this checkout to another machine over ssh, builds one backend crate
 # there and runs it. Nothing is ever deleted on the other machine.
 #
@@ -14,7 +14,11 @@ crate=$3
 shift 3
 root=$(cd "$(dirname "$0")/../.." && pwd)
 if [ "${SYNC:-1}" = 1 ]; then
-    rsync -a --exclude target --exclude .git --exclude docs/journal "$root/" "$host:$dir/piper/"
+    # What git tracks or would track: ignored files stay on this machine.
+    ssh "$host" "mkdir -p $dir/piper"
+    (cd "$root" && git ls-files -z --cached --others --exclude-standard) | while IFS= read -r -d '' file; do
+        [ -e "$root/$file" ] && printf '%s\0' "$file"
+    done | rsync -a --from0 --files-from=- "$root/" "$host:$dir/piper/"
 fi
 target=${REMOTE_TARGET:-$dir/target}
 # `exec env` so that a relative <remote-dir> is taken from the home directory.

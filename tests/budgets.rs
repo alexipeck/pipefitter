@@ -45,7 +45,7 @@ fn pass<T: Send + 'static>(name: &str, sleep: Duration) -> NodeSpec<T, T, String
     .into_node_spec()
 }
 
-/// MEM-2: the bytes in flight on a link are the sum of its queued items'
+/// The bytes in flight on a link are the sum of its queued items'
 /// weights.
 #[test]
 fn link_bytes_equal_the_weights_of_queued_items() {
@@ -104,7 +104,7 @@ fn link_bytes_equal_the_weights_of_queued_items() {
     piper.join().unwrap();
 }
 
-/// MEM-3: a byte-bounded link holds senders back, and an item heavier than
+/// A byte-bounded link holds senders back, and an item heavier than
 /// the whole bound still gets through.
 #[test]
 fn byte_bounded_link_stays_within_its_bound() {
@@ -156,7 +156,7 @@ fn byte_bounded_link_stays_within_its_bound() {
     piper.join().unwrap();
 }
 
-/// MEM-1 and OBS-1/2: a charge to a nested budget shows in both budgets, the
+/// A charge to a nested budget shows in both budgets, the
 /// tighter of the two is what blocks, and the wait is reported by name.
 #[test]
 fn nested_budget_is_charged_in_both_and_blocks_at_the_tighter() {
@@ -274,7 +274,7 @@ fn kept_and_forwarded_items_keep_one_charge() {
     piper.join().unwrap();
 }
 
-/// MEM-4 on a pipeline: a pool capped at three frames never has more out,
+/// A pool capped at three frames never has more out,
 /// and the node that waits for one is reported as blocked on the pool.
 #[test]
 fn bounded_pool_caps_frames_in_flight() {
@@ -346,7 +346,7 @@ fn bounded_pool_caps_frames_in_flight() {
     piper.join().unwrap();
 }
 
-/// MEM-8: a pipeline whose node cannot hold one item's worth of a budget
+/// A pipeline whose node cannot hold one item's worth of a budget
 /// does not start.
 #[test]
 fn start_is_refused_when_one_item_cannot_fit() {
@@ -391,7 +391,7 @@ fn start_is_refused_when_one_item_cannot_fit() {
     ));
 }
 
-/// MEM-8: a holds frames and waits for candidates, b holds candidates and
+/// `a` holds frames and waits for candidates, `b` holds candidates and
 /// waits for frames. The pipeline says so instead of hanging.
 #[test]
 fn budget_deadlock_is_reported_with_holders_and_waiters() {
@@ -544,7 +544,7 @@ fn abort_with_a_hundred_workers_blocked_returns_quickly() {
     });
 }
 
-/// MEM-6: a node that is held up on a budget is reported as memory-bound and
+/// A node that is held up on a budget is reported as memory-bound and
 /// is not given more workers, under either scaler.
 #[test]
 fn scalers_do_not_grow_a_memory_bound_node() {
@@ -609,7 +609,7 @@ fn scalers_do_not_grow_a_memory_bound_node() {
     }
 }
 
-/// OBS-4: the new counters are in the CSV log, described by its manifest.
+/// The new counters are in the CSV log, described by its manifest.
 #[test]
 fn csv_log_has_the_budget_columns() {
     let path = std::env::temp_dir().join(format!(

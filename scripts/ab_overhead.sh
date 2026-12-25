@@ -4,12 +4,12 @@
 #
 #   scripts/ab_overhead.sh [base-ref] [rounds] [-- cargo feature flags for the candidate]
 #
-# Defaults: base `next`, 7 rounds. Prints, per case, the median ns/item of
+# Defaults: base `master`, 7 rounds. Prints, per case, the median ns/item of
 # each build and the difference. Uses `examples/overhead_bench.rs`; a base
 # revision without that example gets it copied in.
 set -euo pipefail
 
-base=${1:-next}
+base=${1:-master}
 rounds=${2:-7}
 shift $(( $# >= 2 ? 2 : $# )) || true
 [[ "${1:-}" == "--" ]] && shift

@@ -2362,18 +2362,18 @@ fn spreading_stays_off_on_one_queue_where_it_is_slower() {
 #[test]
 fn a_device_retired_mid_probe_frees_the_probe_for_the_others() {
     // Device 0 starts first, probes first, and fails while probing; device
-    // 1 starts 300 ms later and must still get to probe. Whether device 0
-    // has started a probe by its 45th collect depends on timing, so that
+    // 1 starts 450 ms later and must still get to probe. Whether device 0
+    // has started a probe by its 90th collect depends on timing, so that
     // part is tried again; the exactly-once check never is.
     support::load_sensitive("a device retired mid-probe frees the probe", || {
         let first = Fake::<Vec<u64>>::new(3, 256, Duration::ZERO)
             .serial()
             .costing(micros_cost(1_000, 8.0))
-            .with(Faults { fail_collect_at: Some(45), ..Faults::default() });
+            .with(Faults { fail_collect_at: Some(90), ..Faults::default() });
         let second = Fake::<Vec<u64>>::new(3, 256, Duration::ZERO)
             .serial()
             .costing(micros_cost(1_000, 8.0))
-            .late(Duration::from_millis(300));
+            .late(Duration::from_millis(450));
         let mut config = quick_tune(false);
         config.on_error = OnDeviceError::Retire;
         let n = 150_000;

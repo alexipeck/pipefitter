@@ -49,7 +49,14 @@ Piper is not on crates.io yet. Depend on it from Git, pinned to a revision:
 piper = { git = "https://github.com/alexipeck/piper", rev = "<commit>" }
 ```
 
-Pin a revision that has what you use: device nodes, weights and run-time tuning are newer than some published revisions.
+Take the newest commit of `master` for the revision; [CHANGELOG.md](CHANGELOG.md) says what changed since an earlier one. Piper needs Rust 1.95 or later and is tested on Linux and macOS.
+
+[Optional features](#optional-cargo-features) are named in the same line, here device nodes and the choice of kanal over crossbeam channels:
+
+```toml
+piper = { git = "https://github.com/alexipeck/piper", rev = "<commit>", features = ["device"] }
+piper = { git = "https://github.com/alexipeck/piper", rev = "<commit>", default-features = false, features = ["channel-kanal"] }
+```
 
 The quickest way in is a parallel map, with results returned in input order:
 
@@ -93,6 +100,8 @@ let output = builder.add_node(parsed, score);
 let piper = Piper::start(PiperConfig::default(), builder.finish(output))?;
 let scores: Vec<u64> = piper.run_all(lines)?; // send all, drain, join
 ```
+
+When a stage returns an error or panics, the run stops: `run_all` returns that error, with the node's name, instead of the outputs. With `Piper::start` and your own sending and receiving, `send` and `recv` then return errors and `join()` says what failed, so always call `join()`. A stage can also [skip or report a failed item](#optional-cargo-features) and go on (`error-policy`).
 
 Run [`examples/quickstart.rs`](examples/quickstart.rs) to see it, along with the expensive stage growing its worker count:
 
@@ -181,7 +190,7 @@ Nothing below is on by default. A feature that is not enabled is not compiled, a
 | `epoch-data` | `EpochSender::set_epoch_data`, `NodeContext::epoch_data_ref` / `epoch_data`, `EpochReceiver::recv_epoch_with_data` / `last_epoch_data` |
 | `error-policy` | `on_error(OnError::Skip / Report)`, `error_limit`, `Piper::errors`, `Piper::error_counts` |
 | `feeder` | `feeder_link`, a feeder-crate queue for one link |
-| `channel-kanal` | kanal channels instead of crossbeam (with `--no-default-features`) |
+| `channel-kanal` | kanal channels instead of crossbeam (with `default-features = false`). If anything in the build turns it on beside the default, every pipeline in the program uses kanal. |
 
 ## Making it run well
 
@@ -860,7 +869,7 @@ if let Some(score) = snapshot.node("score") {
 | `snapshot.total_active_workers`, `global_worker_cap` | Workers over all nodes, and the cap. |
 | `snapshot.process_rss_bytes` | The process's resident memory. |
 
-`PiperConfig::default().csv_telemetry(TelemetryLogConfig::new("run.csv"))` writes the same data to a CSV file. The file must not exist yet: `Piper::start` fails with `PiperError::Telemetry` rather than overwrite an earlier run's, so give each run a name of its own. It starts with a version line (`# piper-telemetry-log-v2`) and a JSON manifest that names every column's node or link and metric. `piper::telemetry_log::TelemetryLog::read("run.csv")` reads it back: `log.node_column("score", "active_threads")` finds a column and `log.numbers(column)` gives its values.
+`PiperConfig::default().csv_telemetry(TelemetryLogConfig::new("run.csv"))` writes the same data to a CSV file. The file must not exist yet: `Piper::start` fails with `PiperError::Telemetry` rather than overwrite an earlier run's, so give each run a name of its own. It starts with a version line (`# piper-telemetry-log-v2`) and a JSON manifest that names every column's node or link and metric. `piper::telemetry_log::TelemetryLog::read("run.csv")` reads it back: `log.node_column("score", "active_threads")` finds a column and `log.numbers(column)` gives its values. To look at a log, open [`tools/csv-viewer.html`](tools/csv-viewer.html) in a browser and choose the file; the page loads its plotting library from a CDN.
 
 ### Channel backends
 
