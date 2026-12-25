@@ -45,6 +45,12 @@ Fixed, scaling:
 - `set_worker_limits` could not raise an anchor above the maximum in its graph, and a `fixed_threads` node did not get its workers back after a cap or limit was lifted.
 - A device node waited on its oldest slot while others stood finished. It now refills those (feature `device`).
 
+Fixed, device nodes (feature `device`):
+- A panic in a device's factory, in `capacity`, in a weight function, in the text of an error or in a drop could leave work running on buffers that were already freed, or end the run without saying what had panicked. Every one of them now waits for the busy slots first, and the run fails with the panic's message.
+- The tuner's limit on probes stretched with a window that had spanned a lull, and probes then stopped for minutes. A window's length now comes from the time the device was busy with it.
+- A larger size at which submissions no longer kept the device full was dropped as unmeasured even when it was faster, and was tried again and again. It is now judged by its throughput, and a probe that could not be measured is followed by a longer pause.
+- `TuneConfig` values that switched the tuner off without a word are raised to the least that works: a `dwell` below 3, and a `dead_band` that is negative or not a number.
+
 Changed (breaking):
 - `PiperControl::set_worker_limits` on an external node or a weighted branch returns the new `ControlError::NotScaled`. It used to return `Ok` and do nothing.
 - `Piper::start` returns `PiperError::InvalidGraph` for a scaling policy with a figure that cannot work (not a number, negative, a ratio outside its range). It used to run with it.

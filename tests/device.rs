@@ -973,6 +973,125 @@ fn an_error_waits_for_the_other_busy_slots_before_dropping_them() {
     }
 }
 
+/// Which of the caller's own code panics, beside the calls that run the
+/// device.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Rude {
+    Capacity,
+    /// The error's `Display`.
+    Display,
+    /// The function given to `spawn_with`.
+    MapError,
+    DropOfSlot,
+    DropOfDevice,
+}
+
+struct RudeError(Rude, String);
+
+impl std::fmt::Debug for RudeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+
+impl std::fmt::Display for RudeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        assert!(self.0 != Rude::Display, "rude Display");
+        f.write_str(&self.1)
+    }
+}
+
+struct RudeSlot(Rude, Slot);
+
+impl Drop for RudeSlot {
+    fn drop(&mut self) {
+        assert!(self.0 != Rude::DropOfSlot, "rude DropOfSlot");
+    }
+}
+
+struct RudeDevice(Rude, Fake);
+
+impl Drop for RudeDevice {
+    fn drop(&mut self) {
+        assert!(self.0 != Rude::DropOfDevice, "rude DropOfDevice");
+    }
+}
+
+impl Device for RudeDevice {
+    type In = u64;
+    type Unit = u64;
+    type Out = u64;
+    type Slot = RudeSlot;
+    type Error = RudeError;
+
+    fn slots(&mut self) -> Result<Vec<RudeSlot>, RudeError> {
+        let slots = self.1.slots().unwrap();
+        Ok(slots.into_iter().map(|slot| RudeSlot(self.0, slot)).collect())
+    }
+    fn capacity(&self) -> usize {
+        assert!(self.0 != Rude::Capacity, "rude Capacity");
+        self.1.capacity()
+    }
+    fn unpack(item: u64, units: &mut Units<'_, u64>) {
+        units.push(item);
+    }
+    fn submit(&mut self, slot: &mut RudeSlot, items: &[u64]) -> Result<(), RudeError> {
+        self.1.submit(&mut slot.1, items).map_err(|error| RudeError(self.0, error))
+    }
+    fn poll(&mut self, slot: &mut RudeSlot) -> Result<bool, RudeError> {
+        self.1.poll(&mut slot.1).map_err(|error| RudeError(self.0, error))
+    }
+    fn wait(&mut self, slot: &mut RudeSlot, timeout: Duration) -> Result<bool, RudeError> {
+        self.1.wait(&mut slot.1, timeout).map_err(|error| RudeError(self.0, error))
+    }
+    fn collect(&mut self, slot: &mut RudeSlot, items: &[u64], out: &mut Emit<'_, u64>) -> Result<(), RudeError> {
+        self.1.collect(&mut slot.1, items, out).map_err(|error| RudeError(self.0, error))
+    }
+}
+
+/// A panic in the caller's code outside the device's calls ends the run like
+/// one in them: with its text, and not before the slots in flight are done.
+#[test]
+fn a_panic_anywhere_waits_for_the_busy_slots_and_says_what_it_was() {
+    use Rude::*;
+    for rude in [Capacity, Display, MapError, DropOfSlot, DropOfDevice] {
+        for on_error in [OnDeviceError::Fail, OnDeviceError::Retire] {
+            // Submissions 1 and 2 are still running (50 ms) when 3 fails,
+            // where a failure is what brings the panic about.
+            let fails = matches!(rude, Display | MapError);
+            let fake = Fake::new(4, 8, Duration::from_millis(50)).with(Faults {
+                fail_submit_at: fails.then_some(3),
+                ..Faults::default()
+            });
+            let busy = Arc::clone(&fake.dropped_busy);
+            let mut builder = PipelineGraphBuilder::<u64, String>::new();
+            let input = builder.input();
+            let (output, token) = builder.add_external_node::<u64, u64>(input, "fake-gpu");
+            let mut piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
+            let handle = device::spawn_with(
+                piper.take_external_node(token),
+                vec![move || Ok(RudeDevice(rude, fake))],
+                DeviceConfig { on_error, ..DeviceConfig::default() },
+                move |_, error| {
+                    assert!(rude != MapError, "rude MapError");
+                    format!("{error:?}")
+                },
+            );
+            let outcome = run(Run { piper, handle }, 40, || {});
+            let wanted = format!("rude {rude:?}");
+            assert!(
+                matches!(&outcome.joined, Err(PiperError::NodePanicked { message, .. }) if message.contains(&wanted)),
+                "{rude:?} {on_error:?}: {:?}",
+                outcome.joined
+            );
+            assert_eq!(busy.load(Ordering::SeqCst), 0, "{rude:?} {on_error:?}: busy slot dropped");
+            let stats = &outcome.stats[0];
+            assert!(stats.failed, "{rude:?} {on_error:?}: {stats:?}");
+            assert!(stats.error.is_some(), "{rude:?} {on_error:?}: {stats:?}");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Units: inputs that unpack into several units.
 
@@ -2039,18 +2158,45 @@ fn tuning_finds_a_cliff() {
     });
 }
 
+/// Submissions that take long beside the window given: a window lasts for
+/// its completions then, many times the window's length. A probe has to be
+/// given the time that eight of those take.
+#[test]
+fn tuning_probes_with_submissions_that_take_long() {
+    support::load_sensitive("tuning probes with long submissions", || {
+        // Windows of 32 submissions of 3 ms, where 5 ms were asked for.
+        let config = DeviceConfig {
+            sizing: device::Sizing::Tune(device::TuneConfig {
+                window: Duration::from_millis(5),
+                window_completions: 32,
+                dwell: 3,
+                ..device::TuneConfig::default()
+            }),
+            ..DeviceConfig::default()
+        };
+        let fake = Fake::<Vec<u64>>::new(3, 16, Duration::ZERO).serial().exact().costing(micros_cost(3_000, 0.0));
+        let n = 20_000;
+        let outcome = run_leases(start_leases(vec![lease_boxed(fake)], config), leases(n, 16));
+        assert!(outcome.joined.is_ok(), "{:?}", outcome.joined);
+        check(&outcome, n);
+        let tuning = outcome.stats[0].tuning.as_ref().unwrap();
+        support::expect(!tuning.recent.is_empty(), || format!("no probe was finished: {tuning:?}"))
+    });
+}
+
 #[test]
 fn tuning_with_weights_sends_a_unit_heavier_than_the_target_alone() {
-    // Weights 1 to 5, and every 499th unit weighs 200. Units beyond 24 in a
-    // batch cost five times as much, so the target falls far below 200; a
-    // heavy unit must then still go out, alone, and everything exactly once.
+    // Weights 1 to 5, and every 499th unit weighs 200. Each unit beyond 24
+    // in a batch costs more than the one before, so the target falls far
+    // below 200, each step of the way a clear gain; a heavy unit must then
+    // still go out, alone, and everything exactly once.
     // Whether the tuner finds the lower target in the units given depends
     // on timing (on a busy machine it has settled at 256), so that part is
     // tried again; the counts and the capacity never are.
     support::load_sensitive("a unit heavier than the target goes out alone", || {
         let cost = |n: usize, _| {
             let beyond = n.saturating_sub(24) as f64;
-            Duration::from_micros(500 + (20.0 * (n as f64 - beyond) + 100.0 * beyond) as u64)
+            Duration::from_micros(500 + (20.0 * n as f64 + 2.0 * beyond * beyond) as u64)
         };
         let (factory, seen) = weighted(Fake::new(3, 256, Duration::ZERO).serial().exact().costing(cost), None);
         let units: Vec<u64> = (0..60_000u64).map(|x| if x % 499 == 0 { ENCODED + 200 } else { x }).collect();

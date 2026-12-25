@@ -93,8 +93,8 @@ impl Lock {
 pub(crate) struct Params {
     /// B must beat A by more than this share, in both pairs, to move.
     pub dead_band: f64,
-    /// Counting windows to hold before a probe; doubled after each probe
-    /// that changes nothing, up to `max_dwell`.
+    /// Counting windows to hold before a probe, at least [`DWELL_LEAST`];
+    /// doubled after each probe that changes nothing, up to `max_dwell`.
     pub dwell: u32,
     pub max_dwell: u32,
 }
@@ -109,6 +109,12 @@ impl Default for Params {
     }
 }
 
+/// The fewest windows from which a hold can tell the noise.
+pub(crate) const DWELL_LEAST: u32 = 3;
+/// How far windows may be apart, relative, whatever the dead band: with a
+/// dead band of zero every real device would be too noisy to tune, and every
+/// hold a drift.
+const TOLERANCE_LEAST: f64 = 0.1;
 /// A probe that has not finished within this many windows (skipped and
 /// unclean ones included) is void.
 const PROBE_LIMIT: u32 = 10;
@@ -219,6 +225,11 @@ impl Climber {
         &self.stats
     }
 
+    #[cfg(test)]
+    pub(crate) fn params(&self) -> Params {
+        self.params
+    }
+
     pub(crate) fn is_probing(&self) -> bool {
         matches!(self.mode, Mode::Probe { .. })
     }
@@ -302,8 +313,16 @@ impl Climber {
                 }
             }
             Mode::Probe { b, pos, mut windows, spent } => {
-                if !counts {
-                    // The load changed under the probe: go home.
+                // At B a device may outrun its supply: its batches are no
+                // longer full, or it waits for work. What it did is then the
+                // least it can do there, and if that beats A, which counted,
+                // B is better.
+                let outran = matches!(pos, 1 | 2) && window.metric > windows[0] * self.band();
+                if !counts && !outran {
+                    // The load changed under the probe: go home. Where this
+                    // happens to every probe (a device at the edge of being
+                    // the limit) they get fewer.
+                    self.dwell = (self.dwell * 2).min(self.params.max_dwell);
                     self.void_probe(lock);
                     return;
                 }
@@ -316,9 +335,7 @@ impl Climber {
                 self.stats.last_metric = window.metric;
                 windows[pos as usize] = window.metric;
                 if pos == 3 {
-                    // The margin widens with the measured noise, so a small
-                    // gain must be clear of it and a large one still shows.
-                    let band = 1.0 + self.params.dead_band + self.noise;
+                    let band = self.band();
                     let wins = windows[1] > windows[0] * band && windows[2] > windows[3] * band;
                     self.finish_probe(b, windows, wins, lock);
                 } else {
@@ -327,6 +344,17 @@ impl Climber {
                 }
             }
         }
+    }
+
+    /// What B over A has to be. The margin widens with the measured noise,
+    /// so a small gain must be clear of it and a large one still shows.
+    fn band(&self) -> f64 {
+        1.0 + self.params.dead_band + self.noise
+    }
+
+    /// How far windows may be apart before they count as noisy or drifting.
+    fn tolerance(&self) -> f64 {
+        (2.0 * self.params.dead_band).max(TOLERANCE_LEAST)
     }
 
     fn check_probe_limit(&mut self, lock: &Lock) {
@@ -344,7 +372,7 @@ impl Climber {
         let Some(baseline) = self.baseline else {
             return false;
         };
-        if baseline > 0.0 && (metric / baseline - 1.0).abs() > 2.0 * self.params.dead_band {
+        if baseline > 0.0 && (metric / baseline - 1.0).abs() > self.tolerance() {
             self.drift_run += 1;
         } else {
             self.drift_run = 0;
@@ -385,7 +413,7 @@ impl Climber {
             self.noise_n = self.noise_n * NOISE_DECAY + (n - 1) as f64;
             self.noise = (self.noise_sum / (2.0 * self.noise_n)).sqrt();
             self.baseline = Some(mean);
-            if self.noise > 2.0 * self.params.dead_band {
+            if self.noise > self.tolerance() {
                 self.start_hold(self.dwell, TuneState::TooNoisy);
                 return;
             }
@@ -771,6 +799,65 @@ mod tests {
         assert_eq!(c.setting(), 3, "back home");
         assert_eq!(c.stats().voided, 1);
         assert!(!lock.held_by_other(1), "lock released");
+    }
+
+    /// Feeds windows of `metric(setting)`, which count where `counts` says.
+    fn feed(c: &mut Climber, windows: usize, metric: impl Fn(usize) -> f64, counts: impl Fn(usize) -> bool) {
+        let lock = Lock::default();
+        for _ in 0..windows {
+            let at = c.setting();
+            c.window(Window { metric: metric(at), counts: counts(at), clean: true, cut: false }, &lock);
+        }
+    }
+
+    #[test]
+    fn a_step_at_which_the_device_outruns_its_supply_is_taken() {
+        // At 1 the device is the limit. At 2 and 3 it is a fifth faster, more
+        // than arrives, so its batches are not full and no window counts.
+        let mut c = Climber::new(0, vec![1, 2, 3], 0, Params::default());
+        feed(&mut c, 400, |at| if at == 1 { 1.0 } else { 1.2 }, |at| at == 1);
+        assert_eq!((c.setting(), c.stats().moves), (2, 1), "{:?}", c.stats());
+    }
+
+    #[test]
+    fn probes_that_always_have_to_be_given_up_get_fewer() {
+        // The step above is no faster, and its windows do not count.
+        let mut c = Climber::new(0, vec![1, 2, 3], 0, Params::default());
+        feed(&mut c, 2_000, |_| 1.0, |at| at == 1);
+        let stats = c.stats();
+        assert_eq!((c.setting(), stats.moves), (1, 0), "{stats:?}");
+        // A probe each 8 + 3 windows without the backing off: 180 of them.
+        assert!((5..=40).contains(&stats.voided), "{stats:?}");
+    }
+
+    #[test]
+    fn a_dead_band_of_zero_takes_small_gains_and_not_noise() {
+        let params = Params { dead_band: 0.0, dwell: DWELL_LEAST, ..Params::default() };
+        let mut ended = [0; 2];
+        for (side, gain) in [1.0, 1.05].into_iter().enumerate() {
+            for seed in 0..50 {
+                let mut rng = Rng(seed * 2654435761 + 1);
+                let lock = Lock::default();
+                let mut c = Climber::new(0, vec![1, 2], 0, params);
+                for _ in 0..400 {
+                    let metric = (1.0 + 0.01 * rng.normal()) * if c.setting() == 2 { gain } else { 1.0 };
+                    c.window(Window { metric, counts: true, clean: true, cut: false }, &lock);
+                }
+                assert_ne!(c.stats().state, TuneState::TooNoisy);
+                ended[side] += usize::from(c.setting() == 2);
+            }
+        }
+        // Between equals it stays or moves by chance; five per cent it finds.
+        assert!(ended[1] >= 48, "{ended:?}");
+        // Noise beyond any use is still told.
+        let mut c = Climber::new(0, vec![1, 2], 0, params);
+        let mut rng = Rng(5);
+        let lock = Lock::default();
+        for _ in 0..DWELL_LEAST {
+            let metric = 1.0 + 0.5 * rng.next();
+            c.window(Window { metric, counts: true, clean: true, cut: false }, &lock);
+        }
+        assert_eq!(c.stats().state, TuneState::TooNoisy, "{:?}", c.stats());
     }
 
     #[test]

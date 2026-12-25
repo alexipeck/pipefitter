@@ -464,10 +464,14 @@ pub struct TuneConfig {
     /// `spread_window_completions` instead.
     pub window_completions: u32,
     /// A setting must beat the current one by this share (plus the measured
-    /// noise) in both pairs of a probe to be taken.
+    /// noise) in both pairs of a probe to be taken (default 0.05). 0 takes
+    /// any gain that is clear of the noise. A negative value counts as 0,
+    /// NaN as the default.
     pub dead_band: f64,
-    /// Windows to hold before probing; doubled when a probe changes
-    /// nothing, up to `max_dwell`.
+    /// Windows to hold before probing (default 8); doubled when a probe
+    /// changes nothing or has to be given up, up to `max_dwell`. The noise a
+    /// gain has to be clear of is measured from them, for which it takes
+    /// three: a smaller value is raised to 3.
     pub dwell: u32,
     /// The most windows to hold between probes, however often `dwell` has
     /// doubled (default 64). Also how many windows a tuner stays frozen
@@ -931,6 +935,12 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+/// Calls user code whose panic is to be reported like any other of the
+/// device's, as text.
+fn guarded<T>(user_code: impl FnOnce() -> T) -> Result<T, String> {
+    catch_unwind(AssertUnwindSafe(user_code)).map_err(panic_message)
+}
+
 fn run_device<D, F, E, M>(
     index: usize,
     node: ExternalNode<D::In, D::Out, E>,
@@ -951,29 +961,33 @@ fn run_device<D, F, E, M>(
     // it as computing until its slots exist.
     let starting = node.busy();
     let mut ready = Ready { shared: &shared, marked: false };
-    let made = catch_unwind(AssertUnwindSafe(factory));
-    if let Ok(Ok(made)) = &made {
-        let capacity = made.capacity().max(1);
+    let made = guarded(|| {
+        factory().map(|made| {
+            let capacity = made.capacity().max(1);
+            (made, capacity)
+        })
+    });
+    if let Ok(Ok((_, capacity))) = made {
         shared.min_capacity.fetch_min(capacity, Ordering::AcqRel);
     }
     ready.mark();
     let exit = match made {
-        Ok(Ok(made)) => {
+        Ok(Ok((made, capacity))) => {
             let device = device.insert(made);
-            match catch_unwind(AssertUnwindSafe(|| {
-                drive(index, device, &mut work, &node, &config, &shared, &counters, starting)
-            })) {
+            match guarded(|| {
+                drive(index, device, capacity, &mut work, &node, &config, &shared, &counters, starting)
+            }) {
                 Ok(exit) => exit,
-                Err(payload) => Exit::Failed(Failure::Panic(panic_message(payload))),
+                Err(message) => Exit::Failed(Failure::Panic(message)),
             }
         }
         Ok(Err(error)) => {
             drop(starting);
             Exit::Failed(Failure::Error(error))
         }
-        Err(payload) => {
+        Err(message) => {
             drop(starting);
-            Exit::Failed(Failure::Panic(panic_message(payload)))
+            Exit::Failed(Failure::Panic(message))
         }
     };
     // A probe this device had running must not hold the node's lock after
@@ -981,8 +995,7 @@ fn run_device<D, F, E, M>(
     shared.tune_lock.release(2 * index);
     shared.tune_lock.release(2 * index + 1);
     let blame = work.blame;
-    let held = work.take_units(blame);
-    work.scratch.clear();
+    let mut held = work.take_units(blame);
     counters.pending.store(0, Ordering::Relaxed);
 
     // Hand units on (or decide to fail) before waiting for the slots, so a
@@ -995,14 +1008,30 @@ fn run_device<D, F, E, M>(
             shared.changed.notify_all();
             None
         }
-        Exit::Failed(failure) => {
+        Exit::Failed(mut failure) => {
             counters.failed.store(true, Ordering::Relaxed);
-            let message = match &failure {
-                Failure::Error(error) => error.to_string(),
-                Failure::Panic(message) => format!("panicked: {message}"),
-                Failure::Stuck(busy) => stuck_message(*busy),
+            // The rest of this function runs with work in flight, so no
+            // panic of the caller's code may pass through it: the slots
+            // would be dropped without waiting for them. It ends the run as
+            // a panic of the device does.
+            let described = match &failure {
+                Failure::Error(error) => guarded(|| error.to_string()),
+                Failure::Panic(message) => Ok(format!("panicked: {message}")),
+                Failure::Stuck(busy) => Ok(stuck_message(*busy)),
             };
+            let message = described.unwrap_or_else(|panic| {
+                let message = format!("panicked: {panic}");
+                failure = Failure::Panic(panic);
+                message
+            });
             *counters.error.lock() = Some(message);
+            let weight = match guarded(|| held.iter().map(|held| D::weight(&held.unit)).sum::<usize>()) {
+                Ok(weight) => weight,
+                Err(panic) => {
+                    failure = Failure::Panic(panic);
+                    0
+                }
+            };
 
             let mut state = shared.state.lock();
             state.alive -= 1;
@@ -1023,9 +1052,7 @@ fn run_device<D, F, E, M>(
                     state.since = Some(Instant::now());
                 }
                 // Handed-back units go first: they are the oldest.
-                let mut weight = 0;
-                for held in held.into_iter().rev() {
-                    weight += D::weight(&held.unit);
+                for held in std::mem::take(&mut held).into_iter().rev() {
                     state.queue.push_front(held);
                 }
                 shared.queued_weight.fetch_add(weight, Ordering::Release);
@@ -1042,7 +1069,10 @@ fn run_device<D, F, E, M>(
     };
     if let Some(failure) = failure {
         match failure {
-            Failure::Error(error) => node.fail(map_err(index, error)),
+            Failure::Error(error) => match guarded(|| map_err(index, error)) {
+                Ok(error) => node.fail(error),
+                Err(panic) => node.fail_panicked(format!("device {index}: {panic}")),
+            },
             Failure::Panic(message) => node.fail_panicked(format!("device {index}: {message}")),
             Failure::Stuck(busy) => {
                 node.fail_stuck(format!("device {index}: {}", stuck_message(busy)))
@@ -1055,14 +1085,36 @@ fn run_device<D, F, E, M>(
         leaked = settle(device, &mut work, &config, &counters);
     }
     counters.in_flight.store(0, Ordering::Relaxed);
-    drop(work);
+    // Slots before the device, whatever their own drops do. One at a time: a
+    // second panic while a list of them is dropped would end the process.
+    let mut dropped = guarded(|| drop(held));
+    for slot in work.free.drain(..) {
+        dropped = dropped.and(guarded(|| drop(slot)));
+    }
+    dropped = dropped.and(guarded(|| drop(work)));
     if leaked {
         // The device's context may own the work still running in a leaked
         // slot; dropping it could free what that work writes into.
         counters.leaked_device.store(true, Ordering::Relaxed);
         std::mem::forget(device);
+        report_drop(&node, &counters, index, dropped);
     } else {
-        drop(device);
+        report_drop(&node, &counters, index, dropped.and(guarded(|| drop(device))));
+    }
+}
+
+/// Fails the run for a panic in a drop at the end, as for any other panic of
+/// a device.
+fn report_drop<I, O, E>(node: &ExternalNode<I, O, E>, counters: &Counters, index: usize, dropped: Result<(), String>)
+where
+    I: Send + 'static,
+    O: Send + 'static,
+    E: Debug + Display + Send + 'static,
+{
+    if let Err(panic) = dropped {
+        counters.failed.store(true, Ordering::Relaxed);
+        counters.error.lock().get_or_insert_with(|| format!("panicked: {panic}"));
+        node.fail_panicked(format!("device {index}: {panic}"));
     }
 }
 
@@ -1175,7 +1227,8 @@ struct Tuning {
 }
 
 /// A probe that has not finished within this many typical windows of its
-/// tuner is abandoned (it needs about seven).
+/// tuner is abandoned (it needs eight: two of A and two of B, and after
+/// each change of setting one with old work in it and one to settle).
 const PROBE_WINDOWS: f64 = 30.0;
 
 /// Every slot busy for at least this share of a window: the device was the
@@ -1191,10 +1244,11 @@ const FULL_GATE: f64 = 0.75;
 impl Tuning {
     fn new(index: usize, capacity: usize, config: &TuneConfig, busy: u64) -> Self {
         let floor = config.floor.unwrap_or(capacity / 16).max(1).min(capacity);
+        let default = tune::Params::default();
         let params = tune::Params {
-            dead_band: config.dead_band,
-            dwell: config.dwell.max(1),
-            max_dwell: config.max_dwell.max(config.dwell.max(1)),
+            dead_band: if config.dead_band.is_nan() { default.dead_band } else { config.dead_band.max(0.0) },
+            dwell: config.dwell.max(tune::DWELL_LEAST),
+            max_dwell: config.max_dwell.max(config.dwell).max(tune::DWELL_LEAST),
         };
         let sizer = tune::ladder(capacity, floor).map(|ladder| {
             let top = ladder.len() - 1;
@@ -1219,10 +1273,13 @@ impl Tuning {
         }
     }
 
-    /// The longest a window may count as for the abandon limit, so one
-    /// window that spanned a lull cannot stretch it to minutes.
-    fn max_window_secs(&self) -> f64 {
-        4.0 * self.config.window.as_secs_f64()
+    /// How long windows take, `secs` being the last. One window that spanned
+    /// a lull counts for a few at most, so that it cannot stretch the limit
+    /// on a probe to minutes; where submissions take so long that all
+    /// windows are long, the figure gets there within a hold or two.
+    fn window_secs(&self, before: f64, secs: f64) -> f64 {
+        let most = 4.0 * before.max(self.config.window.as_secs_f64());
+        0.8 * before + 0.2 * secs.min(most)
     }
 
     /// Called every pass of the loop: abandons a probe whose windows have
@@ -1278,7 +1335,6 @@ impl Tuning {
         let now = Instant::now();
         let mut changed = false;
         let clean = flight_generation == self.generation;
-        let max_window = self.max_window_secs();
         if let Some(sizer) = self.sizer.as_mut() {
             let w = &mut self.size;
             w.weight += weight as u64;
@@ -1315,8 +1371,9 @@ impl Tuning {
                     changed = true;
                     *counters.spreading.lock() = Some(spreader.stats().clone());
                 }
-                self.size_window_secs = 0.8 * self.size_window_secs + 0.2 * secs.min(max_window);
                 *counters.tuning.lock() = Some(sizer.stats().clone());
+                self.size_window_secs = self.window_secs(self.size_window_secs, secs);
+                let w = &mut self.size;
                 *w = SizeWindow { start: now, busy_at_start: busy, weight: 0, completions: 0, full: 0, clean: true };
             }
         }
@@ -1335,9 +1392,10 @@ impl Tuning {
                 let metric = if w.weighted_secs > 0.0 { w.weight / w.weighted_secs } else { 0.0 };
                 let window = tune::Window { metric, counts: true, clean: w.clean, cut: false };
                 changed |= spreader.window(window, lock);
-                self.spread_window_secs = 0.8 * self.spread_window_secs
-                    + 0.2 * now.duration_since(w.start).as_secs_f64().min(max_window);
                 *counters.spreading.lock() = Some(spreader.stats().clone());
+                let secs = now.duration_since(w.start).as_secs_f64();
+                self.spread_window_secs = self.window_secs(self.spread_window_secs, secs);
+                let w = &mut self.spread;
                 *w = SpreadWindow { start: now, weight: 0.0, weighted_secs: 0.0, completions: 0, clean: true };
             }
         }
@@ -1397,6 +1455,7 @@ where
 fn drive<D, E>(
     index: usize,
     device: &mut D,
+    capacity: usize,
     work: &mut Work<D>,
     node: &ExternalNode<D::In, D::Out, E>,
     config: &DeviceConfig,
@@ -1408,7 +1467,6 @@ where
     D: Device,
     E: Debug + Display + Send + 'static,
 {
-    let capacity = device.capacity().max(1);
     let max_units = device.max_units();
     let mut limits = Limits {
         capacity,
@@ -2027,7 +2085,9 @@ mod tests {
         let lock = tune::Lock::default();
         let mut tuning = Tuning::new(0, 256, &config, 0);
         let steady = tune::Window { metric: 1.0, counts: true, clean: true, cut: false };
-        tuning.spreader.as_mut().unwrap().window(steady, &lock);
+        (0..tune::DWELL_LEAST).for_each(|_| {
+            tuning.spreader.as_mut().unwrap().window(steady, &lock);
+        });
         assert!(tuning.spreader.as_ref().unwrap().is_probing());
         let generation = tuning.generation;
         let start = Instant::now();
@@ -2054,7 +2114,9 @@ mod tests {
         let mut tuning = Tuning::new(0, 256, &config, 0);
         let spreader = tuning.spreader.as_mut().unwrap();
         let steady = tune::Window { metric: 1.0, counts: true, clean: true, cut: false };
-        spreader.window(steady, &lock);
+        (0..tune::DWELL_LEAST).for_each(|_| {
+            spreader.window(steady, &lock);
+        });
         assert!(spreader.is_probing());
         tuning.spread_window_secs = 0.001;
         assert!(!tuning.tick(&lock, &counters));
@@ -2062,5 +2124,33 @@ mod tests {
         tuning.tick(&lock, &counters);
         assert!(!tuning.spreader.as_ref().unwrap().is_probing());
         assert!(lock.take(99), "the lock was freed");
+    }
+
+    #[test]
+    fn tuner_settings_that_would_switch_it_off_are_raised() {
+        let params = |change: fn(&mut TuneConfig)| {
+            let mut config = TuneConfig::default();
+            change(&mut config);
+            let tuning = Tuning::new(0, 256, &config, 0);
+            tuning.sizer.unwrap().params()
+        };
+        assert_eq!(params(|c| c.dwell = 1).dwell, 3);
+        assert_eq!(params(|c| (c.dwell, c.max_dwell) = (0, 0)).max_dwell, 3);
+        assert_eq!(params(|c| (c.dwell, c.max_dwell) = (20, 5)).max_dwell, 20);
+        assert_eq!(params(|c| c.dead_band = f64::NAN).dead_band, 0.05);
+        assert_eq!(params(|c| c.dead_band = -1.0).dead_band, 0.0);
+    }
+
+    #[test]
+    fn a_window_that_spanned_a_lull_does_not_stretch_the_limit_on_probes() {
+        let mut tuning = Tuning::new(0, 256, &TuneConfig::default(), 0);
+        let before = tuning.size_window_secs;
+        assert_eq!(before, 0.5);
+        assert!(tuning.window_secs(before, 3_600.0) <= 2.0 * before);
+        // Where every window takes ten seconds, that is what they take.
+        for _ in 0..16 {
+            tuning.size_window_secs = tuning.window_secs(tuning.size_window_secs, 10.0);
+        }
+        assert!(tuning.size_window_secs > 7.0, "{}", tuning.size_window_secs);
     }
 }

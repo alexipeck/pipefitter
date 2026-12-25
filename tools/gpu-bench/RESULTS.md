@@ -19,7 +19,7 @@ No run lost, duplicated or miscomputed a unit: every unit was checked exactly on
 
 **Real window noise is far below what the simulation assumed.** Held windows on `cliff` stayed within 0.5 % (1,078k to 1,083k units/s), `compute` within 0.1 %, `stream` within about 2.5 %. The simulation used 2 to 5 %. So on a dedicated GPU the 5 % dead band, not noise, sets what the tuner can see: it will not move for a gain under 5 % a step.
 
-**What watching costs once settled:** a probe about every 35 s (dwell growing), each spending two windows at a neighbour; on `cliff` about 0.5 % of throughput.
+**What watching costs once settled:** a probe about every 35 s (dwell growing), each with two measured windows at a neighbour (eight windows in all with those that settle after a change); on `cliff` about 0.5 % of throughput.
 
 ## Modes (job `cliff`, `Tune`)
 
