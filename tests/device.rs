@@ -1093,11 +1093,11 @@ fn a_panic_anywhere_waits_for_the_busy_slots_and_says_what_it_was() {
 }
 
 /// A unit whose drop panics once it is told to.
-struct RudeUnit(u64, Arc<AtomicBool>);
+struct RudeUnit(Arc<AtomicBool>);
 
 impl Drop for RudeUnit {
     fn drop(&mut self) {
-        assert!(!self.1.load(Ordering::SeqCst), "rude unit");
+        assert!(!self.0.load(Ordering::SeqCst), "rude unit");
     }
 }
 
@@ -1149,7 +1149,7 @@ fn units_that_all_panic_when_dropped_fail_the_run_and_not_the_process() {
         vec![move || Ok(device)],
         DeviceConfig::default(),
     );
-    let units = (0..32).map(|k| RudeUnit(k, Arc::clone(&rude))).collect();
+    let units = (0..32).map(|_| RudeUnit(Arc::clone(&rude))).collect();
     assert!(piper.sender().send(units).is_ok());
     let joined = piper.join();
     assert!(joined.is_err(), "{joined:?}");
@@ -1666,8 +1666,9 @@ fn measure_staging() {
 
 #[test]
 fn staging_fills_batches_behind_a_shallow_link() {
-    // The link in front holds two inputs of 64 units; a slot takes 256. With
-    // the default staging, batches are full; with none, about half.
+    // The link in front holds one input of 64 units and the two producers one
+    // each; a slot takes 256. With the default staging, batches are full; with
+    // none, a free slot finds three inputs at most.
     let full_share = |stage: Option<usize>| {
         let mut builder = PipelineGraphBuilder::<Vec<u64>, String>::new();
         let input = builder.input();
@@ -1686,12 +1687,12 @@ fn staging_fills_batches_behind_a_shallow_link() {
             .into_node_spec()
             .scalable_threads(2, 2),
         );
-        builder.bounded_link(made, 2);
+        builder.bounded_link(made, 1);
         let (output, token) = builder.add_external_node::<Vec<u64>, u64>(made, "fake-gpu");
         let mut piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
         let handle = device::spawn(
             piper.take_external_node(token),
-            vec![lease_boxed(Fake::new(1, 256, Duration::from_micros(500)).serial())],
+            vec![lease_boxed(Fake::new(1, 256, Duration::from_millis(5)).serial())],
             DeviceConfig { stage, ..DeviceConfig::default() },
         );
         let outcome = run_leases((piper, handle), leases(50_000, 64));
@@ -1700,14 +1701,15 @@ fn staging_fills_batches_behind_a_shallow_link() {
         let s = &outcome.stats[0];
         s.fill[4] as f64 / s.submissions as f64
     };
-    // Batches fill only while the producers outrun the device, which a busy
-    // machine can prevent.
+    // A busy machine can keep the producers from filling every batch, but
+    // without staging none fills on any machine.
     let _alone = support::alone();
     support::load_sensitive("staging fills batches", || {
         let staged = full_share(None);
         let unstaged = full_share(Some(0));
-        support::expect(staged > 0.9, || format!("full share with staging {staged}"))?;
-        support::expect(unstaged < 0.5, || format!("full share without staging {unstaged}"))
+        support::expect(staged > 0.25, || format!("full share with staging {staged}"))?;
+        println!("full share: {staged} with staging, {unstaged} without");
+        support::expect(unstaged < 0.1, || format!("full share without staging {unstaged}"))
     });
 }
 

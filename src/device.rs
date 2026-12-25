@@ -2071,7 +2071,9 @@ mod tests {
                 if tuning.sizer.as_ref().unwrap().stats().probes > 0 {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(1));
+                // Windows of one length: slept ones differ on a crowded
+                // machine, which reads as noise.
+                tuning.size.start = Instant::now() - Duration::from_millis(100);
                 // Never less than the window's length.
                 busy += 3_600_000_000;
                 for n in 0..8 {
@@ -2085,8 +2087,6 @@ mod tests {
         };
         assert_eq!(probes_with(0, 40), 0);
         assert_eq!(probes_with(5, 40), 0, "five of eight full");
-        // On a crowded machine the windows are of uneven length, which reads
-        // as noise, and it takes more of them.
         assert!(probes_with(6, 5_000) >= 1, "six of eight full");
     }
 

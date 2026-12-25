@@ -276,7 +276,7 @@ fn workload() -> Vec<Item> {
 struct ScalingRun {
     results: Vec<Reduced>,
     peak_workers: usize,
-    low_workers_after_peak: usize,
+    shrank: bool,
     keys_moved: u64,
     rebalances: u64,
 }
@@ -321,7 +321,10 @@ fn run_reduce(scaling: bool) -> ScalingRun {
     };
     let mut results = Vec::new();
     let mut peak = 0usize;
-    let mut low_after_peak = usize::MAX;
+    // From one look to the next: the peak may come with the last burst, after
+    // which nothing is left to shrink for.
+    let mut shrank = false;
+    let mut last = 0usize;
     while results.len() < 400 {
         match receiver.recv_timeout(Duration::from_millis(5)) {
             Ok(result) => results.push(result),
@@ -333,11 +336,9 @@ fn run_reduce(scaling: bool) -> ScalingRun {
             }
         }
         let threads = piper.get_telemetry().nodes[0].active_threads;
-        if threads > peak {
-            peak = threads;
-            low_after_peak = usize::MAX;
-        }
-        low_after_peak = low_after_peak.min(threads);
+        peak = peak.max(threads);
+        shrank |= threads < last;
+        last = threads;
     }
     feeder.join().unwrap();
     let snapshot = piper.get_telemetry();
@@ -348,7 +349,7 @@ fn run_reduce(scaling: bool) -> ScalingRun {
     ScalingRun {
         results,
         peak_workers: peak,
-        low_workers_after_peak: low_after_peak,
+        shrank,
         keys_moved: keys.keys_moved,
         rebalances: keys.rebalances,
     }
@@ -366,11 +367,7 @@ fn results_under_scaling_match_a_fixed_worker_count() {
         assert_eq!(scaled.results, fixed.results, "attempt {attempt}");
         // The run did scale, in both directions, and open keys did move.
         assert!(scaled.peak_workers >= 3, "peak {}", scaled.peak_workers);
-        assert!(
-            scaled.low_workers_after_peak < scaled.peak_workers,
-            "never shrank from {}",
-            scaled.peak_workers
-        );
+        assert!(scaled.shrank, "never shrank, peak {}", scaled.peak_workers);
         assert!(scaled.keys_moved > 0);
         assert!(scaled.rebalances >= 3, "rebalances {}", scaled.rebalances);
     }
