@@ -1534,12 +1534,13 @@ where
 
     /// Waits for the next input. `Closed` once no more can come: the
     /// upstream nodes have finished, or, for a stage reading the pipeline's
-    /// input, `shutdown()` was called and the input is empty.
+    /// input, `shutdown()` was called and the input is empty, or the pipeline
+    /// aborts (what is still queued there is then discarded).
     pub fn recv(&self) -> std::result::Result<In, RecvOutputError> {
         budget::adopt_pipeline(&self.abort);
         if self.is_input_stage {
             loop {
-                match self.recv_timeout(EXTERNAL_SHUTDOWN_POLL) {
+                match self.recv_timeout(Duration::MAX) {
                     Err(RecvOutputError::Timeout) => continue,
                     other => return other,
                 }
@@ -1550,6 +1551,30 @@ where
         epoch::unpack::<In>(input)
             .map(|(value, _)| value)
             .map_err(|_| RecvOutputError::TypeMismatch)
+    }
+
+    /// `recv_timeout` on the pipeline's input link. Senders outside the
+    /// pipeline keep that link open, so neither a shutdown nor an abort closes
+    /// it: both flags are looked at between short waits.
+    fn recv_pipeline_input(&self, duration: Duration) -> std::result::Result<Message, RecvOutputError> {
+        let end = wait_end(duration);
+        loop {
+            if self.abort.load(Ordering::Acquire) {
+                return Err(RecvOutputError::Closed);
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            match self.input.recv_timeout(left.min(EXTERNAL_SHUTDOWN_POLL)) {
+                Ok(input) => return Ok(input),
+                Err(LinkRecvError::Closed) => return Err(RecvOutputError::Closed),
+                Err(LinkRecvError::Timeout) if self.input_finished_by_shutdown() => {
+                    return Err(RecvOutputError::Closed);
+                }
+                Err(LinkRecvError::Timeout) if left <= EXTERNAL_SHUTDOWN_POLL => {
+                    return Err(RecvOutputError::Timeout);
+                }
+                Err(LinkRecvError::Timeout) => {}
+            }
+        }
     }
 
     /// True when a stage reading the pipeline's input should treat it as
@@ -1566,16 +1591,13 @@ where
     /// `Closed` when it cannot.
     pub fn recv_timeout(&self, duration: Duration) -> std::result::Result<In, RecvOutputError> {
         budget::adopt_pipeline(&self.abort);
-        let input = match self.input.recv_timeout(duration) {
-            Ok(input) => input,
-            Err(LinkRecvError::Closed) => return Err(RecvOutputError::Closed),
-            Err(LinkRecvError::Timeout) => {
-                return Err(if self.input_finished_by_shutdown() {
-                    RecvOutputError::Closed
-                } else {
-                    RecvOutputError::Timeout
-                });
-            }
+        let input = if self.is_input_stage {
+            self.recv_pipeline_input(duration)?
+        } else {
+            self.input.recv_timeout(duration).map_err(|error| match error {
+                LinkRecvError::Closed => RecvOutputError::Closed,
+                LinkRecvError::Timeout => RecvOutputError::Timeout,
+            })?
         };
         self.input_stats.drain();
         epoch::unpack::<In>(input)
@@ -1587,6 +1609,9 @@ where
     /// none is queued and more can still come, `Closed` when it cannot.
     pub fn try_recv(&self) -> std::result::Result<In, TryRecvOutputError> {
         budget::adopt_pipeline(&self.abort);
+        if self.is_input_stage && self.abort.load(Ordering::Acquire) {
+            return Err(TryRecvOutputError::Closed);
+        }
         let input = match self.input.try_recv() {
             Ok(input) => input,
             Err(LinkTryRecvError::Empty) => {
@@ -1618,13 +1643,13 @@ where
             }
             Err(_) => {
                 if !self.shutdown.load(Ordering::Acquire) && !self.abort.load(Ordering::Acquire) {
-                    self.abort.store(true, Ordering::Release);
                     let _ = self
                         .internal_failure
                         .send(InternalFailure::internal(format!(
                             "external node `{}` output channel closed unexpectedly",
                             self.name
                         )));
+                    self.abort.store(true, Ordering::Release);
                 }
                 Err(SendInputError)
             }
@@ -2206,10 +2231,19 @@ where
         self.seq_base = None;
     }
 
-    pub(crate) fn begin_end_epoch(&mut self, epoch: u64) {
+    /// `last`: the highest seq given to a per-item output of the epoch.
+    pub(crate) fn begin_end_epoch(&mut self, epoch: u64, last: Option<u64>) {
         self.input_meta = Some((Tag { epoch, seq: 0 }, 0));
         self.emit_index = 0;
-        self.seq_base = Some(END_EPOCH_SEQ_BASE);
+        let after = last.map_or(0, |seq| seq.saturating_add(1));
+        self.seq_base = Some(END_EPOCH_SEQ_BASE.max(after));
+    }
+
+    /// The highest seq an output of the item being processed can get.
+    pub(crate) fn last_seq_of_item(&self) -> Option<u64> {
+        let (tag, src) = self.input_meta?;
+        let port = self.epoch.as_ref()?;
+        epoch::derive_seq(tag.seq, port.fanout - 1, port.fanout, port.in_producers, src)
     }
 
     #[inline]
@@ -2239,10 +2273,10 @@ where
     #[inline(never)]
     fn output_closed(&self) {
         if !self.shutdown.load(Ordering::Acquire) && !self.abort.load(Ordering::Acquire) {
-            self.abort.store(true, Ordering::Release);
             let _ = self.internal_failure.send(InternalFailure::internal(
                 "node output channel closed unexpectedly",
             ));
+            self.abort.store(true, Ordering::Release);
         }
     }
 
@@ -2390,8 +2424,9 @@ pub trait Node: Send + Sync + 'static {
 
     /// Epoch mode, `ordered_node` only: called once per epoch, in epoch
     /// order, after the node applied the epoch's last item (also for an epoch
-    /// with no items). Outputs emitted here carry the epoch and seq
-    /// `2^63 + k`, so they sort after the epoch's per-item outputs.
+    /// with no items). Outputs emitted here carry the epoch and a seq from
+    /// [`END_EPOCH_SEQ_BASE`] up, so they sort after the epoch's per-item
+    /// outputs.
     fn end_epoch(
         &self,
         _state: &mut Self::State,
@@ -2402,8 +2437,17 @@ pub trait Node: Send + Sync + 'static {
     }
 }
 
-/// Seq base of outputs emitted from `Node::end_epoch`.
-pub const END_EPOCH_SEQ_BASE: u64 = 1 << 63;
+/// The least seq of an output emitted from `Node::end_epoch`. The first one
+/// of an epoch gets this, or the number after the node's last per-item output
+/// where that is higher (an ordered node behind another one's totals). It
+/// leaves room for the nodes after to emit several outputs per item: each
+/// multiplies the seq by its `max_outputs_per_item`, and all of them together
+/// may multiply it by up to 65,535.
+pub const END_EPOCH_SEQ_BASE: u64 = 1 << 48;
+
+/// Takes a failure a node's error policy covers; hands back one that stops the
+/// pipeline.
+type OnFailure<'a, E> = dyn FnMut(NodeFailure<E>) -> std::result::Result<(), NodeFailure<E>> + 'a;
 
 trait DynNode<E>: Send + Sync
 where
@@ -2472,6 +2516,7 @@ where
         &self,
         _state: &mut dyn Any,
         _ctx: &mut dyn Any,
+        _on_failure: &mut OnFailure<'_, E>,
     ) -> std::result::Result<(), NodeFailure<E>> {
         Ok(())
     }
@@ -3410,11 +3455,29 @@ where
 }
 
 fn default_node_name<S>() -> String {
-    std::any::type_name::<S>()
-        .rsplit("::")
-        .next()
-        .unwrap_or("node")
-        .to_string()
+    without_paths(std::any::type_name::<S>())
+}
+
+/// A type's name with every path in it cut to its last part, those of its
+/// parameters too: `app::Decode<alloc::vec::Vec<u8>>` is `Decode<Vec<u8>>`.
+fn without_paths(type_name: &str) -> String {
+    let mut name = String::with_capacity(type_name.len());
+    // Where the path being read starts in `name`.
+    let mut path = 0;
+    let mut rest = type_name;
+    while let Some(next) = rest.chars().next() {
+        if let Some(after) = rest.strip_prefix("::") {
+            name.truncate(path);
+            rest = after;
+            continue;
+        }
+        name.push(next);
+        if !(next.is_alphanumeric() || matches!(next, '_' | '{' | '}' | '#')) {
+            path = name.len();
+        }
+        rest = &rest[next.len_utf8()..];
+    }
+    name
 }
 
 /// A node made from closures by [`inline_node`], before it becomes a
@@ -3982,6 +4045,15 @@ impl FeederLinkReceiver {
         let rx = feeder
             .rx(low, high)
             .expect("feeder consumer handle unavailable");
+        Self::with_rx(feeder, low, high, rx)
+    }
+
+    fn with_rx(
+        feeder: Arc<feeder::Feeder<Message>>,
+        low: NonZeroUsize,
+        high: NonZeroUsize,
+        rx: feeder::FeederRx<Message>,
+    ) -> Self {
         Self {
             feeder,
             low,
@@ -3991,8 +4063,13 @@ impl FeederLinkReceiver {
         }
     }
 
+    /// Another reader of the link. A feeder that is ending makes no new
+    /// ones: the copy then shares this reader, and sees the end with it.
     fn fork(&self) -> Self {
-        Self::new(Arc::clone(&self.feeder), self.low, self.high)
+        match self.feeder.rx(self.low, self.high) {
+            Ok(rx) => Self::with_rx(Arc::clone(&self.feeder), self.low, self.high, rx),
+            Err(_) => self.clone_shared(),
+        }
     }
 
     fn clone_shared(&self) -> Self {
@@ -5348,7 +5425,8 @@ where
         self
     }
 
-    /// How many epochs may be in flight at once (default 64, at least 1). The
+    /// How many epochs may be in flight at once (default 64, at least 1, at
+    /// most 1,048,576: a higher number is taken as that). The
     /// source waits when it would exceed it. When the links into ordered
     /// nodes, epoch joins or the output are weighted and charged, the source
     /// also waits while the items held back to be put in order would leave
@@ -6497,7 +6575,7 @@ where
     #[cfg(feature = "error-policy")]
     error_reports: Option<channel::Receiver<error_policy::NodeError<E>>>,
     #[cfg(feature = "error-policy")]
-    error_sinks: Vec<Arc<error_policy::ErrorSink<E>>>,
+    error_tallies: Vec<Arc<error_policy::ErrorTally>>,
 }
 
 impl<In, Out, E> Piper<In, Out, E>
@@ -6619,6 +6697,32 @@ where
             }
         }
         validate_graph_is_acyclic(&stages)?;
+        // A link with room for so much and no reader stops the node that
+        // writes it for ever once it is full.
+        for stage in &stages {
+            for &link in &stage.output_links {
+                if link == output_link || stages.iter().any(|reader| reader.input_link == link) {
+                    continue;
+                }
+                let limit = if extras.bounded_links.iter().any(|(index, _)| *index == link) {
+                    "bounded"
+                } else if extras.byte_bounds.iter().any(|(index, _)| *index == link) {
+                    "bounded by bytes"
+                } else if extras.link_budgets.iter().any(|(index, _)| *index == link) {
+                    "charged to a budget"
+                } else {
+                    continue;
+                };
+                return Err(PiperError::InvalidGraph {
+                    message: format!(
+                        "node `{}` writes link {link}, which is {limit} and which nothing reads: \
+                         the node would wait for ever once it is full. Read the link with a node, \
+                         finish the graph with it as the output, or leave it without a limit",
+                        stage.name
+                    ),
+                });
+            }
+        }
 
         let return_state_node_index = if let Some(config) = state_return {
             let producers: Vec<_> = stages
@@ -7035,7 +7139,7 @@ where
             }
         };
         #[cfg(feature = "error-policy")]
-        let mut error_sinks = Vec::new();
+        let mut error_tallies = Vec::new();
         let runtime_stages: Vec<_> = stages
             .into_iter()
             .enumerate()
@@ -7060,7 +7164,7 @@ where
                             stage.options.error_limit,
                             error_report_tx.clone(),
                         ));
-                        error_sinks.push(Arc::clone(&sink));
+                        error_tallies.push(sink.tally());
                         Some(sink)
                     }
                 };
@@ -7461,7 +7565,7 @@ where
             #[cfg(feature = "error-policy")]
             error_reports: error_report_rx,
             #[cfg(feature = "error-policy")]
-            error_sinks,
+            error_tallies,
         })
     }
 
@@ -7507,7 +7611,7 @@ where
     /// `error-policy`).
     #[cfg(feature = "error-policy")]
     pub fn error_counts(&self) -> Vec<error_policy::ErrorCount> {
-        self.error_sinks.iter().map(|sink| sink.count()).collect()
+        self.error_tallies.iter().map(|tally| tally.count()).collect()
     }
 
     /// Epoch mode: the sender that tags items and closes epochs. There is one
@@ -7747,10 +7851,8 @@ where
     /// [`PiperError::ExternalNode`], [`PiperError::NodeStuck`],
     /// [`PiperError::BudgetDeadlock`], [`PiperError::Epoch`],
     /// [`PiperError::Telemetry`] or [`PiperError::Internal`]. The first
-    /// failure aborts the pipeline, so there is normally one. If several
-    /// workers fail before they see the abort, one failure is returned: the
-    /// last the supervisor recorded, except that a budget deadlock report is
-    /// kept over the worker failures that follow from it.
+    /// failure aborts the pipeline and is the one returned; failures that
+    /// follow from it (a wait it cut short, say) are not.
     ///
     /// It waits for ever if an external node's handle is never dropped, if the
     /// output link is bounded, full and nobody receives from it, or if a
@@ -8187,6 +8289,7 @@ impl TelemetryLogRecorder {
         E: Debug + Display + Send + 'static,
     {
         self.stop.store(true, Ordering::Release);
+        self.handle.thread().unpark();
         self.handle
             .join()
             .map_err(|payload| PiperError::WorkerPanicked {
@@ -8268,7 +8371,15 @@ where
         .spawn(move || {
             let started = Instant::now();
             loop {
-                thread::sleep(config.interval);
+                // Until the interval is over, or `stop` wakes it.
+                let row_at = wait_end(config.interval);
+                while !thread_stop.load(Ordering::Acquire) {
+                    let left = row_at.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    thread::park_timeout(left);
+                }
                 let stopping = thread_stop.load(Ordering::Acquire) || abort.load(Ordering::Acquire);
                 let snapshot = snapshot.read().clone();
                 if let Err(source) = writeln!(
@@ -8278,11 +8389,11 @@ where
                 )
                 .and_then(|_| writer.flush())
                 {
-                    abort.store(true, Ordering::Release);
                     let _ = failure_sender.send(InternalFailure::telemetry(format!(
                         "failed to write telemetry log file `{}`: {source}",
                         path.display()
                     )));
+                    abort.store(true, Ordering::Release);
                     break;
                 }
                 if stopping {
@@ -8369,13 +8480,13 @@ fn manifest_link_label(
         "output" => format!("{} -> output", format_manifest_node_list(producers, stages)),
         "fork" => format!(
             "{} -> {}",
-            manifest_node_name(&producers[0], stages),
+            format_manifest_node_list(producers, stages),
             format_manifest_node_list(consumers, stages)
         ),
         "join" => format!(
             "{} -> {}",
             format_manifest_node_list(producers, stages),
-            manifest_node_name(&consumers[0], stages)
+            format_manifest_node_list(consumers, stages)
         ),
         "fork_join" => format!(
             "{} -> {}",
@@ -8384,8 +8495,8 @@ fn manifest_link_label(
         ),
         _ => format!(
             "{} -> {}",
-            manifest_node_name(&producers[0], stages),
-            manifest_node_name(&consumers[0], stages)
+            format_manifest_node_list(producers, stages),
+            format_manifest_node_list(consumers, stages)
         ),
     }
 }
@@ -9214,6 +9325,7 @@ where
             &mut pending_scale,
             &shutdown,
             &abort,
+            &internal_failure_receiver,
             &mut stored_failure,
             &mut returned_states,
         );
@@ -9758,7 +9870,7 @@ where
             if stage.return_state_on_exit {
                 returned_states.push(state);
             } else if let Err(failure) = stage_impl.cleanup_box(state) {
-                stored_failure = Some(node_failure_to_piper_error_for(
+                stored_failure.get_or_insert(node_failure_to_piper_error_for(
                     &stage.name,
                     stage.name.clone(),
                     failure,
@@ -9853,7 +9965,7 @@ fn drain_internal_failures<E>(
                 },
             },
         };
-        *stored_failure = Some(failure);
+        stored_failure.get_or_insert(failure);
         abort.store(true, Ordering::Release);
     }
 }
@@ -10584,7 +10696,18 @@ fn run_assignment<E, const SPECIAL: bool>(
             });
             return;
         }
-        if let Err(failure) = assignment.stage.finish_box(state.as_mut(), ctx.as_mut()) {
+        let mut on_failure = |failure| {
+            #[cfg(feature = "error-policy")]
+            if let Some(sink) = &assignment.error_sink {
+                return sink.absorb(failure, worker_name).map(|_| ());
+            }
+            Err(failure)
+        };
+        if let Err(failure) =
+            assignment
+                .stage
+                .finish_box(state.as_mut(), ctx.as_mut(), &mut on_failure)
+        {
             let _ = event_sender.send(WorkerEvent::Failed {
                 worker_id,
                 node_index,
@@ -10898,6 +11021,7 @@ fn drain_worker_events<E>(
     pending_scale: &mut Option<PendingScale>,
     shutdown: &Arc<AtomicBool>,
     abort: &Arc<AtomicBool>,
+    internal_failures: &channel::Receiver<InternalFailure>,
     stored_failure: &mut Option<PiperError<E>>,
     returned_states: &mut Vec<BoxedAny>,
 ) where
@@ -10974,7 +11098,7 @@ fn drain_worker_events<E>(
                     }) if *source_worker_id == worker_id && !*waiting_for_target => {
                         let Some(receiver) = state_receiver.take() else {
                             abort.store(true, Ordering::Release);
-                            *stored_failure = Some(PiperError::Internal {
+                            stored_failure.get_or_insert(PiperError::Internal {
                                 worker: "piper-supervisor".to_string(),
                                 message: "missing merge state receiver".to_string(),
                             });
@@ -10999,7 +11123,7 @@ fn drain_worker_events<E>(
                                 } else if let Some(stage_impl) = stage.stage.as_ref()
                                     && let Err(failure) = stage_impl.cleanup_box(state) {
                                         abort.store(true, Ordering::Release);
-                                        *stored_failure = Some(node_failure_to_piper_error(
+                                        stored_failure.get_or_insert(node_failure_to_piper_error(
                                             "piper-supervisor",
                                             failure,
                                         ));
@@ -11010,7 +11134,7 @@ fn drain_worker_events<E>(
                         }
                         let Some(sender) = workers[*target_worker_id].merge_sender.as_ref() else {
                             abort.store(true, Ordering::Release);
-                            *stored_failure = Some(PiperError::Internal {
+                            stored_failure.get_or_insert(PiperError::Internal {
                                 worker: "piper-supervisor".to_string(),
                                 message: "merge target worker is not active".to_string(),
                             });
@@ -11024,7 +11148,7 @@ fn drain_worker_events<E>(
                             .is_err()
                         {
                             abort.store(true, Ordering::Release);
-                            *stored_failure = Some(PiperError::Internal {
+                            stored_failure.get_or_insert(PiperError::Internal {
                                 worker: "piper-supervisor".to_string(),
                                 message: "merge target request channel closed".to_string(),
                             });
@@ -11036,7 +11160,7 @@ fn drain_worker_events<E>(
                             controls[*node_index].scaling_state = NodeScalingState::Merging;
                         } else {
                             abort.store(true, Ordering::Release);
-                            *stored_failure = Some(PiperError::Internal {
+                            stored_failure.get_or_insert(PiperError::Internal {
                                 worker: "piper-supervisor".to_string(),
                                 message: "merge target pending flag is unavailable".to_string(),
                             });
@@ -11083,20 +11207,22 @@ fn drain_worker_events<E>(
                 if pending_scale_involves_worker(pending_scale.as_ref(), worker_id) {
                     *pending_scale = None;
                 }
-                abort.store(true, Ordering::Release);
                 let node = stages
                     .get(node_index)
                     .map(|stage| stage.name.as_str())
                     .unwrap_or("unknown");
-                // A deadlock report is the cause; the waits it cancelled are
-                // only its consequence.
-                if !matches!(stored_failure, Some(PiperError::BudgetDeadlock { .. })) {
+                // What stopped the pipeline is reported before it stops, so
+                // it is here already, and this failure may only follow from
+                // it. The first one is kept.
+                drain_internal_failures(internal_failures, abort, stored_failure);
+                if stored_failure.is_none() {
                     // Workers are pooled and named by number; the node's name
                     // goes in front so the error says which node failed.
                     let worker = format!("{node}/{worker}");
                     *stored_failure =
                         Some(node_failure_to_piper_error_for(node, worker, failure));
                 }
+                abort.store(true, Ordering::Release);
             }
             WorkerEvent::Stopped => {}
         }

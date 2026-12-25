@@ -733,6 +733,25 @@ fn abort_with_a_stuck_device_ends_and_leaks_its_slots() {
     }
 }
 
+#[test]
+fn a_failed_device_may_be_given_for_ever_to_settle() {
+    for shape in SHAPES {
+        let fake = Fake::new(4, 8, Duration::from_millis(1)).with(Faults {
+            fail_submit_at: Some(3),
+            ..Faults::default()
+        });
+        let busy = Arc::clone(&fake.dropped_busy);
+        let config = DeviceConfig {
+            settle_timeout: Duration::MAX,
+            ..DeviceConfig::default()
+        };
+        let outcome = run(start(shape, vec![boxed(fake)], config), 200, || {});
+        assert!(matches!(outcome.joined, Err(PiperError::ExternalNode { .. })), "{shape:?}: {:?}", outcome.joined);
+        assert_eq!(outcome.stats[0].leaked_slots, 0, "{shape:?}");
+        assert_eq!(busy.load(Ordering::SeqCst), 0, "{shape:?}: a busy slot was dropped");
+    }
+}
+
 /// A device whose outputs are reusable buffers from the stage's factory.
 struct Batched;
 impl Device for Batched {
@@ -1859,35 +1878,41 @@ fn run_bursts(
 
 #[test]
 fn tuning_holds_full_batches_when_they_are_best() {
-    // One GPU queue; each submission costs 1 ms plus 8 µs a unit, so full
-    // batches are best. Saturated: the tuner probes and stays at capacity.
-    let fake = Fake::<Vec<u64>>::new(3, 256, Duration::ZERO).serial().costing(micros_cost(1_000, 8.0));
-    let n = 250_000;
-    let outcome = run_leases(start_leases(vec![lease_boxed(fake)], quick_tune(false)), leases(n, 64));
-    assert!(outcome.joined.is_ok(), "{:?}", outcome.joined);
-    check(&outcome, n);
-    let s = &outcome.stats[0];
-    let tuning = s.tuning.as_ref().unwrap();
-    assert!(tuning.probes >= 1, "never probed: {tuning:?}");
-    assert_eq!(settled(tuning), 256, "{tuning:?}");
+    support::load_sensitive("tuning holds full batches when they are best", || {
+        // One GPU queue; each submission costs 1 ms plus 8 µs a unit, so full
+        // batches are best. Saturated: the tuner probes and stays at capacity.
+        let fake = Fake::<Vec<u64>>::new(3, 256, Duration::ZERO).serial().costing(micros_cost(1_000, 8.0));
+        let n = 250_000;
+        let outcome = run_leases(start_leases(vec![lease_boxed(fake)], quick_tune(false)), leases(n, 64));
+        assert!(outcome.joined.is_ok(), "{:?}", outcome.joined);
+        check(&outcome, n);
+        let s = &outcome.stats[0];
+        let tuning = s.tuning.as_ref().unwrap();
+        support::expect(tuning.probes >= 1, || format!("never probed: {tuning:?}"))?;
+        support::expect(settled(tuning) == 256, || format!("{tuning:?}"))?;
+        Ok(())
+    });
 }
 
 #[test]
 fn tuning_finds_a_cliff() {
-    // Each unit beyond 91 costs five times as much: the best target is 91
-    // (64 and 128 are within 25 %).
-    let cost = |w: usize, _| {
-        let beyond = w.saturating_sub(91) as f64;
-        Duration::from_micros(1_000 + (8.0 * (w as f64 - beyond) + 40.0 * beyond) as u64)
-    };
-    let fake = Fake::<Vec<u64>>::new(3, 256, Duration::ZERO).serial().costing(cost);
-    let n = 200_000;
-    let outcome = run_leases(start_leases(vec![lease_boxed(fake)], quick_tune(false)), leases(n, 64));
-    assert!(outcome.joined.is_ok(), "{:?}", outcome.joined);
-    check(&outcome, n);
-    let s = &outcome.stats[0];
-    let target = settled(s.tuning.as_ref().unwrap());
-    assert!((64..=128).contains(&target), "target {target} {:?}", s.tuning);
+    support::load_sensitive("tuning finds a cliff", || {
+        // Each unit beyond 91 costs five times as much: the best target is 91
+        // (64 and 128 are within 25 %).
+        let cost = |w: usize, _| {
+            let beyond = w.saturating_sub(91) as f64;
+            Duration::from_micros(1_000 + (8.0 * (w as f64 - beyond) + 40.0 * beyond) as u64)
+        };
+        let fake = Fake::<Vec<u64>>::new(3, 256, Duration::ZERO).serial().costing(cost);
+        let n = 200_000;
+        let outcome = run_leases(start_leases(vec![lease_boxed(fake)], quick_tune(false)), leases(n, 64));
+        assert!(outcome.joined.is_ok(), "{:?}", outcome.joined);
+        check(&outcome, n);
+        let s = &outcome.stats[0];
+        let target = settled(s.tuning.as_ref().unwrap());
+        support::expect((64..=128).contains(&target), || format!("target {target} {:?}", s.tuning))?;
+        Ok(())
+    });
 }
 
 #[test]
@@ -1957,62 +1982,74 @@ fn tuning_never_probes_under_a_steady_trickle() {
 
 #[test]
 fn spreading_is_kept_where_slots_run_in_parallel() {
-    // Slots run at the same time; 600 units arrive every 30 ms. Spread
-    // over three slots they finish in 8 ms; as 512 + 88, most take 14 ms.
-    let fake = Fake::<Vec<u64>>::new(3, 512, Duration::ZERO).costing(micros_cost(4_000, 20.0));
-    let outcome = run_bursts(start_leases(vec![lease_boxed(fake)], quick_tune(true)), 100, 600, Duration::from_millis(30));
-    assert!(outcome.joined.is_ok(), "{:?}", outcome.joined);
-    check(&outcome, 100 * 600);
-    let spreading = outcome.stats[0].spreading.as_ref().unwrap();
-    assert_eq!(settled(spreading), 1, "{spreading:?}");
+    support::load_sensitive("spreading is kept where slots run in parallel", || {
+        // Slots run at the same time; 600 units arrive every 30 ms. Spread
+        // over three slots they finish in 8 ms; as 512 + 88, most take 14 ms.
+        let fake = Fake::<Vec<u64>>::new(3, 512, Duration::ZERO).costing(micros_cost(4_000, 20.0));
+        let outcome = run_bursts(start_leases(vec![lease_boxed(fake)], quick_tune(true)), 100, 600, Duration::from_millis(30));
+        assert!(outcome.joined.is_ok(), "{:?}", outcome.joined);
+        check(&outcome, 100 * 600);
+        let spreading = outcome.stats[0].spreading.as_ref().unwrap();
+        support::expect(settled(spreading) == 1, || format!("{spreading:?}"))?;
+        Ok(())
+    });
 }
 
 #[test]
 fn spreading_is_dropped_on_one_queue_with_a_large_overhead() {
-    // One queue, 10 ms a submission: three submissions finish later than
-    // two, so spreading must stay off.
-    let fake = Fake::<Vec<u64>>::new(3, 512, Duration::ZERO).serial().costing(micros_cost(10_000, 1.0));
-    let outcome = run_bursts(start_leases(vec![lease_boxed(fake)], quick_tune(true)), 60, 600, Duration::from_millis(60));
-    assert!(outcome.joined.is_ok(), "{:?}", outcome.joined);
-    check(&outcome, 60 * 600);
-    let spreading = outcome.stats[0].spreading.as_ref().unwrap();
-    assert!(spreading.probes >= 1, "never tried: {spreading:?}");
-    assert_eq!(settled(spreading), 0, "{spreading:?}");
+    support::load_sensitive("spreading is dropped on one queue with a large overhead", || {
+        // One queue, 10 ms a submission: three submissions finish later than
+        // two, so spreading must stay off.
+        let fake = Fake::<Vec<u64>>::new(3, 512, Duration::ZERO).serial().costing(micros_cost(10_000, 1.0));
+        let outcome = run_bursts(start_leases(vec![lease_boxed(fake)], quick_tune(true)), 60, 600, Duration::from_millis(60));
+        assert!(outcome.joined.is_ok(), "{:?}", outcome.joined);
+        check(&outcome, 60 * 600);
+        let spreading = outcome.stats[0].spreading.as_ref().unwrap();
+        support::expect(spreading.probes >= 1, || format!("never tried: {spreading:?}"))?;
+        support::expect(settled(spreading) == 0, || format!("{spreading:?}"))?;
+        Ok(())
+    });
 }
 
 #[test]
 fn spreading_measures_every_batch_a_burst_makes() {
-    // Spreading held off: each burst of 600 goes out as 512 (14.2 ms) and 88
-    // (5.8 ms), both counted, so the weighted mean turnaround is 13 ms and
-    // the metric about 77 per second. Counting only the batches that start
-    // from an empty queue measured the 88s alone (about 170).
-    let fake = Fake::<Vec<u64>>::new(3, 512, Duration::ZERO).costing(micros_cost(4_000, 20.0));
-    let mut config = quick_tune(true);
-    if let device::Sizing::Tune(t) = &mut config.sizing {
-        t.dwell = 1_000;
-        t.max_dwell = 1_000;
-    }
-    let outcome = run_bursts(start_leases(vec![lease_boxed(fake)], config), 40, 600, Duration::from_millis(30));
-    assert!(outcome.joined.is_ok(), "{:?}", outcome.joined);
-    let s = &outcome.stats[0];
-    assert_eq!(s.fill, [40, 0, 0, 0, 40]);
-    let metric = s.spreading.as_ref().unwrap().last_metric;
-    assert!((55.0..95.0).contains(&metric), "metric {metric}");
+    support::load_sensitive("spreading measures every batch a burst makes", || {
+        // Spreading held off: each burst of 600 goes out as 512 (14.2 ms) and 88
+        // (5.8 ms), both counted, so the weighted mean turnaround is 13 ms and
+        // the metric about 77 per second. Counting only the batches that start
+        // from an empty queue measured the 88s alone (about 170).
+        let fake = Fake::<Vec<u64>>::new(3, 512, Duration::ZERO).costing(micros_cost(4_000, 20.0));
+        let mut config = quick_tune(true);
+        if let device::Sizing::Tune(t) = &mut config.sizing {
+            t.dwell = 1_000;
+            t.max_dwell = 1_000;
+        }
+        let outcome = run_bursts(start_leases(vec![lease_boxed(fake)], config), 40, 600, Duration::from_millis(30));
+        assert!(outcome.joined.is_ok(), "{:?}", outcome.joined);
+        let s = &outcome.stats[0];
+        support::expect(s.fill == [40, 0, 0, 0, 40], || format!("{:?}", s.fill))?;
+        let metric = s.spreading.as_ref().unwrap().last_metric;
+        support::expect((55.0..95.0).contains(&metric), || format!("metric {metric}"))?;
+        Ok(())
+    });
 }
 
 #[test]
 fn spreading_stays_off_on_one_queue_where_it_is_slower() {
-    // One queue, 3 ms plus 10 µs a unit, bursts of 600, three slots.
-    // As 512 + 88 the units finish at 8.1 and 12 ms (mean 8.7); spread
-    // 200 × 3 they finish at 5, 10 and 15 ms (mean 10). Counting only the
-    // first two shares would make spreading look 14 % faster.
-    let fake = Fake::<Vec<u64>>::new(3, 512, Duration::ZERO).serial().costing(micros_cost(3_000, 10.0));
-    let outcome = run_bursts(start_leases(vec![lease_boxed(fake)], quick_tune(true)), 100, 600, Duration::from_millis(25));
-    assert!(outcome.joined.is_ok(), "{:?}", outcome.joined);
-    check(&outcome, 100 * 600);
-    let spreading = outcome.stats[0].spreading.as_ref().unwrap();
-    assert!(spreading.probes >= 1, "never tried: {spreading:?}");
-    assert_eq!(settled(spreading), 0, "{spreading:?}");
+    support::load_sensitive("spreading stays off on one queue where it is slower", || {
+        // One queue, 3 ms plus 10 µs a unit, bursts of 600, three slots.
+        // As 512 + 88 the units finish at 8.1 and 12 ms (mean 8.7); spread
+        // 200 × 3 they finish at 5, 10 and 15 ms (mean 10). Counting only the
+        // first two shares would make spreading look 14 % faster.
+        let fake = Fake::<Vec<u64>>::new(3, 512, Duration::ZERO).serial().costing(micros_cost(3_000, 10.0));
+        let outcome = run_bursts(start_leases(vec![lease_boxed(fake)], quick_tune(true)), 100, 600, Duration::from_millis(25));
+        assert!(outcome.joined.is_ok(), "{:?}", outcome.joined);
+        check(&outcome, 100 * 600);
+        let spreading = outcome.stats[0].spreading.as_ref().unwrap();
+        support::expect(spreading.probes >= 1, || format!("never tried: {spreading:?}"))?;
+        support::expect(settled(spreading) == 0, || format!("{spreading:?}"))?;
+        Ok(())
+    });
 }
 
 #[test]

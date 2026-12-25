@@ -4,7 +4,8 @@
 
 use piper::*;
 use std::result::Result;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -350,4 +351,43 @@ fn a_wait_can_be_as_long_as_a_duration_can_say() {
         drop((held, buffer));
     });
     assert!(started.elapsed() < PATIENCE);
+}
+
+/// A pool the pipeline was never told of: the wait still ends with an abort.
+#[test]
+fn an_abort_ends_a_wait_on_an_untracked_pool() {
+    let pool: Pool<Vec<u8>> = Pool::new(
+        "frames",
+        PoolLimits::default().max_buffers(1).buffer_bytes(16),
+        || vec![0u8; 16],
+    );
+    let held = pool.acquire().unwrap();
+    let waiting = Arc::new(AtomicUsize::new(0));
+    let node = {
+        let (pool, waiting) = (pool.clone(), Arc::clone(&waiting));
+        inline_node(
+            "take",
+            || -> Result<(), String> { Ok(()) },
+            move |_: &mut (), item: u64, ctx: &mut NodeContext<u64, String>| {
+                waiting.fetch_add(1, Ordering::SeqCst);
+                let _lease = pool.acquire().map_err(|error| error.to_string())?;
+                ctx.emit(item);
+                Ok(())
+            },
+        )
+        .into_node_spec()
+        .fixed_threads(1)
+    };
+    let mut builder = PipelineGraphBuilder::<u64, String>::new();
+    let input = builder.input();
+    let output = builder.add_node(input, node);
+    let piper = Piper::start(config(), builder.finish(output)).unwrap();
+    piper.sender().send(1).unwrap();
+    while waiting.load(Ordering::SeqCst) == 0 {
+        thread::sleep(Duration::from_millis(1));
+    }
+    piper.abort();
+    let joined = within(move || piper.join().map_err(|error| error.to_string()));
+    assert!(joined.is_some(), "join waits for a buffer that never comes");
+    drop(held);
 }

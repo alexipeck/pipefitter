@@ -247,13 +247,16 @@ impl<N: KeyedNode> DynNode<N::Error> for KeyedAdapter<N> {
         &self,
         state: &mut dyn std::any::Any,
         ctx: &mut dyn std::any::Any,
+        on_failure: &mut crate::OnFailure<'_, N::Error>,
     ) -> std::result::Result<(), NodeFailure<N::Error>> {
         let (state, ctx) = Self::typed(state, ctx)?;
         ctx.begin_item(None);
         let open: Vec<(N::Key, N::KeyState)> = state.open.drain().collect();
         for (key, key_state) in open {
             self.stats.record_end(self.node.state_bytes(&key_state));
-            Self::guarded(None, || self.node.end_key(key, key_state, ctx))?;
+            if let Err(failure) = Self::guarded(None, || self.node.end_key(key, key_state, ctx)) {
+                on_failure(failure)?;
+            }
         }
         Ok(())
     }

@@ -88,13 +88,30 @@ pub struct ErrorCount {
     pub unreported: u64,
 }
 
-/// One node's policy at run time, shared by its workers.
-pub(crate) struct ErrorSink<E> {
+/// What one node has skipped. The pipeline's handle keeps it, apart from the
+/// sink: the sink holds an end of the report queue, which has to close when
+/// the workers are gone.
+pub(crate) struct ErrorTally {
     node: String,
-    policy: OnError,
-    limit: Option<u64>,
     skipped: AtomicU64,
     unreported: AtomicU64,
+}
+
+impl ErrorTally {
+    pub(crate) fn count(&self) -> ErrorCount {
+        ErrorCount {
+            node: self.node.clone(),
+            skipped: self.skipped.load(Ordering::Relaxed),
+            unreported: self.unreported.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// One node's policy at run time, shared by its workers.
+pub(crate) struct ErrorSink<E> {
+    tally: Arc<ErrorTally>,
+    policy: OnError,
+    limit: Option<u64>,
     reports: Option<channel::Sender<NodeError<E>>>,
 }
 
@@ -109,11 +126,13 @@ where
         reports: Option<channel::Sender<NodeError<E>>>,
     ) -> Self {
         Self {
-            node,
+            tally: Arc::new(ErrorTally {
+                node,
+                skipped: AtomicU64::new(0),
+                unreported: AtomicU64::new(0),
+            }),
             policy,
             limit,
-            skipped: AtomicU64::new(0),
-            unreported: AtomicU64::new(0),
             reports,
         }
     }
@@ -131,7 +150,7 @@ where
         if self.policy == OnError::Stop {
             return Err(NodeFailure::Process(error, epoch));
         }
-        let count = self.skipped.fetch_add(1, Ordering::Relaxed) + 1;
+        let count = self.tally.skipped.fetch_add(1, Ordering::Relaxed) + 1;
         if self.limit.is_some_and(|limit| count > limit) {
             return Err(NodeFailure::Process(error, epoch));
         }
@@ -139,8 +158,8 @@ where
             && let Some(reports) = &self.reports
         {
             let report = NodeError {
-                node: self.node.clone(),
-                worker: format!("{}/{worker}", self.node),
+                node: self.tally.node.clone(),
+                worker: format!("{}/{worker}", self.tally.node),
                 epoch,
                 error,
             };
@@ -148,17 +167,13 @@ where
                 .send_deadline(report, Instant::now())
                 .is_err()
             {
-                self.unreported.fetch_add(1, Ordering::Relaxed);
+                self.tally.unreported.fetch_add(1, Ordering::Relaxed);
             }
         }
         Ok(epoch)
     }
 
-    pub(crate) fn count(&self) -> ErrorCount {
-        ErrorCount {
-            node: self.node.clone(),
-            skipped: self.skipped.load(Ordering::Relaxed),
-            unreported: self.unreported.load(Ordering::Relaxed),
-        }
+    pub(crate) fn tally(&self) -> Arc<ErrorTally> {
+        Arc::clone(&self.tally)
     }
 }

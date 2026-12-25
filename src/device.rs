@@ -276,7 +276,7 @@ pub trait Device: 'static {
     /// and waiting, and it is slower than the default. A wait with no
     /// timeout, or one that spins a core, is worse than the default too.
     fn wait(&mut self, slot: &mut Self::Slot, timeout: Duration) -> Result<bool, Self::Error> {
-        let deadline = Instant::now() + timeout;
+        let deadline = crate::wait_end(timeout);
         loop {
             if self.poll(slot)? {
                 return Ok(true);
@@ -1063,7 +1063,7 @@ fn settle<D: Device>(
     config: &DeviceConfig,
     counters: &Counters,
 ) -> bool {
-    let deadline = Instant::now() + config.settle_timeout;
+    let deadline = crate::wait_end(config.settle_timeout);
     let mut leaked = false;
     let slots: Vec<D::Slot> = work
         .in_flight

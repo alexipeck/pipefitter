@@ -138,6 +138,9 @@ pub(crate) fn derive_seq(seq: u64, k: u64, fanout: u64, in_producers: u64, src: 
 #[repr(align(128))]
 struct Slot(AtomicI64);
 
+/// The largest epoch window. Every link keeps a counter for each epoch of it.
+pub(crate) const WINDOW_MOST: usize = 1 << 20;
+
 /// Per-link, per-epoch counters (a ring of `window` slots).
 pub(crate) struct LinkLedger {
     slots: Box<[Slot]>,
@@ -408,7 +411,7 @@ impl EpochRuntime {
         output_meter: Option<Arc<HoldMeter>>,
         hold_total: Arc<HoldTotal>,
     ) -> Self {
-        let window_limit = window.max(1);
+        let window_limit = window.clamp(1, WINDOW_MOST);
         // The ring of epoch slots is a power of two at least the window.
         let window = window_limit.max(2).next_power_of_two();
         let mut hold_groups: Vec<HoldGroup> = Vec::new();
@@ -783,6 +786,9 @@ struct OrderedInner<S: Node> {
     state: Option<S::State>,
     ctx: Option<NodeContext<S::Output, S::Error>>,
     gate: EpochGate,
+    /// The highest seq given out for items of the next epoch that were
+    /// applied as they came (a commutative node).
+    applied_early: Option<u64>,
 }
 
 pub(crate) struct OrderedNode<S: Node> {
@@ -808,6 +814,7 @@ impl<S: Node> OrderedNode<S> {
                 state: None,
                 ctx: None,
                 gate: EpochGate::new(),
+                applied_early: None,
             }),
             reporter: Mutex::new(None),
             meter: std::sync::OnceLock::new(),
@@ -834,20 +841,22 @@ impl<S: Node> EpochHook for OrderedNode<S> {
             let mut items = self.pending.lock().remove(&epoch).unwrap_or_default();
             let held = self.meter.get().map(|meter| (meter, meter.release_epoch(epoch, false)));
             items.sort_unstable_by_key(|item| (item.0, item.1));
-            let OrderedInner { state, ctx, .. } = &mut *inner;
+            let OrderedInner { state, ctx, applied_early, .. } = &mut *inner;
             if let (Some(state), Some(ctx)) = (state.as_mut(), ctx.as_mut()) {
+                let mut last = applied_early.take();
                 for (_, src, tag, input) in items {
                     if rt.aborted() {
                         return;
                     }
                     ctx.begin_item(Some((tag, src)));
+                    last = last.max(ctx.last_seq_of_item());
                     if let Err(failure) = run_process(&self.stage, state, input, ctx, Some(epoch)) {
                         drop(inner);
                         self.report(failure);
                         return;
                     }
                 }
-                ctx.begin_end_epoch(epoch);
+                ctx.begin_end_epoch(epoch, last);
                 let ended = match catch_unwind(AssertUnwindSafe(|| {
                     self.stage.end_epoch(state, epoch, ctx)
                 })) {
@@ -932,6 +941,7 @@ impl<S: Node> DynNode<S::Error> for OrderedAdapter<S> {
                         })?;
                         ctx.begin_item(Some((tag, src)));
                         run_process(&core.stage, state, input, ctx, Some(epoch))?;
+                        inner.applied_early = inner.applied_early.max(ctx.last_seq_of_item());
                         return Ok(Some(epoch));
                     }
                 }

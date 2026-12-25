@@ -957,6 +957,8 @@ where
     /// outputs, so outputs waiting to be read count. If [`Outputs`] is
     /// dropped, or the run stops, a waiting `send` returns its error.
     ///
+    /// At most 1,048,576: a higher number is taken as that.
+    ///
     /// Give at least as many as the workers of the widest stage, or those
     /// workers can never all be busy, and many more than that if the machine
     /// may be busy with other work: with a small limit, a worker that loses
@@ -1114,6 +1116,11 @@ where
     /// assert_eq!(total, 9_900);
     /// # Ok(()) }
     /// ```
+    ///
+    /// Keep the [`Run`], whether or not you call [`Run::finish`]: dropping
+    /// it stops the pipeline, and `let (feed, outputs, _) = ...` drops it at
+    /// once. The feed then refuses inputs and the outputs end early, with
+    /// nothing to say why.
     ///
     /// A description with no stage is refused
     /// ([`PiperError::InvalidGraph`]), as is anything the graph's own checks
@@ -1287,6 +1294,11 @@ where
                 }),
             },
             Outputs {
+                discard: match &outputs_inner {
+                    OutputsInner::Plain(receiver) => discard_rest(receiver),
+                    OutputsInner::Batches(BatchSource::Plain(receiver), _) => discard_rest(receiver),
+                    _ => None,
+                },
                 inner: outputs_inner,
                 backlog: backlog.clone(),
             },
@@ -1513,7 +1525,10 @@ impl Wanted {
             return None;
         }
         Some(Arc::new(match self.in_flight {
-            Some(limit) => Gate::new(limit, limit, self.most_bytes),
+            Some(limit) => {
+                let limit = limit.min(crate::epoch::WINDOW_MOST);
+                Gate::new(limit, limit, self.most_bytes)
+            }
             None => {
                 let cap = config.global_worker_cap.unwrap_or_else(|| {
                     thread::available_parallelism().map_or(1, |cores| cores.get()) * THREADS_PER_CORE
@@ -2640,6 +2655,18 @@ enum BatchSource<Out> {
 pub struct Outputs<Out> {
     inner: OutputsInner<Out>,
     backlog: Option<Arc<Backlog>>,
+    /// Reads the outputs that are still to come and throws them away, for a
+    /// run that goes on without its reader. `None` once they have all been
+    /// read, and for a run with a gate, which ends instead.
+    discard: Option<Discard>,
+}
+
+type Discard = Box<dyn FnOnce() + Send + Sync>;
+
+/// What `Outputs` leaves behind when it is dropped before the end.
+fn discard_rest<T: Send + 'static>(receiver: &PiperReceiver<T>) -> Option<Discard> {
+    let receiver = receiver.clone();
+    Some(Box::new(move || while receiver.recv().is_ok() {}))
 }
 
 impl<Out> Outputs<Out>
@@ -2649,7 +2676,13 @@ where
     /// The next output, waiting for it; `None` when the run is over.
     pub fn recv(&mut self) -> Option<Out> {
         match &mut self.inner {
-            OutputsInner::Plain(receiver) => receiver.recv().ok(),
+            OutputsInner::Plain(receiver) => {
+                let output = receiver.recv().ok();
+                if output.is_none() {
+                    self.discard = None;
+                }
+                output
+            }
             OutputsInner::Epochs(receiver, gate) => loop {
                 match receiver.recv() {
                     Ok(EpochEvent::Item { value, .. }) | Ok(EpochEvent::Untagged(value)) => {
@@ -2670,7 +2703,13 @@ where
                     return Some(output);
                 }
                 let message = match source {
-                    BatchSource::Plain(receiver) => receiver.recv().ok()?,
+                    BatchSource::Plain(receiver) => match receiver.recv() {
+                        Ok(message) => message,
+                        Err(_) => {
+                            self.discard = None;
+                            return None;
+                        }
+                    },
                     BatchSource::Epochs(receiver, gate) => match receiver.recv() {
                         Ok(EpochEvent::Item { value, .. }) | Ok(EpochEvent::Untagged(value)) => value,
                         // Every output of one message has been read.
@@ -2712,6 +2751,12 @@ impl<Out> Drop for Outputs<Out> {
         // away as they come, and none of them waits to be read.
         if let Some(backlog) = &self.backlog {
             backlog.lift();
+        }
+        // If no thread can be had the outputs stay queued until the run ends.
+        if let Some(discard) = self.discard.take() {
+            let _ = thread::Builder::new()
+                .name("piper-discard-outputs".to_string())
+                .spawn(discard);
         }
     }
 }

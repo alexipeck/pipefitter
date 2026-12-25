@@ -25,10 +25,26 @@ where
     ///
     /// Output order is arrival order. For outputs in input order, use
     /// [`crate::parallel_map`] or epoch mode.
+    ///
+    /// It takes the pipeline, so an external node's handle has to be taken
+    /// ([`Piper::take_external_node`]) before the call. If one was not, its
+    /// input could never be worked off: nothing is sent, and the call returns
+    /// [`PiperError::InvalidGraph`].
     pub fn run_all<I>(self, inputs: I) -> crate::Result<Vec<Out>, E>
     where
         I: IntoIterator<Item = In>,
     {
+        let untaken = self.external_nodes.iter().flatten().count();
+        if untaken > 0 {
+            self.abort();
+            self.join()?;
+            return Err(PiperError::InvalidGraph {
+                message: format!(
+                    "run_all: {untaken} external node(s) have no loop. Take each handle with \
+                     `take_external_node` and move it to the thread that runs its loop first"
+                ),
+            });
+        }
         let receiver = self.receiver();
         let collector = thread::Builder::new()
             .name("piper-collect".to_string())
