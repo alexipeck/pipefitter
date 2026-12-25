@@ -9,7 +9,7 @@ mod support;
 
 use piper::*;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -88,10 +88,11 @@ fn while_fed(
     });
     let checked = check(&piper);
     piper.abort();
-    let joined = piper.join().map_err(|error| error.to_string());
+    let joined = piper.join();
     feeder.join().unwrap();
     reader.join().unwrap();
-    checked.and(joined)
+    support::joined(joined);
+    checked
 }
 
 /// Behind a full link arrivals are only as fast as the node takes them, so
@@ -258,11 +259,52 @@ fn a_stage_of_which_few_items_wait_keeps_up() {
         }
         piper.abort();
         reader.join().unwrap();
-        piper.join().map_err(|error| error.to_string())?;
+        support::joined(piper.join());
         support::expect(most >= 20 && queued <= 100, || {
             format!("at most {most} workers, never fewer than {queued} items queued")
         })
     });
+}
+
+/// Bursts and pauses keep a node of many workers growing and shrinking. The
+/// scaler sorted its workers by what they were doing while they went on doing
+/// it, which panicked and ended the supervisor: nothing was scaled from then
+/// on, and only `join` said so.
+#[test]
+fn the_scaler_outlives_bursts_and_pauses() {
+    let mut builder = PipelineGraphBuilder::<u64, String>::new();
+    builder.flow_scaling();
+    let input = builder.input();
+    let out = builder.add_node(input, wait_for("work", Duration::from_micros(300)));
+    let config = PiperConfig::default().global_worker_cap(128);
+    let piper = Piper::start(config, builder.finish(out)).unwrap();
+    let (sender, receiver) = (piper.sender(), piper.receiver());
+    let received = Arc::new(AtomicU64::new(0));
+    let reader = {
+        let received = Arc::clone(&received);
+        thread::spawn(move || {
+            while receiver.recv().is_ok() {
+                received.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+    };
+    let since = Instant::now();
+    let mut sent = 0;
+    while since.elapsed() < Duration::from_secs(8) {
+        let burst = since.elapsed().as_millis() % 1_500 < 400;
+        // A slow machine falls behind: no more than this may wait.
+        if sent - received.load(Ordering::Relaxed) < 100_000 {
+            for _ in 0..if burst { 200 } else { 12 } {
+                sender.send(sent).unwrap();
+                sent += 1;
+            }
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    piper.shutdown();
+    support::joined(piper.join());
+    reader.join().unwrap();
+    assert_eq!(received.load(Ordering::Relaxed), sent);
 }
 
 /// A stage that turns one input into very many outputs says nothing about how

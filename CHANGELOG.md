@@ -40,6 +40,7 @@ Fixed, scaling:
 - Under a full cap a worker could be moved from one node to another and back at each sample. A node now gives up a worker only when it has had more than it needs for a while, or has a fifth more than it needs.
 - Anchor scaling added and removed support workers many times a second (24 to 57 changes in 3 s, now 11 to 19). It takes one away only after half a second of not needing it.
 - A rate or a time per item that was truly zero was taken for "not measured yet" by the averages of anchor scaling and of weighted branches, and the next sample replaced it whole.
+- Between `00c538f` and `cd166bd` only: the supervisor could panic ("does not correctly implement a total order") when a node with more than twenty workers shrank under flow scaling. Scaling then stopped, and nothing said so until `join`.
 - `processor_budget_factor` in the telemetry could be of another sample than the figures beside it.
 - `BacklogLimit::Auto` counted a message at the size it may have and not the size it has, which with batches of 1,024 on 32 cores let 131,072 inputs wait where about 8,192 are meant. It goes by the messages lately sent.
 - `set_worker_limits` could not raise an anchor above the maximum in its graph, and a `fixed_threads` node did not get its workers back after a cap or limit was lifted.

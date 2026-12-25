@@ -10,6 +10,8 @@
 //! - puts the regime-dependent part in [`load_sensitive`], which tries it up
 //!   to [`attempts`] times and fails only if every attempt fails.
 //!
+//! A run that fails is never such a case: [`joined`] ends the test at once.
+//!
 //! Checks that must hold whatever the load (every item exactly once, no
 //! error, a limit never exceeded) stay as plain assertions and fail at once.
 //!
@@ -66,6 +68,14 @@ pub fn load_sensitive(what: &str, mut attempt: impl FnMut() -> Result<(), String
         }
     }
     panic!("{what}: failed {tries} of {tries} attempts: {}", failures.join(" | "));
+}
+
+/// The result of `join`, in a test that may be tried again. A run fails
+/// because something broke, the supervisor for one, and not because the
+/// machine is busy, so this panics and nothing is tried again.
+#[track_caller]
+pub fn joined<T, E: std::fmt::Display>(result: Result<T, E>) -> T {
+    result.unwrap_or_else(|error| panic!("the run failed: {error}"))
 }
 
 /// Sleeps, and keeps count of how long the sleeps really were. A sleep of a

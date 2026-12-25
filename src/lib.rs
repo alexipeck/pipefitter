@@ -9795,8 +9795,8 @@ where
                         .filter(|id| !leaving.contains(id))
                         .collect();
                     // Those with nothing to do go at once.
-                    staying.sort_by_key(|id| {
-                        workers[*id].stats.phase.load(Ordering::Relaxed) == PHASE_WORKING
+                    idle_first(&mut staying, |id| {
+                        workers[id].stats.phase.load(Ordering::Relaxed) == PHASE_WORKING
                     });
                     for worker_id in staying.iter().take(count.min(staying.len().saturating_sub(1))) {
                         if let Some(retire) = workers[*worker_id].retire.as_ref() {
@@ -11368,6 +11368,13 @@ fn drain_worker_events<E>(
             WorkerEvent::Stopped => {}
         }
     }
+}
+
+/// Puts the workers that are not in an item first. `working` may answer
+/// differently each time it is asked, as the workers go on meanwhile, and a
+/// sort panics on that: it is asked once for each.
+fn idle_first(workers: &mut [usize], working: impl Fn(usize) -> bool) {
+    workers.sort_by_cached_key(|&id| working(id));
 }
 
 /// A worker asked to leave does so between two items. One that is held up in
@@ -13542,6 +13549,25 @@ mod tests {
             lasting([4, 12], FLOW_SCALE_DOWN_AFTER),
             Some(ScaleOperation::RemoveMany { node_index: 0, count: 4 })
         ));
+    }
+
+    /// Workers start and finish items while the scaler picks those to leave.
+    /// Sorting by what they are at that instant ended the supervisor.
+    #[test]
+    fn workers_are_sorted_while_their_phases_change() {
+        let asked = std::cell::Cell::new(1u64);
+        for _ in 0..200 {
+            let mut workers: Vec<usize> = (0..128).collect();
+            idle_first(&mut workers, |_| {
+                asked.set(asked.get().wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1));
+                asked.get() >> 63 == 1
+            });
+            workers.sort_unstable();
+            assert!(workers.into_iter().eq(0..128));
+        }
+        let mut workers = vec![4, 3, 2, 1];
+        idle_first(&mut workers, |id| id > 2);
+        assert_eq!(workers, [2, 1, 4, 3]);
     }
 
     #[test]
