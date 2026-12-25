@@ -191,7 +191,7 @@ impl Totals {
     /// One sample of a node: nanoseconds its workers were taken up, the items
     /// they finished, and the processor time published with its own items.
     pub(crate) fn node(&mut self, node: usize, occupied_nanos: f64, items: u64, cpu_nanos: u64, cpu_items: u64) {
-        self.occupied_nanos[node] += occupied_nanos.max(0.0);
+        self.occupied_nanos[node] += occupied_nanos;
         self.items[node] += items;
         self.cpu_nanos[node] += cpu_nanos;
         self.cpu_items[node] += cpu_items;
@@ -210,7 +210,7 @@ impl Totals {
         for (node, entry) in profile.nodes.iter_mut().enumerate() {
             entry.items = self.items[node];
             if self.items[node] > 0 {
-                entry.service_secs = self.occupied_nanos[node] / self.items[node] as f64 / 1e9;
+                entry.service_secs = self.occupied_nanos[node].max(0.0) / self.items[node] as f64 / 1e9;
             }
             if self.cpu_items[node] > 0 {
                 entry.cpu_secs = self.cpu_nanos[node] as f64 / self.cpu_items[node] as f64 / 1e9;

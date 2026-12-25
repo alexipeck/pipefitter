@@ -4344,6 +4344,8 @@ enum LinkKind {
 
 struct Link {
     stats: Arc<LinkStats>,
+    /// The most items it holds, for a link bounded by items.
+    capacity: Option<usize>,
     kind: LinkKind,
     policy: Option<Arc<weight::LinkPolicy>>,
     router: Option<Arc<keyed::Router>>,
@@ -4493,6 +4495,15 @@ impl Link {
             }
             #[cfg(feature = "feeder")]
             LinkKind::Feeder { .. } => None,
+        }
+    }
+
+    /// How near the link is to its bound, 1 at it; 0 without one.
+    fn fill(&self, len: usize) -> f64 {
+        match (&self.policy, self.capacity) {
+            (Some(policy), _) => policy.gate.fill(),
+            (None, Some(capacity)) => len as f64 / capacity.max(1) as f64,
+            (None, None) => 0.0,
         }
     }
 }
@@ -6146,6 +6157,7 @@ fn take_worker_sample(stats: &WorkerStats, times: &mut NodeTimes) -> NodeSample 
         cpu_nanos: stats.cpu_nanos.swap(0, Ordering::Relaxed),
         cpu_items: stats.cpu_items.swap(0, Ordering::Relaxed),
         processed_items: stats.processed_items.swap(0, Ordering::Relaxed),
+        occupied_nanos: 0.0,
     }
 }
 
@@ -6189,6 +6201,22 @@ enum PendingScale {
     },
 }
 
+impl NodeControl {
+    /// The fewest and the most workers the node's settings allow, or the
+    /// limits set through `PiperControl` in their place.
+    fn worker_limits(&self) -> (usize, usize) {
+        #[cfg(feature = "control")]
+        if let Some((min, max)) = self.limit_override {
+            return (min.max(1), max);
+        }
+        match self.thread_policy {
+            ResolvedThreadPolicy::Fixed(count) => (count, count),
+            ResolvedThreadPolicy::Scalable(policy) => (1, policy.max_threads),
+            ResolvedThreadPolicy::ImplicitSupport => (1, usize::MAX),
+        }
+    }
+}
+
 struct NodeControl {
     is_external: bool,
     is_weighted_branch: bool,
@@ -6210,10 +6238,14 @@ struct NodeControl {
     off_cpu_samples: Vec<u64>,
     /// Time the node's workers were occupied (not waiting for input, not held
     /// up by a full output link) and the items they finished, both as
-    /// decaying sums. Their ratio is the time a worker is taken up per item,
-    /// and unlike `service_time_ewma` it also counts items still in progress,
-    /// such as those of workers queueing for a lock.
+    /// sums that fade as items are finished. Their ratio is the time a worker
+    /// is taken up per item, and unlike `service_time_ewma` it also counts
+    /// items still in progress, such as those of workers queueing for a lock.
     occupied_nanos: f64,
+    /// Occupied time of the samples since the last one that finished an item.
+    occupied_pending: f64,
+    /// Occupied time as a share of the workers' time, smoothed over samples.
+    working_share: f64,
     occupied_items: f64,
     /// The last ratio of the two that was backed by at least one item, in
     /// seconds; zero until there is one. Kept while the node is idle.
@@ -6247,6 +6279,8 @@ struct NodeSample {
     cpu_nanos: u64,
     cpu_items: u64,
     processed_items: u64,
+    /// Time the workers were taken up: see `collect_node_samples`.
+    occupied_nanos: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -6262,6 +6296,18 @@ struct LinkControl {
     drain_rate: f64,
     net_rate: f64,
     trend: QueueTrend,
+    /// How full a bounded link is, smoothed: 1 at its bound. 0 for a link
+    /// without one.
+    fill: f64,
+}
+
+impl LinkControl {
+    /// Whether the link's bound holds its senders back. Arrivals are then no
+    /// faster than drains whatever the senders have to give, and the queue
+    /// does not grow: the rates and the trend say nothing of the demand.
+    fn is_full(&self) -> bool {
+        self.fill >= FULL_LINK
+    }
 }
 
 impl Default for LinkControl {
@@ -6277,6 +6323,7 @@ impl Default for LinkControl {
             drain_rate: 0.0,
             net_rate: 0.0,
             trend: QueueTrend::Starved,
+            fill: 0.0,
         }
     }
 }
@@ -6401,6 +6448,8 @@ where
             last_sample_process_nanos: 0,
             off_cpu_samples: Vec::new(),
             occupied_nanos: 0.0,
+            occupied_pending: 0.0,
+            working_share: 0.0,
             occupied_items: 0.0,
             occupied_service_secs: 0.0,
             last_sample_occupied_nanos: 0.0,
@@ -6828,6 +6877,7 @@ where
             };
             links.push(Link {
                 stats: Arc::new(LinkStats::default()),
+                capacity: bounded,
                 kind,
                 policy: None,
                 router: None,
@@ -9569,7 +9619,7 @@ where
             && pending_scale.is_none()
         {
             #[cfg(feature = "control")]
-            let forced = control::enforce(&active_by_node, &controls, global_worker_cap);
+            let forced = control::enforce(&active_by_node, &controls, global_worker_cap, draining);
             #[cfg(not(feature = "control"))]
             let forced = None;
             leaving.retain(|worker_id| workers[*worker_id].active_node.is_some());
@@ -10537,8 +10587,9 @@ fn run_assignment<E, const SPECIAL: bool>(
             Ok(input) => input,
             Err(_) => {
                 timing.before_wait();
-                // The phase is only read by the deadlock watch.
-                if special && !waiting {
+                // For the deadlock watch, and for the scaler to know whether
+                // the time since this worker's last report is an item's.
+                if !waiting {
                     waiting = true;
                     assignment.stats.phase.store(PHASE_WAITING, Ordering::Relaxed);
                 }
@@ -10581,11 +10632,11 @@ fn run_assignment<E, const SPECIAL: bool>(
             }
         };
 
+        if waiting {
+            waiting = false;
+            assignment.stats.phase.store(PHASE_WORKING, Ordering::Relaxed);
+        }
         if special {
-            if waiting {
-                waiting = false;
-                assignment.stats.phase.store(PHASE_WORKING, Ordering::Relaxed);
-            }
             // Keyed nodes: a marker in the queue says keys are changing hands.
             if let Some(inbox) = key_inbox.as_mut().filter(|_| input.is::<keyed::KeyControl>()) {
                 timing.before_wait();
@@ -11358,8 +11409,16 @@ const STABLE_RATE_RATIO: f64 = 0.12;
 const FAST_RATE_RATIO: f64 = 0.45;
 const RUNAWAY_RATE_RATIO: f64 = 0.85;
 const SETTLE_SAMPLES: u32 = 2;
-/// Share of the occupied-time sums kept from one sample to the next.
+/// Share of the occupied-time sums kept when every worker of the node has
+/// finished an item, or from one sample to the next if they finish more.
 const OCCUPIED_KEEP: f64 = 0.7;
+/// Share of their time a node's workers spend in items when the node has no
+/// worker to spare.
+const WORKING_ALL_THE_TIME: f64 = 0.8;
+/// Share of its bound a link holds when it counts as full. Between a worker
+/// taking an item and the waiting sender filling its place the link is short
+/// of one, so a sample seldom finds it at the bound itself.
+const FULL_LINK: f64 = 0.75;
 const SETTLE_IDLE_SAMPLES: u32 = 20;
 const DEFAULT_BACKLOG_DRAIN_SECS: f64 = 1.0;
 
@@ -11370,7 +11429,11 @@ fn sample_links(links: &[Link], elapsed: Duration, controls: &mut [LinkControl])
         let drains = link.stats.drains();
         let delta_arrivals = arrivals.saturating_sub(controls[index].last_arrivals);
         let delta_drains = drains.saturating_sub(controls[index].last_drains);
-        let len = link.queue_len().unwrap_or(0);
+        // A feeder does not say how much it holds; the counters do, but for
+        // the items a thread has taken and not counted yet.
+        let len = link
+            .queue_len()
+            .unwrap_or_else(|| arrivals.saturating_sub(drains) as usize);
         let previous_len = controls[index].len;
         let arrival_rate = delta_arrivals as f64 / seconds;
         let drain_rate = delta_drains as f64 / seconds;
@@ -11386,6 +11449,7 @@ fn sample_links(links: &[Link], elapsed: Duration, controls: &mut [LinkControl])
         controls[index].drain_rate = ewma(controls[index].drain_rate, drain_rate, RATE_EWMA_ALPHA);
         controls[index].net_rate = ewma(controls[index].net_rate, net_rate, RATE_EWMA_ALPHA);
         controls[index].smoothed_len = ewma(controls[index].smoothed_len, len as f64, 0.25);
+        controls[index].fill = ewma(controls[index].fill, link.fill(len), 0.25);
         controls[index].trend = classify_queue_trend(
             len,
             previous_len,
@@ -11461,6 +11525,7 @@ fn collect_node_samples<E>(
     E: Debug + Display + Send + 'static,
 {
     let now = Instant::now();
+    let window = duration_nanos_u64(sample_elapsed);
     for (node_index, worker_ids) in active_by_node.iter().enumerate() {
         let mut sample = NodeSample::default();
         controls[node_index].off_cpu_samples.clear();
@@ -11477,11 +11542,26 @@ fn collect_node_samples<E>(
             sample.cpu_nanos += taken.cpu_nanos;
             sample.cpu_items += taken.cpu_items;
             sample.processed_items += taken.processed_items;
+            // A worker inside an item was occupied for all of the sample
+            // that it did not wait. One that waits now has not said how long
+            // it has: the time of the items it finished is what counts, less
+            // what earlier samples counted of it.
+            let worked = taken.process_nanos.min(window);
+            let occupied = if stats.phase.load(Ordering::Relaxed) == PHASE_WORKING {
+                window.saturating_sub(taken.wait_nanos).max(worked)
+            } else {
+                worked.saturating_add(taken.blocked_nanos).min(window)
+            };
+            // Time held up in an item is told when the item ends, so earlier
+            // samples may have counted some: this can come out below zero.
+            sample.occupied_nanos += occupied as f64 - taken.blocked_nanos as f64;
             stats.last_sample_items.store(taken.processed_items, Ordering::Relaxed);
             stats.collections.fetch_add(1, Ordering::Relaxed);
         }
 
         let control = &mut controls[node_index];
+        let share = sample.occupied_nanos / (window.max(1) as f64 * worker_ids.len().max(1) as f64);
+        control.working_share = control.working_share * 0.75 + share * 0.25;
         control.last_sample_processed = sample.processed_items;
         control.last_sample_cpu_nanos = sample.cpu_nanos;
         control.last_sample_cpu_items = sample.cpu_items;
@@ -11489,13 +11569,19 @@ fn collect_node_samples<E>(
         control.last_sample_occupied_nanos = 0.0;
         control.last_sample_occupied_items = 0;
         if !control.settling {
-            let window = worker_ids.len() as f64 * duration_nanos_u64(sample_elapsed) as f64;
-            let idle = sample.wait_nanos.saturating_add(sample.blocked_nanos) as f64;
-            control.last_sample_occupied_nanos = (window - idle).max(0.0);
+            control.last_sample_occupied_nanos = sample.occupied_nanos;
             control.last_sample_occupied_items = sample.processed_items;
-            control.occupied_nanos = control.occupied_nanos * OCCUPIED_KEEP + (window - idle);
-            control.occupied_items =
-                control.occupied_items * OCCUPIED_KEEP + sample.processed_items as f64;
+            control.occupied_pending += sample.occupied_nanos;
+            if sample.processed_items > 0 {
+                // One round of the node's workers fades the sums once, over
+                // as many samples as that takes.
+                let rounds = sample.processed_items as f64 / worker_ids.len().max(1) as f64;
+                let keep = OCCUPIED_KEEP.powf(rounds.min(1.0));
+                control.occupied_nanos =
+                    control.occupied_nanos * keep + std::mem::take(&mut control.occupied_pending);
+                control.occupied_items =
+                    control.occupied_items * keep + sample.processed_items as f64;
+            }
             if control.occupied_items >= 1.0 && control.occupied_nanos > 0.0 {
                 control.occupied_service_secs =
                     control.occupied_nanos / control.occupied_items / 1e9;
@@ -11573,8 +11659,14 @@ fn update_desired_workers<E>(
         let active = active_by_node[node_index].len().max(1);
         let input = &links[nodes[node_index].input_link];
         let throughput = controls[node_index].per_worker_throughput;
+        let (_, most) = controls[node_index].worker_limits();
+        // The node cannot keep up, and not because its own output holds it
+        // up: its workers work nearly all the time. How far it falls short
+        // is not known, so one more at a time.
+        let falls_behind =
+            input.is_full() && controls[node_index].working_share >= WORKING_ALL_THE_TIME;
 
-        controls[node_index].desired_workers = match controls[node_index].thread_policy {
+        let desired = match controls[node_index].thread_policy {
             ResolvedThreadPolicy::Fixed(count) => count,
             ResolvedThreadPolicy::Scalable(policy) => {
                 if throughput > 0.0 {
@@ -11588,9 +11680,9 @@ fn update_desired_workers<E>(
                         .max(1.0) as usize;
                     workers_for_arrivals
                         .max(workers_for_backlog)
-                        .clamp(1, policy.max_threads)
+                        .clamp(1, most)
                 } else if input.trend.is_growing() {
-                    active.saturating_add(1).clamp(1, policy.max_threads)
+                    active.saturating_add(1).clamp(1, most)
                 } else {
                     active.max(1)
                 }
@@ -11611,6 +11703,11 @@ fn update_desired_workers<E>(
                 }
                 .max(1)
             }
+        };
+        controls[node_index].desired_workers = if falls_behind {
+            desired.max(active.saturating_add(1).min(most))
+        } else {
+            desired
         };
     }
 }
@@ -11900,7 +11997,9 @@ const SEED_WEIGHT_ITEMS: f64 = 16.0;
 /// the profile in one step as soon as there is work to plan for.
 fn seed_flow_state(seed: &profile::Profile, state: &mut flow::State, controls: &mut [NodeControl]) {
     for (node, entry) in seed.nodes.iter().enumerate() {
-        if entry.items == 0 || entry.service_secs <= 0.0 || controls[node].is_external {
+        // A profile is read from a file, which may hold anything.
+        let measured = entry.service_secs > 0.0 && entry.service_secs < 1e9;
+        if entry.items == 0 || !measured || controls[node].is_external {
             continue;
         }
         state.seed_node(node, entry.service_secs, entry.cpu_secs, entry.off_cpu_secs);
@@ -12064,12 +12163,15 @@ where
             continue;
         }
         let active = active_by_node[node_index].len();
-        if active >= controls[node_index].desired_workers || active >= policy.max_threads {
+        if active >= controls[node_index].desired_workers
+            || active >= controls[node_index].worker_limits().1
+        {
             continue;
         }
         let input = &links[nodes[node_index].input_link];
         if controls[node_index].backlog_seconds <= policy.target_queue_seconds
             && !input.trend.is_growing()
+            && !input.is_full()
         {
             continue;
         }
@@ -12097,7 +12199,7 @@ where
     }
 
     for link_index in 0..links.len() {
-        if !links[link_index].trend.is_growing() {
+        if !links[link_index].trend.is_growing() && !links[link_index].is_full() {
             continue;
         }
         for consumer_index in consumer_nodes(nodes, link_index) {
@@ -12199,7 +12301,9 @@ where
 {
     let now = Instant::now();
     for node_index in 0..controls.len() {
-        if active_by_node[node_index].len() <= 1 || !node_can_scale(&controls[node_index]) {
+        if active_by_node[node_index].len() <= controls[node_index].worker_limits().0
+            || !node_can_scale(&controls[node_index])
+        {
             continue;
         }
         if downstream_blocks_scale_up(links, nodes, node_index, output_link) {
@@ -12630,6 +12734,8 @@ mod tests {
             last_sample_process_nanos: 0,
             off_cpu_samples: Vec::new(),
             occupied_nanos: 0.0,
+            occupied_pending: 0.0,
+            working_share: 0.0,
             occupied_items: 0.0,
             occupied_service_secs: 0.0,
             last_sample_occupied_nanos: 0.0,
@@ -12877,6 +12983,7 @@ mod tests {
     fn link_sampling_tracks_rates_and_numeric_trends() {
         let (sender, receiver) = channel::unbounded::<Message>();
         let links = vec![Link {
+            capacity: None,
             stats: Arc::new(LinkStats::default()),
             kind: LinkKind::Standard {
                 sender: Some(sender.clone()),

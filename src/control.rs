@@ -164,13 +164,15 @@ pub(crate) fn clamp_targets(controls: &mut [NodeControl]) {
 
 /// The step that brings worker counts back within the overrides and the
 /// global cap, if one is needed: first removals (over a node's max, then
-/// over the cap), then additions up to each node's min.
+/// over the cap), then additions up to each node's min, or its count
+/// if it is fixed.
 #[cold]
 #[inline(never)]
 pub(crate) fn enforce(
     active_by_node: &[Vec<usize>],
     controls: &[NodeControl],
     global_worker_cap: usize,
+    draining: bool,
 ) -> Option<ScaleOperation> {
     let managed = |node: usize| !controls[node].is_external && !controls[node].is_weighted_branch;
     let settling = |node: usize| {
@@ -205,12 +207,21 @@ pub(crate) fn enforce(
             });
     }
     let room = global_worker_cap.saturating_sub(total);
-    if room == 0 {
+    // Workers of a pipeline that is shutting down leave as their input ends,
+    // and are not to be replaced.
+    if room == 0 || draining {
         return None;
     }
     for (node, control) in controls.iter().enumerate() {
-        if let Some((min, _)) = control.limit_override
-            && managed(node)
+        let min = match (control.limit_override, control.thread_policy) {
+            // A fixed node keeps its count within the limits set for it.
+            (Some((min, max)), ResolvedThreadPolicy::Fixed(count)) => count.clamp(min, max),
+            (Some((min, _)), _) => min,
+            // Back to its own count after a cap or limits took workers.
+            (None, ResolvedThreadPolicy::Fixed(count)) => count,
+            (None, _) => continue,
+        };
+        if managed(node)
             && !active_by_node[node].is_empty()
             && active_by_node[node].len() < min
         {

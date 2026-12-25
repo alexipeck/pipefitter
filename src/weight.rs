@@ -47,6 +47,19 @@ impl Gate {
         self.max_items != u64::MAX || self.max_bytes != u64::MAX
     }
 
+    /// How near the bounds are, 1 at one of them; 0 without any.
+    pub(crate) fn fill(&self) -> f64 {
+        if !self.is_bounded() {
+            return 0.0;
+        }
+        if self.waiting.load(Ordering::Relaxed) > 0 {
+            return 1.0;
+        }
+        let items = self.items.load(Ordering::Relaxed) as f64 / self.max_items.max(1) as f64;
+        let bytes = self.bytes() as f64 / self.max_bytes.max(1) as f64;
+        items.max(bytes)
+    }
+
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes.load(Ordering::Relaxed)
     }
