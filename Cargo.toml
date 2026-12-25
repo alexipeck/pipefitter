@@ -8,17 +8,18 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"  # the oldest toolchain CI checks; older may work
 description = "Run a graph of processing stages on threads, scaling each stage from its measured cost and keeping memory within budgets"
-repository = "https://github.com/alexipeck/piper"
+repository = "https://github.com/alexipeck/pipefitter"
+documentation = "https://docs.rs/pipefitter"
 readme = "README.md"
 keywords = ["pipeline", "dataflow", "parallel", "backpressure", "scaling"]
 categories = ["concurrency"]
 license = "MIT OR Apache-2.0"
-include = ["/src", "/examples", "/docs/device-nodes.md", "/README.md", "/CHANGELOG.md", "/LICENSE-*"]
+include = ["/src", "/examples", "/docs/*.md", "/README.md", "/CHANGELOG.md", "/LICENSE-*"]
 
 # The documentation on docs.rs shows what the optional features add. kanal
 # only swaps the channels, so it has nothing to show.
 [package.metadata.docs.rs]
-features = ["error-policy", "control", "epoch-data", "device"]
+features = ["error-policy", "control", "epoch-data", "device", "flowline"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [lints.rust]
@@ -42,7 +43,7 @@ device = []
 # use Pipefitter; CI builds with exactly these. crossbeam-channel before 0.5.15 can
 # free memory twice.
 [dependencies]
-flowline = { git = "https://github.com/alexipeck/feeder.git", rev = "54038f9", optional = true }
+flowline = { version = "0.2", git = "https://github.com/alexipeck/flowline.git", rev = "7c9c3c1", optional = true }
 kanal = { version = "0.1.1", optional = true }
 crossbeam-channel = { version = "0.5.15", optional = true }
 parking_lot = "0.13"

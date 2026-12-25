@@ -434,7 +434,8 @@ pub struct DeviceConfig {
     pub sizing: Sizing,
 }
 
-/// How a device node sizes its submissions. See `docs/device-nodes.md`.
+/// How a device node sizes its submissions. See the
+/// [guide to device nodes](https://github.com/alexipeck/pipefitter/blob/master/docs/device-nodes.md).
 #[derive(Clone, Debug, Default)]
 pub enum Sizing {
     /// Submit up to `capacity` of whatever is waiting (the fill rule).

@@ -19,7 +19,16 @@
 //! - **Telemetry:** [`Pipefitter::get_telemetry`] and a CSV log say where each
 //!   node's time goes.
 //!
-//! The README has the full guide and a table of which features combine.
+//! More to read:
+//!
+//! - The [guide](https://github.com/alexipeck/pipefitter/blob/master/docs/guide.md)
+//!   explains how the parts fit together, and which of them combine.
+//! - [Tuning](https://github.com/alexipeck/pipefitter/blob/master/docs/tuning.md)
+//!   is about finding what limits a run, and lists the traps.
+//! - [Device nodes](https://github.com/alexipeck/pipefitter/blob/master/docs/device-nodes.md)
+//!   is the guide to GPUs. Read it before you write one.
+//! - The [examples](https://github.com/alexipeck/pipefitter/tree/master/examples)
+//!   are complete programs, listed by job.
 //!
 //! # Example
 //!
@@ -64,6 +73,11 @@
 //! ```
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
+
+/// Compiles and runs the examples in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
 
 #[cfg(not(any(feature = "channel-kanal", feature = "channel-crossbeam")))]
 compile_error!("enable `channel-kanal` or `channel-crossbeam`");

@@ -58,7 +58,7 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 [[package]]
 name = "flowline"
 version = "0.2.0"
-source = "git+https://github.com/alexipeck/feeder.git?rev=54038f9#54038f93dbd92d276c82fc4de488edb52fd14909"
+source = "git+https://github.com/alexipeck/flowline.git?rev=7c9c3c1#7c9c3c14a3900134912c2d705f9c81c9cb4cf6e0"
 dependencies = [
  "crossbeam-channel",
  "crossbeam-utils",

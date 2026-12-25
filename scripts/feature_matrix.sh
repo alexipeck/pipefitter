@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The performance matrix in the README: what each optional cargo feature
+# The performance matrix in docs/benchmarks.md: what each optional cargo feature
 # costs per item, first compiled in and not used, then in use.
 #
 #   scripts/feature_matrix.sh [rounds]     (default 16)
