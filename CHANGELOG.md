@@ -55,6 +55,7 @@ Fixed, `describe!`:
 - It did not compile where the dependency has another name than `piper` (`package = ..` in `Cargo.toml`, or a re-export by another crate). It now finds the crate by itself.
 
 Changed (breaking):
+- `parking_lot`, which Piper re-exports, moves from 0.12 to 0.13. The other dependencies move to their latest versions.
 - `PiperControl::set_worker_limits` on an external node or a weighted branch returns the new `ControlError::NotScaled`. It used to return `Ok` and do nothing.
 - `Piper::start` returns `PiperError::InvalidGraph` for a scaling policy with a figure that cannot work (not a number, negative, a ratio outside its range). It used to run with it.
 - `END_EPOCH_SEQ_BASE`, where the seqs of what `end_epoch` emits start, is 2^48 and no longer 2^63.
