@@ -3819,33 +3819,26 @@ impl UntypedExternalNode {
 /// Settings for a feeder link (feature `feeder`): a link that uses a queue
 /// from the `feeder` crate in place of a channel. Pass it to
 /// `PipelineGraphBuilder::feeder_link`. The fields are handed to that crate as
-/// they are. The default is 4 scheduler threads and water marks of 16 and 64.
+/// they are. The default is water marks of 16 and 64.
 #[cfg(feature = "feeder")]
 #[derive(Debug, Clone)]
 pub struct FeederLinkConfig {
-    /// Threads the feeder runs for this link to move items from its writers to
-    /// its readers.
-    pub scheduler_threads: NonZeroUsize,
-    /// A reader asks the feeder for more items when fewer than this many are
-    /// on their way to it. It must be below `water_high`. Otherwise the feeder
-    /// refuses to make a reader for the link, and [`Piper::start`] panics or
-    /// fails with [`PiperError::Internal`].
+    /// A worker fetches more items for itself when it holds fewer than this
+    /// many. It must be below `water_high`. Otherwise the feeder refuses to
+    /// make a reader for the link, and [`Piper::start`] panics or fails with
+    /// [`PiperError::Internal`].
     pub water_low: NonZeroUsize,
-    /// How many items a reader's request tops its outstanding items up to.
+    /// The most items a worker holds. What a busy worker holds is taken over
+    /// by one that finds nothing else to do.
     pub water_high: NonZeroUsize,
 }
 
 #[cfg(feature = "feeder")]
 impl FeederLinkConfig {
-    /// A config with these three values, in the order of the fields. It does
+    /// A config with these two values, in the order of the fields. It does
     /// not check that `water_low` is below `water_high`.
-    pub fn new(
-        scheduler_threads: NonZeroUsize,
-        water_low: NonZeroUsize,
-        water_high: NonZeroUsize,
-    ) -> Self {
+    pub fn new(water_low: NonZeroUsize, water_high: NonZeroUsize) -> Self {
         Self {
-            scheduler_threads,
             water_low,
             water_high,
         }
@@ -3856,7 +3849,6 @@ impl FeederLinkConfig {
 impl Default for FeederLinkConfig {
     fn default() -> Self {
         Self {
-            scheduler_threads: NonZeroUsize::new(4).unwrap(),
             water_low: NonZeroUsize::new(16).unwrap(),
             water_high: NonZeroUsize::new(64).unwrap(),
         }
@@ -4025,12 +4017,7 @@ impl LinkSender {
             LinkSenderInner::Special(special) => special.send_until(message, deadline),
             #[cfg(feature = "feeder")]
             LinkSenderInner::Feeder { tx, .. } => tx.send(message).map_err(|error| {
-                channel::SendDeadlineError::Closed(match error {
-                    feeder::SendError::IngressSealed(m)
-                    | feeder::SendError::Cancelled(m)
-                    | feeder::SendError::NoMoreWork(m)
-                    | feeder::SendError::SchedulerStopped(m) => m,
-                })
+                channel::SendDeadlineError::Closed(error.into_inner())
             }),
         }
     }
@@ -4226,22 +4213,13 @@ impl LinkReceiver {
                 if input.is_closed() {
                     return Err(LinkRecvError::Closed);
                 }
-                let deadline = wait_end(duration);
-                loop {
-                    match input.poll_try_get_one() {
-                        feeder::TryGetOne::Item(item) => return Ok(item),
-                        feeder::TryGetOne::Empty | feeder::TryGetOne::InShutdown => {
-                            if Instant::now() >= deadline {
-                                return Err(LinkRecvError::Timeout);
-                            }
-                            let remaining = deadline.saturating_duration_since(Instant::now());
-                            thread::sleep(Duration::from_millis(1).min(remaining));
-                        }
-                        feeder::TryGetOne::NoMoreWork | feeder::TryGetOne::Cancelled => {
-                            return Err(LinkRecvError::Closed);
-                        }
+                input.rx.get_one_timeout(duration).map_err(|error| match error {
+                    feeder::GetTimeoutError::Timeout => LinkRecvError::Timeout,
+                    _ => {
+                        input.mark_closed();
+                        LinkRecvError::Closed
                     }
-                }
+                })
             }
         }
     }
@@ -4277,30 +4255,6 @@ impl LinkReceiver {
     }
 
     fn recv_poll(&self, timeout: Duration) -> RecvPoll {
-        #[cfg(feature = "feeder")]
-        if let LinkReceiverInner::Feeder(input) = &self.inner {
-            if input.is_closed() {
-                return RecvPoll::Disconnected;
-            }
-            let deadline = wait_end(timeout);
-            loop {
-                match input.poll_try_get_one() {
-                    feeder::TryGetOne::Item(item) => return RecvPoll::Item(item),
-                    feeder::TryGetOne::NoMoreWork | feeder::TryGetOne::Cancelled => {
-                        return RecvPoll::Disconnected;
-                    }
-                    feeder::TryGetOne::Empty | feeder::TryGetOne::InShutdown => {
-                        if Instant::now() >= deadline {
-                            return RecvPoll::Timeout;
-                        }
-                        thread::sleep(
-                            Duration::from_millis(1)
-                                .min(deadline.saturating_duration_since(Instant::now())),
-                        );
-                    }
-                }
-            }
-        }
         match self.recv_timeout(timeout) {
             Ok(message) => RecvPoll::Item(message),
             Err(LinkRecvError::Timeout) => RecvPoll::Timeout,
@@ -6911,9 +6865,7 @@ where
                 bounded_link_kind(capacity, &abort)?
             } else if let Some(cfg) = feeder_links.get(&link_index) {
                 let feeder = Arc::new(
-                    feeder::Feeder::<Message>::builder()
-                        .scheduler_threads(cfg.scheduler_threads)
-                        .build(),
+                    feeder::Feeder::<Message>::builder().build(),
                 );
                 LinkKind::Feeder {
                     lease: Some(Arc::new(FeederLease(Arc::clone(&feeder)))),

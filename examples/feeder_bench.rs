@@ -3,16 +3,20 @@
 //! is the link under test. Both nodes have fixed worker counts, so the only
 //! difference between rows is the middle link.
 //!
-//! On an M-series Mac (2 Dec 2026), medians of 5 runs, ns per item:
+//! On a Linux laptop in ordinary use (25 Dec 2026), medians of 3 runs, ns per
+//! item. Compare the two columns of a row; other rows and runs differ by more.
 //!
 //! ```text
 //! topology work   standard   feeder
-//! 1x1      0µs       160.1   5425.5   (34x slower)
-//! 1x1      2µs      2325.2   3524.2   (1.5x)
-//! 1x1     20µs     20412.4  20883.1   (1.02x)
-//! 1x4      0µs       161.8   1429.7   (8.8x)
-//! 1x4      2µs       572.1   1641.7   (2.9x)
-//! 1x4     20µs      5367.3   6251.0   (1.16x)
+//! 1x1      0µs       365.9    271.6   (0.74x)
+//! 1x1      2µs      2764.9   2452.3   (0.89x)
+//! 1x1     20µs     21301.7  21041.3   (0.99x)
+//! 1x4      0µs       290.0    267.8   (0.92x)
+//! 1x4      2µs      1016.5    746.3   (0.73x)
+//! 1x4     20µs      7719.3   5872.8   (0.76x)
+//! 4x4      0µs       285.3    245.4   (0.86x)
+//! 4x4      2µs      1642.6    826.5   (0.50x)
+//! 4x4     20µs      5341.9   5324.0   (1.00x)
 //! ```
 //!
 //! ```bash
@@ -70,11 +74,7 @@ fn run(feeder: bool, producers: usize, consumers: usize, work_ns: u64, items: u6
     let started = Instant::now();
     let outputs = piper.run_all(0..items).unwrap();
     let elapsed = started.elapsed();
-    if (outputs.len() as u64) < items {
-        // Known bug (tests/feeder_no_loss.rs): a feeder link can lose items
-        // at shutdown. Report it rather than time a run that did less work.
-        println!("  lost {} of {items} items", items - outputs.len() as u64);
-    }
+    assert_eq!(outputs.len() as u64, items);
     elapsed.as_nanos() as f64 / items as f64
 }
 

@@ -1017,7 +1017,7 @@ fn a_description_with_a_feeder_link_loses_nothing_at_the_end() {
             Ok(x)
         });
         let link = description.link();
-        description.builder().feeder_link(link, piper::FeederLinkConfig::new(nz(1), nz(8), nz(64)));
+        description.builder().feeder_link(link, piper::FeederLinkConfig::new(nz(8), nz(64)));
         let outputs = description.map("pass", |x: u64| Ok(x)).run(0..3_000u64).unwrap();
         assert_eq!(outputs.len(), 3_000);
     }
@@ -1027,7 +1027,7 @@ fn a_description_with_a_feeder_link_loses_nothing_at_the_end() {
         Ok(x)
     });
     let link = description.link();
-    description.builder().feeder_link(link, piper::FeederLinkConfig::new(nz(1), nz(8), nz(64)));
+    description.builder().feeder_link(link, piper::FeederLinkConfig::new(nz(8), nz(64)));
     let outputs = description.map("pass", |x: u64| Ok(x)).run(0..30u64).unwrap();
     assert_eq!(outputs.len(), 30);
 }

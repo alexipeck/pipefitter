@@ -68,6 +68,7 @@ Changed (breaking):
 - `parking_lot`, which Piper re-exports, moves from 0.12 to 0.13. The other dependencies move to their latest versions.
 - `PiperControl::set_worker_limits` and `clear_worker_limits` on an external node or a weighted branch return the new `ControlError::NotScaled`. They used to return `Ok` and do nothing. `ControlError` is not `#[non_exhaustive]`, so a `match` that names every variant needs one more arm.
 - `Piper::start` returns `PiperError::InvalidGraph` for a scaling policy with a figure that cannot work: one that is not a number or negative, or a ratio outside 0 to 1. It used to run with it. That holds under every scaler, also for `target_queue_seconds` and `underutilized_busy_ratio` under flow scaling, which does not read them.
+- Feeder links (feature `feeder`) are on a new version of the `feeder` crate, whose readers fetch for themselves: it runs no threads of its own. `FeederLinkConfig` loses `scheduler_threads`, and `FeederLinkConfig::new` takes the two water marks. In `examples/feeder_bench.rs` such a link was up to 34 times slower than a standard one, and now takes between half its time and the same.
 - `END_EPOCH_SEQ_BASE`, where the seqs of what `end_epoch` emits start, is 2^48 and no longer 2^63.
 - `run_all` returns `PiperError::InvalidGraph` when an external node's handle has not been taken. It used to hang.
 - `Piper::start` refuses a link that a node writes, that nothing reads and that has a limit (a bound, a byte bound or a budget). The node would have stopped for ever once it was full.

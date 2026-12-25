@@ -1268,7 +1268,6 @@ mod feeder_tests {
 
     fn feeder_config() -> FeederLinkConfig {
         FeederLinkConfig::new(
-            NonZeroUsize::new(2).unwrap(),
             NonZeroUsize::new(1).unwrap(),
             NonZeroUsize::new(2).unwrap(),
         )
