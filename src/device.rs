@@ -1085,12 +1085,17 @@ fn run_device<D, F, E, M>(
         leaked = settle(device, &mut work, &config, &counters);
     }
     counters.in_flight.store(0, Ordering::Relaxed);
-    // Slots before the device, whatever their own drops do. One at a time: a
-    // second panic while a list of them is dropped would end the process.
-    let mut dropped = guarded(|| drop(held));
-    for slot in work.free.drain(..) {
-        dropped = dropped.and(guarded(|| drop(slot)));
-    }
+    // Slots before the device, whatever their own drops do. One at a time, and
+    // so the units: a second panic while a list of them is dropped would end
+    // the process.
+    let mut dropped = drop_each(held);
+    dropped = dropped.and(drop_each(work.scratch.drain(..)));
+    let abandoned = {
+        let mut state = shared.state.lock();
+        if state.alive == 0 { std::mem::take(&mut state.queue) } else { VecDeque::new() }
+    };
+    dropped = dropped.and(drop_each(abandoned));
+    dropped = dropped.and(drop_each(work.free.drain(..)));
     dropped = dropped.and(guarded(|| drop(work)));
     if leaked {
         // The device's context may own the work still running in a leaked
@@ -1101,6 +1106,17 @@ fn run_device<D, F, E, M>(
     } else {
         report_drop(&node, &counters, index, dropped.and(guarded(|| drop(device))));
     }
+}
+
+/// Drops the items one by one, all of them, whatever their drops do. Returns
+/// the first panic.
+fn drop_each<T>(items: impl IntoIterator<Item = T>) -> Result<(), String> {
+    let mut dropped = Ok(());
+    for item in items {
+        let one = guarded(|| drop(item));
+        dropped = dropped.and(one);
+    }
+    dropped
 }
 
 /// Fails the run for a panic in a drop at the end, as for any other panic of

@@ -1092,6 +1092,71 @@ fn a_panic_anywhere_waits_for_the_busy_slots_and_says_what_it_was() {
     }
 }
 
+/// A unit whose drop panics once it is told to.
+struct RudeUnit(u64, Arc<AtomicBool>);
+
+impl Drop for RudeUnit {
+    fn drop(&mut self) {
+        assert!(!self.1.load(Ordering::SeqCst), "rude unit");
+    }
+}
+
+struct RudeUnitDevice(Arc<AtomicBool>);
+
+impl Device for RudeUnitDevice {
+    type In = Vec<RudeUnit>;
+    type Unit = RudeUnit;
+    type Out = u64;
+    type Slot = ();
+    type Error = String;
+
+    fn slots(&mut self) -> Result<Vec<()>, String> {
+        Ok(vec![()])
+    }
+    fn capacity(&self) -> usize {
+        4
+    }
+    fn unpack(item: Vec<RudeUnit>, units: &mut Units<'_, RudeUnit>) {
+        item.into_iter().for_each(|unit| units.push(unit));
+    }
+    fn submit(&mut self, _: &mut (), _: &[RudeUnit]) -> Result<(), String> {
+        self.0.store(true, Ordering::SeqCst);
+        Err("no device".into())
+    }
+    fn poll(&mut self, _: &mut ()) -> Result<bool, String> {
+        Ok(true)
+    }
+    fn wait(&mut self, _: &mut (), _: Duration) -> Result<bool, String> {
+        Ok(true)
+    }
+    fn collect(&mut self, _: &mut (), _: &[RudeUnit], _: &mut Emit<'_, u64>) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Four units are in the batch that fails and more wait in the queue, and the
+/// drop of each panics. Dropped as a list, the second would end the process.
+#[test]
+fn units_that_all_panic_when_dropped_fail_the_run_and_not_the_process() {
+    let rude = Arc::new(AtomicBool::new(false));
+    let mut builder = PipelineGraphBuilder::<Vec<RudeUnit>, String>::new();
+    let input = builder.input();
+    let (output, token) = builder.add_external_node::<Vec<RudeUnit>, u64>(input, "fake-gpu");
+    let mut piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
+    let device = RudeUnitDevice(Arc::clone(&rude));
+    let handle = device::spawn(
+        piper.take_external_node(token),
+        vec![move || Ok(device)],
+        DeviceConfig::default(),
+    );
+    let units = (0..32).map(|k| RudeUnit(k, Arc::clone(&rude))).collect();
+    assert!(piper.sender().send(units).is_ok());
+    let joined = piper.join();
+    assert!(joined.is_err(), "{joined:?}");
+    let stats = &handle.join()[0];
+    assert!(stats.failed && stats.error.is_some(), "{stats:?}");
+}
+
 // ---------------------------------------------------------------------------
 // Units: inputs that unpack into several units.
 
