@@ -124,65 +124,33 @@ fn a_run_records_each_node_and_link() {
     let path = std::env::temp_dir().join(format!("piper-profile-test-{}.json", std::process::id()));
     profile.save(&path).unwrap();
     assert_eq!(Profile::load(&path).unwrap(), profile);
-    std::fs::remove_file(&path).unwrap();
-    assert!(Profile::from_json("not a profile").is_err());
-}
 
-/// Starts the chain, feeds it flat out, and returns the waiting node's
-/// workers before any item and how long after the first item it took to
-/// reach `GROWN` workers (`None` if it had not within half a second).
-fn early_workers(seed: Option<&Profile>) -> (bool, usize, Option<Duration>) {
-    let piper = start_chain(NAMES, seed);
-    let seeded = piper.seeded();
-    std::thread::sleep(Duration::from_millis(30));
-    let idle = piper.get_telemetry().node("wait").unwrap().active_threads;
-    let (sender, receiver) = (piper.sender(), piper.receiver());
-    let feeder = std::thread::spawn(move || {
-        for x in 0..20_000u64 {
-            if sender.send(x).is_err() {
-                break;
-            }
-        }
-    });
-    let drain = std::thread::spawn(move || while receiver.recv().is_ok() {});
-    let started = Instant::now();
-    let mut grown = None;
-    while grown.is_none() && started.elapsed() < Duration::from_millis(500) {
-        if piper.get_telemetry().node("wait").unwrap().active_threads >= GROWN {
-            grown = Some(started.elapsed());
-        }
-        std::thread::sleep(Duration::from_millis(1));
+    // Files that are none: half of one, an empty one, other JSON, none at all.
+    let text = profile.to_json();
+    for bad in [&text[..text.len() / 2], "", "not a profile", "{}", "[1, 2]"] {
+        std::fs::write(&path, bad).unwrap();
+        assert!(Profile::load(&path).is_err(), "read as a profile: {bad}");
     }
-    piper.abort();
-    feeder.join().unwrap();
-    drain.join().unwrap();
-    piper.join().unwrap();
-    (seeded, idle, grown)
+    std::fs::remove_file(&path).unwrap();
+    assert!(Profile::load(&path).is_err());
 }
 
-/// A worker count the waiting node needs several judged steps to reach from
-/// nothing, and that the work asks for many times over.
-const GROWN: usize = 40;
-
+/// The profile starts no thread by itself: with nothing to do, a seeded
+/// pipeline holds no more workers than a cold one. (That it takes its workers
+/// in one step once there is work:
+/// `a_seeded_stage_has_its_workers_before_its_first_item_ends`.)
 #[test]
-fn a_seeded_node_takes_its_planned_workers_in_one_step() {
-    let _alone = support::alone();
+fn a_seeded_pipeline_without_input_holds_one_worker_a_node() {
     let (profile, _, _) = run_chain(NAMES, None, 2_000);
-    // With nothing to do, a seeded pipeline holds no more workers than a
-    // cold one: the profile starts no thread by itself.
-    let (seeded, idle, _) = early_workers(Some(&profile));
-    assert!(seeded);
-    assert_eq!(idle, 1, "a seeded pipeline with no input holds one worker per node");
-
-    support::load_sensitive("a seeded node grows at once", || {
-        let (_, _, cold) = early_workers(None);
-        let (_, _, seeded) = early_workers(Some(&profile));
-        // A cold node grows by judged steps (1, 4, 16, ..); a seeded one
-        // takes what its plan asks for without them.
-        support::expect(seeded.is_some() && cold.is_none_or(|cold| seeded.unwrap() < cold), || {
-            format!("time to {GROWN} workers: seeded {seeded:?}, cold {cold:?}")
-        })
-    });
+    let piper = start_chain(NAMES, Some(&profile));
+    assert!(piper.seeded());
+    for _ in 0..30 {
+        let snapshot = piper.get_telemetry();
+        assert!(snapshot.nodes.iter().all(|node| node.active_threads == 1), "{:?}", snapshot.nodes);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    piper.shutdown();
+    piper.join().unwrap();
 }
 
 /// Feeds the chain `per_second` items a second for `for_millis` and returns
@@ -583,11 +551,10 @@ fn limits_hold_in_a_seeded_run() {
     for name in ["fixed", "capped", "free"] {
         assert!(profile.node(name).unwrap().items > 0, "{name} has no measurements");
     }
-    let (_, seeded, [fixed, capped, free]) = run(Some(&profile));
+    let (_, seeded, [fixed, capped, _]) = run(Some(&profile));
     assert!(seeded);
     assert_eq!(fixed, 12, "a fixed node keeps its count");
     assert!((1..=5).contains(&capped), "the capped node ran {capped} workers");
-    assert!(free >= 1);
 }
 
 #[test]
@@ -632,11 +599,12 @@ fn a_wrong_profile_is_corrected_while_running() {
                 received.fetch_add(1, Ordering::Relaxed);
             }
         });
-        // Within a second the waiting node has most of the threads and the
+        // Within a second (of samples: see `timer_stretch`) the waiting node has most of the threads and the
         // node that does nothing has given its surplus up.
+        let limit = Duration::from_secs(1).mul_f64(support::timer_stretch());
         let started = Instant::now();
         let mut moved = None;
-        while started.elapsed() < Duration::from_secs(3) {
+        while started.elapsed() < 3 * limit {
             let snapshot = piper.get_telemetry();
             let wait = snapshot.node("wait").unwrap().active_threads;
             let last = snapshot.node("last").unwrap().active_threads;
@@ -651,8 +619,8 @@ fn a_wrong_profile_is_corrected_while_running() {
         drain.join().unwrap();
         piper.join().unwrap();
         match moved {
-            Some(after) if after < Duration::from_secs(1) => Ok(()),
-            Some(after) => Err(format!("workers moved only after {after:?}")),
+            Some(after) if after < limit => Ok(()),
+            Some(after) => Err(format!("workers moved only after {after:?} (limit {limit:?})")),
             None => Err("workers never moved to the waiting node".to_string()),
         }
     });

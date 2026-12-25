@@ -126,9 +126,9 @@ fn a_run_says_how_far_it_batches_and_what_ended_it() {
     let finished = run.finish().unwrap();
     let mean = finished.batch_mean.unwrap();
     assert!(mean > 8.0 && mean <= 32.0, "{mean} inputs per message");
-    // The stages that take messages count messages; the others, items.
+    // Both are counted in inputs, whatever they came in.
     let (double, uneven) = (finished.profile.node("double").unwrap(), finished.profile.node("uneven").unwrap());
-    assert!(double.items <= 5_000 && uneven.items <= 5_000);
+    assert!((1..=5_000).contains(&double.items) && (1..=5_000).contains(&uneven.items));
 
     // Fixed with a function stage that cannot be batched before `uneven`
     // (it declares several outputs per input): one stage is batched.

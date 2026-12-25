@@ -1,26 +1,37 @@
 //! `PiperSender::try_send` and `send_timeout`: a source that must not stall.
 
+mod support;
+
 use piper::{
     Budget, NodeContext, PipelineGraphBuilder, Piper, PiperConfig, TrySendInputError, inline_node,
 };
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// What the holding node is told, and says.
+#[derive(Default)]
+struct Hold {
+    open: AtomicBool,
+    /// The items it has taken.
+    taken: AtomicU64,
+}
 
 /// A one-node pipeline whose node holds every item until `open` is set.
 fn held_pipeline<T: Send + Clone + 'static>(
     bound: impl FnOnce(&mut PipelineGraphBuilder<T, String>),
-    open: Arc<AtomicBool>,
+    hold: Arc<Hold>,
 ) -> Piper<T, T, String> {
     let mut builder = PipelineGraphBuilder::<T, String>::new();
     bound(&mut builder);
     let input = builder.input();
-    let hold = inline_node(
+    let node = inline_node(
         "hold",
         || -> Result<(), String> { Ok(()) },
         move |_: &mut (), item: T, ctx: &mut NodeContext<T, String>| {
-            while !open.load(Ordering::Acquire) && !ctx.is_aborting() {
+            hold.taken.fetch_add(1, Ordering::Release);
+            while !hold.open.load(Ordering::Acquire) && !ctx.is_aborting() {
                 thread::sleep(Duration::from_millis(1));
             }
             ctx.emit(item);
@@ -28,13 +39,14 @@ fn held_pipeline<T: Send + Clone + 'static>(
         },
     )
     .fixed_threads(1);
-    let output = builder.add_node(input, hold);
+    let output = builder.add_node(input, node);
     Piper::start(PiperConfig::default(), builder.finish(output)).unwrap()
 }
 
 /// Fills the input with `try_send` until it refuses; returns how many went in.
 fn fill<T: Clone + PartialEq + std::fmt::Debug + Send + 'static>(
     piper: &Piper<T, T, String>,
+    hold: &Hold,
     item: impl Fn(u64) -> T,
 ) -> u64 {
     let sender = piper.sender();
@@ -47,19 +59,21 @@ fn fill<T: Clone + PartialEq + std::fmt::Debug + Send + 'static>(
             }
             Err(other) => panic!("unexpected {other:?}"),
         }
-        // Let the worker take its first item, so the count is stable.
-        if i == 0 {
-            thread::sleep(Duration::from_millis(30));
+        // Once the worker has its first item the count is exact.
+        let since = Instant::now();
+        while i == 0 && hold.taken.load(Ordering::Acquire) == 0 {
+            assert!(since.elapsed() < Duration::from_secs(20), "the first item was never taken");
+            thread::sleep(Duration::from_millis(1));
         }
     }
     panic!("a bounded input never refused");
 }
 
-fn drain_and_join<T: Send + 'static>(piper: Piper<T, T, String>, open: &AtomicBool, sent: u64) {
-    open.store(true, Ordering::Release);
+fn drain_and_join<T: Send + 'static>(piper: Piper<T, T, String>, hold: &Hold, sent: u64) {
+    hold.open.store(true, Ordering::Release);
     let receiver = piper.receiver();
     for _ in 0..sent {
-        receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        receiver.recv_timeout(Duration::from_secs(20)).unwrap();
     }
     piper.shutdown();
     piper.join().unwrap();
@@ -67,15 +81,15 @@ fn drain_and_join<T: Send + 'static>(piper: Piper<T, T, String>, open: &AtomicBo
 
 #[test]
 fn bounded_input_refuses_when_full_and_gives_the_item_back() {
-    let open = Arc::new(AtomicBool::new(false));
+    let hold = Arc::new(Hold::default());
     let piper = held_pipeline::<u64>(
         |b| {
             let input = b.input();
             b.bounded_link(input, 4);
         },
-        Arc::clone(&open),
+        Arc::clone(&hold),
     );
-    let accepted = fill(&piper, |i| i);
+    let accepted = fill(&piper, &hold, |i| i);
     // 4 queued plus the one the worker holds.
     assert_eq!(accepted, 5);
 
@@ -87,20 +101,20 @@ fn bounded_input_refuses_when_full_and_gives_the_item_back() {
 
     // Room appears while send_timeout waits: it goes in.
     let opener = {
-        let open = Arc::clone(&open);
+        let hold = Arc::clone(&hold);
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(30));
-            open.store(true, Ordering::Release);
+            hold.open.store(true, Ordering::Release);
         })
     };
     sender
-        .send_timeout(100, Duration::from_secs(5))
+        .send_timeout(100, Duration::from_secs(20))
         .expect("room appears before the timeout");
     opener.join().unwrap();
 
     let receiver = piper.receiver();
     let mut got: Vec<u64> = (0..accepted + 1)
-        .map(|_| receiver.recv_timeout(Duration::from_secs(5)).unwrap())
+        .map(|_| receiver.recv_timeout(Duration::from_secs(20)).unwrap())
         .collect();
     got.sort();
     assert_eq!(got, vec![0, 1, 2, 3, 4, 100]);
@@ -116,24 +130,24 @@ fn bounded_input_refuses_when_full_and_gives_the_item_back() {
 
 #[test]
 fn byte_bounded_input_refuses_by_bytes() {
-    let open = Arc::new(AtomicBool::new(false));
+    let hold = Arc::new(Hold::default());
     let piper = held_pipeline::<Vec<u8>>(
         |b| {
             let input = b.input();
             b.weigh_link(input.clone(), |v: &Vec<u8>| v.len() as u64);
             b.byte_bounded_link(input, 10_000);
         },
-        Arc::clone(&open),
+        Arc::clone(&hold),
     );
     // 4 KB items: two fit in 10 KB while the worker holds a third.
-    let accepted = fill(&piper, |i| vec![i as u8; 4_000]);
+    let accepted = fill(&piper, &hold, |i| vec![i as u8; 4_000]);
     assert_eq!(accepted, 3);
-    drain_and_join(piper, &open, accepted);
+    drain_and_join(piper, &hold, accepted);
 }
 
 #[test]
 fn budget_charged_input_refuses_when_the_budget_is_full() {
-    let open = Arc::new(AtomicBool::new(false));
+    let hold = Arc::new(Hold::default());
     let budget = Budget::new("input", 10_000);
     let piper = held_pipeline::<Vec<u8>>(
         |b| {
@@ -142,20 +156,20 @@ fn budget_charged_input_refuses_when_the_budget_is_full() {
             b.charge_link(input, &budget);
             b.track_budget(&budget);
         },
-        Arc::clone(&open),
+        Arc::clone(&hold),
     );
     // The charge is held until the node has processed the item, so the
     // held item counts too: two 4 KB items fit in 10 KB.
-    let accepted = fill(&piper, |i| vec![i as u8; 4_000]);
+    let accepted = fill(&piper, &hold, |i| vec![i as u8; 4_000]);
     assert_eq!(accepted, 2);
     assert!(budget.charged() <= 10_000);
-    drain_and_join(piper, &open, accepted);
+    drain_and_join(piper, &hold, accepted);
     assert_eq!(budget.charged(), 0, "a refused send holds no charge");
 }
 
 #[test]
 fn unbounded_input_never_refuses() {
-    let open = Arc::new(AtomicBool::new(true));
+    let open = Arc::new(Hold { open: AtomicBool::new(true), ..Hold::default() });
     let piper = held_pipeline::<u64>(|_| {}, open);
     let sender = piper.sender();
     for i in 0..10_000 {
@@ -216,17 +230,21 @@ fn a_fixed_rate_source_keeps_its_schedule() {
         (source_time, dropped, collector.join().unwrap())
     }
 
+    let _alone = support::alone();
     let (blocking_time, _, blocking_out) = run(false);
-    let (try_time, dropped, try_out) = run(true);
-    println!(
-        "send: source took {blocking_time:?}, {blocking_out} out; \
-         try_send: source took {try_time:?}, {dropped} dropped, {try_out} out"
-    );
-    // The stage handles 400 per second against 1,000 arriving: blocking
-    // makes the source take ~1 s, try_send keeps it near 0.4 s.
-    assert!(blocking_time > Duration::from_millis(800));
-    assert!(try_time < Duration::from_millis(600));
+    // Certain on any machine: the stage sleeps 2.5 ms for each, and the
+    // source waits for all but the last few.
+    assert!(blocking_time > Duration::from_millis(900), "{blocking_time:?}");
     assert_eq!(blocking_out, READINGS);
-    assert_eq!(try_out + dropped, READINGS);
-    assert!(dropped > READINGS / 4);
+    support::load_sensitive("a source that does not wait keeps its schedule", || {
+        let (try_time, dropped, try_out) = run(true);
+        println!(
+            "send: source took {blocking_time:?}, {blocking_out} out; \
+             try_send: source took {try_time:?}, {dropped} dropped, {try_out} out"
+        );
+        assert_eq!(try_out + dropped, READINGS);
+        assert!(dropped > READINGS / 4, "only {dropped} dropped");
+        // Its schedule is 0.4 s.
+        support::expect(try_time < Duration::from_millis(600), || format!("the source took {try_time:?}"))
+    });
 }

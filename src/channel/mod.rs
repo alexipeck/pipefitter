@@ -1104,4 +1104,31 @@ mod tests {
         assert_eq!(rx.recv().unwrap(), 3);
         assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
     }
+
+    #[test]
+    fn a_send_waiting_for_room_ends_when_the_receiver_goes() {
+        let poll = Duration::from_millis(1);
+        for clones in [0, 2] {
+            let (tx, rx) = bounded::<u32>(1);
+            let others: Vec<_> = (0..clones).map(|_| rx.clone()).collect();
+            tx.send_cancellable(1, &AtomicBool::new(false), poll).unwrap();
+            let sender = {
+                let tx = tx.clone();
+                thread::spawn(move || tx.send_cancellable(2, &AtomicBool::new(false), poll))
+            };
+            thread::sleep(Duration::from_millis(20));
+            drop(rx);
+            if clones > 0 {
+                thread::sleep(Duration::from_millis(20));
+                assert!(!sender.is_finished(), "ended while a receiver was left");
+            }
+            drop(others);
+            let since = std::time::Instant::now();
+            while !sender.is_finished() {
+                assert!(since.elapsed() < Duration::from_secs(20), "the send still waits");
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(sender.join().unwrap(), Err(SendError));
+        }
+    }
 }

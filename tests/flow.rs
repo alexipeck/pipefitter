@@ -195,8 +195,8 @@ fn the_slow_node_grows_and_the_fast_ones_stay_small() {
         let few = (cores() / 2 + 1) as f64;
         support::expect(seen.mean(0) <= few, || format!("node before: {}", seen.describe()))?;
         support::expect(seen.mean(2) <= few, || format!("node after: {}", seen.describe()))?;
-        if cores() >= 4 {
-            support::expect(seen.peak[1] >= 2, || format!("slow node: {}", seen.describe()))?;
+        support::expect(seen.peak[1] >= 2.min(cores()), || format!("slow node: {}", seen.describe()))?;
+        if cores() >= 2 {
             support::expect(seen.mean(1) > seen.mean(0).max(seen.mean(2)), || {
                 format!("the slow node did not have the most workers: {}", seen.describe())
             })?;
@@ -306,6 +306,8 @@ fn filters_and_fan_out_deliver_every_output() {
     assert_eq!(sum, (0..total).filter(|v| v % 2 == 0).sum::<u64>());
 }
 
+/// Counts what it sees, and waits a little for each, so that it is worth
+/// several workers on any machine.
 struct Count;
 
 impl Node for Count {
@@ -324,7 +326,7 @@ impl Node for Count {
         item: Self::Input,
         ctx: &mut NodeContext<Self::Output, Self::Error>,
     ) -> Result<(), Self::Error> {
-        compute(200);
+        thread::sleep(Duration::from_micros(200));
         *state += 1;
         ctx.emit(item);
         Ok(())
@@ -371,15 +373,13 @@ fn state_is_merged_when_a_node_shrinks() {
     }
     piper.shutdown();
     assert_eq!(piper.join_merged().unwrap(), items);
-    if cores() >= 4 {
-        assert!(peak >= 2, "node peaked at {peak}");
-        assert!(merges.load(Ordering::Relaxed) >= 1);
-    }
+    assert!(peak >= 2, "node peaked at {peak}");
+    assert!(merges.load(Ordering::Relaxed) >= 1, "no worker's count was merged");
 }
 
 #[test]
 fn two_nodes_sharing_a_link_and_a_join_deliver_everything() {
-    support::load_sensitive("a node with no work stays small", || {
+    support::load_sensitive("the node before the fork stays small", || {
         let mut builder = PipelineGraphBuilder::<u64, String>::new();
         let input = builder.input();
         let fork = builder.add_node(input, computing("prepare", 0));
@@ -453,18 +453,28 @@ fn merge_node_mid_pipeline(flow_scaling: bool) -> Piper<u64, u64, String> {
 fn shutdown_while_shrinking(flow_scaling: bool) {
     for round in 0..20u64 {
         let piper = merge_node_mid_pipeline(flow_scaling);
+        let workers = || piper.get_telemetry().nodes[0].active_threads;
         let sender = piper.sender();
         let receiver = piper.receiver();
         let items = 1_500;
         for item in 0..items {
             sender.send(item).unwrap();
         }
+        let mut peak = 0;
         for _ in 0..items {
             receiver.recv_timeout(Duration::from_secs(30)).unwrap();
+            peak = peak.max(workers());
         }
-        // Idle now: the node starts handing workers back after its hold. Shut
-        // down at a different point of that on every round.
-        thread::sleep(Duration::from_millis(480 + round * 6));
+        assert!(peak >= 2, "round {round}: the node never grew");
+        // Idle now: the node hands workers back after its hold. Shut down as
+        // soon as the first is seen to have gone, and on every other round a
+        // little into it.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while workers() >= peak {
+            assert!(Instant::now() < deadline, "round {round}: the node kept its {peak} workers");
+            thread::sleep(Duration::from_micros(200));
+        }
+        thread::sleep(Duration::from_millis(round % 2 * round));
         piper.shutdown();
         piper.join().unwrap_or_else(|error| panic!("round {round}: {error}"));
     }
@@ -486,7 +496,7 @@ fn an_external_node_in_the_middle_keeps_the_flow_going() {
     let input = builder.input();
     let prepared = builder.add_node(input, computing("before", 100));
     let (bridged, token) = builder.add_external_node::<u64, u64>(prepared, "bridge");
-    let output = builder.add_node(bridged, computing("after", 200));
+    let output = builder.add_node(bridged, sleeping("after", 400));
     builder.flow_scaling();
     let mut piper = Piper::start(config(None), builder.finish(output)).unwrap();
     let external = piper.take_external_node(token);
@@ -502,10 +512,8 @@ fn an_external_node_in_the_middle_keeps_the_flow_going() {
     let (sum, seen) = run(piper, items, items);
     assert_eq!(sum, items * (items - 1) / 2);
     bridge.join().unwrap();
-    if cores() >= 4 {
-        // Node 2 is the managed node after the bridge; it is the slower one.
-        assert!(seen.peak[2] >= 2, "node after the bridge peaked at {}", seen.peak[2]);
-    }
+    // Node 2 is the managed node after the bridge; it is the slower one.
+    assert!(seen.peak[2] >= 2, "node after the bridge peaked at {}", seen.peak[2]);
 }
 
 #[test]

@@ -2046,12 +2046,15 @@ mod tests {
         // queue. While supply bounds the batches the windows do not count;
         // once the target does, they do.
         let config = TuneConfig { window: Duration::ZERO, window_completions: 8, dwell: 1, ..TuneConfig::default() };
-        let probes_with = |full_of_eight: usize| {
+        let probes_with = |full_of_eight: usize, windows: usize| {
             let counters = Counters::default();
             let lock = tune::Lock::default();
             let mut tuning = Tuning::new(0, 256, &config, 0);
             let mut busy = 0;
-            for _ in 0..20 {
+            for _ in 0..windows {
+                if tuning.sizer.as_ref().unwrap().stats().probes > 0 {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(1));
                 // Never less than the window's length.
                 busy += 3_600_000_000;
@@ -2064,9 +2067,11 @@ mod tests {
             }
             tuning.sizer.as_ref().unwrap().stats().probes
         };
-        assert_eq!(probes_with(0), 0);
-        assert_eq!(probes_with(5), 0, "five of eight full");
-        assert!(probes_with(6) >= 1, "six of eight full");
+        assert_eq!(probes_with(0, 40), 0);
+        assert_eq!(probes_with(5, 40), 0, "five of eight full");
+        // On a crowded machine the windows are of uneven length, which reads
+        // as noise, and it takes more of them.
+        assert!(probes_with(6, 5_000) >= 1, "six of eight full");
     }
 
     #[test]

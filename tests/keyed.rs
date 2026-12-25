@@ -279,7 +279,6 @@ struct ScalingRun {
     low_workers_after_peak: usize,
     keys_moved: u64,
     rebalances: u64,
-    handoff_wait: Duration,
 }
 
 fn run_reduce(scaling: bool) -> ScalingRun {
@@ -313,7 +312,7 @@ fn run_reduce(scaling: bool) -> ScalingRun {
             // keys are open throughout, so their state has to move.
             let third = items.len() / 3;
             for (index, item) in items.into_iter().enumerate() {
-                if index > 0 && index % third == 0 {
+                if scaling && index > 0 && index % third == 0 {
                     thread::sleep(Duration::from_millis(1_500));
                 }
                 sender.send(item).unwrap();
@@ -343,7 +342,6 @@ fn run_reduce(scaling: bool) -> ScalingRun {
     feeder.join().unwrap();
     let snapshot = piper.get_telemetry();
     let keys = snapshot.nodes[0].keys.clone().unwrap();
-    let handoff_wait = snapshot.nodes[0].time.waiting_for_key_handoff;
     piper.shutdown();
     piper.join().unwrap();
     results.sort();
@@ -353,7 +351,6 @@ fn run_reduce(scaling: bool) -> ScalingRun {
         low_workers_after_peak: low_after_peak,
         keys_moved: keys.keys_moved,
         rebalances: keys.rebalances,
-        handoff_wait,
     }
 }
 
@@ -376,7 +373,6 @@ fn results_under_scaling_match_a_fixed_worker_count() {
         );
         assert!(scaled.keys_moved > 0);
         assert!(scaled.rebalances >= 3, "rebalances {}", scaled.rebalances);
-        let _ = scaled.handoff_wait;
     }
 }
 

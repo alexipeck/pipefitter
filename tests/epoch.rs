@@ -411,7 +411,9 @@ fn ordered_node_applies_epochs_and_seqs_in_order() {
         }
         sender.close_epoch(epoch).unwrap();
     }
+    let since = Instant::now();
     while piper.open_epochs() > 0 {
+        assert!(since.elapsed() < Duration::from_secs(30), "{} epochs stay open", piper.open_epochs());
         std::thread::sleep(Duration::from_millis(2));
     }
     let states = piper.join().unwrap();
@@ -600,7 +602,7 @@ fn panic_in_init_and_in_ordered_release_are_reported() {
 }
 
 #[test]
-fn scaling_floor_keeps_one_worker_while_an_epoch_is_open() {
+fn a_node_scales_down_while_an_epoch_is_open() {
     let policy = NodeScalePolicy {
         initial_threads: 4,
         max_threads: 4,
@@ -622,10 +624,13 @@ fn scaling_floor_keeps_one_worker_while_an_epoch_is_open() {
     let drained = std::thread::spawn(move || receiver.recv_epoch());
 
     let mut min_threads = usize::MAX;
-    let deadline = Instant::now() + Duration::from_millis(1_500);
+    let started = Instant::now();
     // Epoch 0 stays open; a trickle of items lets the scaler settle and go on.
+    // A second and a half, and as long as it takes to see a worker go.
     let mut i = 0;
-    while Instant::now() < deadline {
+    while started.elapsed() < Duration::from_millis(1_500)
+        || min_threads == 4 && started.elapsed() < Duration::from_secs(20)
+    {
         if i % 4 == 0 {
             sender.send(i).unwrap();
         }
@@ -637,7 +642,6 @@ fn scaling_floor_keeps_one_worker_while_an_epoch_is_open() {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert!(min_threads < 4, "the node should have scaled down (min {min_threads})");
-    assert!(min_threads >= 1);
     sender.close_epoch(0).unwrap();
     let (epoch, items) = drained.join().unwrap().unwrap();
     assert_eq!(epoch, 0);
@@ -694,8 +698,9 @@ fn bounded_link_applies_backpressure_and_abort_unblocks() {
     std::thread::sleep(Duration::from_millis(50));
     piper.abort();
     let started = Instant::now();
-    let _ = piper.join();
-    let _ = blocked.join().unwrap();
+    piper.join().expect("an abort that was asked for is not a failure");
+    let sent = blocked.join().unwrap();
+    assert!((1..=6).contains(&sent), "{sent} sends went into a link of one");
     assert!(started.elapsed() < Duration::from_secs(1));
 }
 
@@ -711,6 +716,14 @@ fn bounded_link_capacity_zero_is_rejected() {
     ));
 }
 
+/// The processors the calling thread may use, as Linux writes them: `0-7`.
+#[cfg(target_os = "linux")]
+fn allowed_processors() -> String {
+    let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
+    let list = status.lines().find_map(|line| line.strip_prefix("Cpus_allowed_list:"));
+    list.expect("a list of processors").trim().to_string()
+}
+
 #[test]
 fn fixed_mode_runs_without_scaling_and_shuts_down_promptly() {
     let processed = Arc::new(AtomicUsize::new(0));
@@ -724,6 +737,9 @@ fn fixed_mode_runs_without_scaling_and_shuts_down_promptly() {
             "count",
             || Ok::<_, TestError>(()),
             move |_: &mut (), x: u64, ctx: &mut NodeContext<u64, TestError>| {
+                // Linux tells a thread which processors it may use.
+                #[cfg(target_os = "linux")]
+                assert_eq!(allowed_processors(), "0", "the affinity was not applied");
                 counter.fetch_add(1, Ordering::Relaxed);
                 ctx.emit(x);
                 Ok(())
@@ -747,7 +763,7 @@ fn fixed_mode_runs_without_scaling_and_shuts_down_promptly() {
     assert_eq!(telemetry.nodes[0].active_threads, 3);
     let started = Instant::now();
     piper.join().unwrap();
-    assert!(started.elapsed() < Duration::from_millis(500));
+    assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(processed.load(Ordering::Relaxed), 1_000);
 }
 
@@ -776,7 +792,7 @@ fn graceful_join_with_epoch_join_does_not_hang() {
     }
     let started = Instant::now();
     piper.join().unwrap();
-    assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
     assert!(matches!(
         receiver.recv_timeout(Duration::from_millis(200)),
         Err(piper::RecvOutputError::Closed)

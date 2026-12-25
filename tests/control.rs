@@ -11,6 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// How long a wait may take before it counts as never: long, so that a
+/// crowded machine does not fail a test that says nothing of speed.
+const LIMIT: Duration = Duration::from_secs(10);
+
 fn spin(micros: u64) {
     let until = Instant::now() + Duration::from_micros(micros);
     while Instant::now() < until {
@@ -97,7 +101,7 @@ fn a_pin_holds_against_the_scaler_and_clears() {
         control.set_worker_limits("work", 2, 2).unwrap();
         let drain = keep_busy(&piper, 1.5);
         assert!(
-            eventually(Duration::from_millis(500), || workers(&piper, "work") == 2),
+            eventually(LIMIT, || workers(&piper, "work") == 2),
             "flow={flow}: reached {}",
             workers(&piper, "work")
         );
@@ -108,7 +112,7 @@ fn a_pin_holds_against_the_scaler_and_clears() {
         }
         control.clear_worker_limits("work").unwrap();
         assert!(
-            eventually(Duration::from_secs(1), || workers(&piper, "work") > 2),
+            eventually(LIMIT, || workers(&piper, "work") > 2),
             "flow={flow}: the scaler took over again"
         );
         piper.shutdown();
@@ -120,14 +124,19 @@ fn a_pin_holds_against_the_scaler_and_clears() {
 /// A minimum adds workers to an idle node, which no scaler would do.
 #[test]
 fn a_minimum_holds_workers_on_an_idle_node() {
-    let piper = busy_pipeline(true);
-    let control = piper.control();
-    control.set_worker_limits("work", 4, 6).unwrap();
-    assert!(eventually(Duration::from_millis(500), || workers(&piper, "work") == 4));
-    thread::sleep(Duration::from_millis(300));
-    assert_eq!(workers(&piper, "work"), 4, "idle, but held at its minimum");
-    piper.shutdown();
-    piper.join().unwrap();
+    for flow in [true, false] {
+        let piper = busy_pipeline(flow);
+        let control = piper.control();
+        control.set_worker_limits("work", 4, 6).unwrap();
+        assert!(eventually(LIMIT, || workers(&piper, "work") == 4), "flow={flow}");
+        // Longer than an anchor waits before it gives a worker back.
+        for _ in 0..300 {
+            thread::sleep(Duration::from_millis(5));
+            assert_eq!(workers(&piper, "work"), 4, "flow={flow}: idle, but held at its minimum");
+        }
+        piper.shutdown();
+        piper.join().unwrap();
+    }
 }
 
 /// Lowering the global cap takes workers away across the pipeline;
@@ -162,10 +171,10 @@ fn the_global_cap_can_be_lowered_and_raised() {
     let many = 6.min(cores + 1);
     let drain = keep_busy(&piper, 2.0);
     let total = |piper: &Piper<u64, u64, String>| piper.get_telemetry().total_active_workers;
-    assert!(eventually(Duration::from_secs(1), || total(&piper) >= many), "grew to {}", total(&piper));
+    assert!(eventually(LIMIT, || total(&piper) >= many), "grew to {}", total(&piper));
 
     control.set_global_worker_cap(3).unwrap();
-    assert!(eventually(Duration::from_secs(1), || total(&piper) <= 3), "still {}", total(&piper));
+    assert!(eventually(LIMIT, || total(&piper) <= 3), "still {}", total(&piper));
     assert_eq!(piper.get_telemetry().global_worker_cap, 3);
     for _ in 0..20 {
         thread::sleep(Duration::from_millis(10));
@@ -173,10 +182,10 @@ fn the_global_cap_can_be_lowered_and_raised() {
     }
     // Below the node count, each node keeps one worker.
     control.set_global_worker_cap(1).unwrap();
-    assert!(eventually(Duration::from_secs(1), || total(&piper) == 2));
+    assert!(eventually(LIMIT, || total(&piper) == 2));
 
     control.set_global_worker_cap(64).unwrap();
-    assert!(eventually(Duration::from_secs(1), || total(&piper) >= many), "back to {}", total(&piper));
+    assert!(eventually(LIMIT, || total(&piper) >= many), "back to {}", total(&piper));
     piper.shutdown();
     piper.join().unwrap();
     drain.join().unwrap();
@@ -244,7 +253,7 @@ fn a_minimum_does_not_hold_a_shut_down_pipeline_open() {
         for count in 2..=4 {
             control.set_worker_limits("work", count, count).unwrap();
             assert!(
-                eventually(Duration::from_secs(2), || workers(&piper, "work") == count),
+                eventually(LIMIT, || workers(&piper, "work") == count),
                 "flow={flow}: reached {}",
                 workers(&piper, "work")
             );
@@ -256,8 +265,8 @@ fn a_minimum_does_not_hold_a_shut_down_pipeline_open() {
             let _ = done.send(piper.join());
         });
         let result = joined
-            .recv_timeout(Duration::from_secs(3))
-            .unwrap_or_else(|_| panic!("flow={flow}: join had not returned 3 s after shutdown"));
+            .recv_timeout(LIMIT)
+            .unwrap_or_else(|_| panic!("flow={flow}: join had not returned 10 s after shutdown"));
         result.unwrap();
     }
 }
@@ -417,8 +426,6 @@ fn a_node_that_orders_a_keyed_node_keeps_one_worker() {
     piper.join().unwrap();
 }
 
-/// Long enough for a slow machine; only a failure takes this long.
-const LIMIT: Duration = Duration::from_secs(10);
 
 /// A worker asked to leave does so between two items. While it is still in a
 /// long one, the other nodes are scaled as ever.

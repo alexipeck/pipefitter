@@ -37,8 +37,17 @@ pub fn attempts() -> usize {
         .unwrap_or(3)
 }
 
+/// Writes to the real standard error, past the test runner, which shows
+/// nothing of a test that passes in the end. A test that needs its second
+/// attempt every time should be seen.
+fn say(message: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{message}");
+}
+
 /// Runs `attempt` until it returns `Ok`, at most [`attempts`] times. Each
-/// failed attempt is printed; if all fail, panics with every message.
+/// failed attempt is printed, also where the test passes in the end; if all
+/// fail, panics with every message.
 pub fn load_sensitive(what: &str, mut attempt: impl FnMut() -> Result<(), String>) {
     let tries = attempts();
     let mut failures = Vec::new();
@@ -46,12 +55,12 @@ pub fn load_sensitive(what: &str, mut attempt: impl FnMut() -> Result<(), String
         match attempt() {
             Ok(()) => {
                 if n > 1 {
-                    eprintln!("{what}: passed on attempt {n} of {tries}");
+                    say(&format!("{what}: passed on attempt {n} of {tries}"));
                 }
                 return;
             }
             Err(message) => {
-                eprintln!("{what}: attempt {n} of {tries} failed: {message}");
+                say(&format!("{what}: attempt {n} of {tries} failed: {message}"));
                 failures.push(message);
             }
         }

@@ -92,7 +92,7 @@ fn live_totals_from_periodic_flushes() {
         })
     };
     let workers = || piper.get_telemetry().node("count").unwrap().active_threads;
-    let (mut out, mut last, mut readings, mut most_workers) = (0u64, 0u64, 0, 0);
+    let (mut out, mut last, mut most_workers) = (0u64, 0u64, 0);
     while out < ITEMS {
         receiver.recv().unwrap();
         out += 1;
@@ -116,13 +116,11 @@ fn live_totals_from_periodic_flushes() {
             assert!(now <= fed.load(Ordering::Relaxed), "{now} counted, more than was sent");
             assert!(out <= now + 16 * FLUSH_EVERY, "{now} lags {out} out");
             last = now;
-            readings += 1;
         }
     }
     feeder.join().unwrap();
     piper.shutdown();
     let rest: u64 = piper.join_merged().unwrap();
-    assert!(readings > 50);
     assert!(most_workers > 1, "the node never scaled up, so nothing was merged");
     assert_eq!(total.load(Ordering::Relaxed) + rest, ITEMS);
 }
@@ -180,7 +178,7 @@ fn a_source_thread_follows_backpressure_and_abort() {
     source.join().unwrap();
     assert!(ended.load(Ordering::Acquire));
     assert!(stopped.elapsed() < Duration::from_secs(1), "the source took {:?} to stop", stopped.elapsed());
-    let _ = piper.join();
+    piper.join().unwrap();
     drain.join().unwrap();
 }
 

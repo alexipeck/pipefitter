@@ -182,8 +182,11 @@ mod tests {
     fn spinning_uses_processor_time_and_sleeping_does_not() {
         let start = thread_nanos().expect("thread clock");
         let mut acc = 1u64;
-        let spin_until = std::time::Instant::now() + std::time::Duration::from_millis(30);
-        while std::time::Instant::now() < spin_until {
+        // Until the clock has moved, however long a crowded machine takes to
+        // give this thread that much of a processor.
+        let since = std::time::Instant::now();
+        while thread_nanos().expect("thread clock") - start < 10_000_000 {
+            assert!(since.elapsed().as_secs() < 30, "the clock stands still while the thread computes");
             acc = std::hint::black_box(acc.wrapping_mul(0x9e37_79b1_85eb_ca87) ^ 7);
         }
         let after_spin = thread_nanos().expect("thread clock");
@@ -191,7 +194,6 @@ mod tests {
         let after_sleep = thread_nanos().expect("thread clock");
         let spun = after_spin - start;
         let slept = after_sleep - after_spin;
-        assert!(spun > 5_000_000, "spinning used only {spun} ns");
         assert!(slept < spun, "sleeping used {slept} ns, spinning {spun} ns");
     }
 }

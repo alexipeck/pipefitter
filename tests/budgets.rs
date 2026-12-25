@@ -1,6 +1,8 @@
 //! Budgets on a running pipeline: weighted and byte-bounded links, charged
 //! links, pools, the start-up check, the deadlock report, abort, telemetry.
 
+mod support;
+
 use piper::{
     Budget, Charge, IntoNodeSpec, NodeContext, NodeSpec, PipelineGraphBuilder, Piper, PiperConfig,
     PiperError, Pool, PoolLease, PoolLimits, TelemetryLogConfig, forward_input_charge, inline_node,
@@ -497,46 +499,49 @@ fn long_item_holding_a_budget_is_not_a_deadlock() {
 /// within 200 ms.
 #[test]
 fn abort_with_a_hundred_workers_blocked_returns_quickly() {
-    let mut builder = PipelineGraphBuilder::<u64, String>::new();
-    let budget = builder.budget("buffers", 100);
-    let held = budget.reserve(100).unwrap();
-    let input = builder.input();
-    let work = {
-        let budget = budget.clone();
-        inline_node(
-            "work",
-            || -> Result<(), String> { Ok(()) },
-            move |_state: &mut (), item: u64, ctx: &mut NodeContext<u64, String>| {
-                // Fails when the pipeline aborts; that is not this node's error.
-                if budget.reserve(50).is_ok() {
-                    ctx.emit(item);
-                }
-                Ok(())
+    let _alone = support::alone();
+    support::load_sensitive("abort with a hundred workers blocked", || {
+        let mut builder = PipelineGraphBuilder::<u64, String>::new();
+        let budget = builder.budget("buffers", 100);
+        let held = budget.reserve(100).unwrap();
+        let input = builder.input();
+        let work = {
+            let budget = budget.clone();
+            inline_node(
+                "work",
+                || -> Result<(), String> { Ok(()) },
+                move |_state: &mut (), item: u64, ctx: &mut NodeContext<u64, String>| {
+                    // Fails when the pipeline aborts; that is not this node's error.
+                    if budget.reserve(50).is_ok() {
+                        ctx.emit(item);
+                    }
+                    Ok(())
+                },
+            )
+            .into_node_spec()
+            .fixed_threads(100)
+        };
+        let output = builder.add_node(input, work);
+        let piper = Piper::start(
+            PiperConfig {
+                global_worker_cap: Some(128),
+                ..config()
             },
+            builder.finish(output),
         )
-        .into_node_spec()
-        .fixed_threads(100)
-    };
-    let output = builder.add_node(input, work);
-    let piper = Piper::start(
-        PiperConfig {
-            global_worker_cap: Some(128),
-            ..config()
-        },
-        builder.finish(output),
-    )
-    .unwrap();
-    for item in 0..100 {
-        piper.sender().send(item).unwrap();
-    }
-    wait_until("all hundred workers to block", || budget.snapshot().waiters == 100);
-    let started = Instant::now();
-    piper.abort();
-    let _ = piper.join();
-    let elapsed = started.elapsed();
-    assert!(elapsed < Duration::from_millis(200), "abort took {elapsed:?}");
-    drop(held);
-    assert_eq!(budget.charged(), 0);
+        .unwrap();
+        for item in 0..100 {
+            piper.sender().send(item).unwrap();
+        }
+        wait_until("all hundred workers to block", || budget.snapshot().waiters == 100);
+        let started = Instant::now();
+        piper.abort();
+        piper.join().expect("an abort that was asked for is not a failure");
+        let elapsed = started.elapsed();
+        drop(held);
+        assert_eq!(budget.charged(), 0);
+        support::expect(elapsed < Duration::from_millis(200), || format!("abort took {elapsed:?}"))
+    });
 }
 
 /// MEM-6: a node that is held up on a budget is reported as memory-bound and
@@ -635,6 +640,7 @@ fn csv_log_has_the_budget_columns() {
     for _ in 0..40 {
         total.fetch_add(piper.receiver().recv().unwrap(), Ordering::Relaxed);
     }
+    assert_eq!(total.load(Ordering::Relaxed), (0..40).sum::<u64>());
     piper.shutdown();
     piper.join().unwrap();
     let log = std::fs::read_to_string(&path).unwrap();
@@ -690,7 +696,7 @@ fn budget_is_usable_after_an_aborted_pipeline() {
         if round == 0 {
             piper.receiver().recv().unwrap();
             piper.abort();
-            let _ = piper.join();
+            piper.join().unwrap();
         } else {
             // Every emit here waits for the budget; none may be cancelled.
             for _ in 0..20 {

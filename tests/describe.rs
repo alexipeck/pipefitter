@@ -334,11 +334,18 @@ fn a_training_run_writes_the_profile_the_next_run_starts_from() {
 
     // A file that is not a profile means a cold start, and is replaced.
     std::fs::write(&path, "not a profile").unwrap();
-    let (feed, outputs, run) = waiting_chain(&path).start().unwrap();
+    let (mut feed, outputs, run) = waiting_chain(&path).start().unwrap();
     assert!(!run.seeded());
-    drop(feed);
-    drop(outputs);
-    run.finish().unwrap();
+    let feeder = std::thread::spawn(move || {
+        for x in 0..2_000u64 {
+            feed.send(x).unwrap();
+        }
+    });
+    assert_eq!(outputs.count(), 2_000);
+    feeder.join().unwrap();
+    let finished = run.finish().unwrap();
+    assert_eq!(finished.profile_saved, Some(Ok(())));
+    assert_eq!(Profile::load(&path).unwrap(), finished.profile);
     std::fs::remove_file(&path).unwrap();
 }
 

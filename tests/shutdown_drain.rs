@@ -93,7 +93,7 @@ fn abort_still_stops_without_draining() {
     }
     let started = Instant::now();
     piper.abort();
-    let _ = piper.join();
+    piper.join().expect("an abort that was asked for is not a failure");
     assert!(started.elapsed() < Duration::from_secs(2), "abort took {:?}", started.elapsed());
 }
 
@@ -188,7 +188,9 @@ fn growth_continues_after_an_upstream_stage_has_finished() {
         builder.flow_scaling();
         let input = builder.input();
         let cheap = builder.add_node(input, spin_node("cheap", 1, None).scalable_threads(1, 2));
-        let expensive = spin_node("expensive", 400, Some((Arc::clone(&running), Arc::clone(&most))));
+        // Waiting work: what it asks for does not depend on the processors,
+        // so every machine has to get to the same count.
+        let expensive = work_node("expensive", 1_000, std::thread::sleep, Some((Arc::clone(&running), Arc::clone(&most))));
         let output = builder.add_node(cheap, expensive.scalable_threads(1, 8));
         let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
         let sender = piper.sender();
@@ -204,12 +206,10 @@ fn growth_continues_after_an_upstream_stage_has_finished() {
         }
         piper.join().unwrap();
         assert_eq!(outputs, 4_000);
-        // A CPU-bound node gets about one worker per core under flow
-        // scaling; without the fix it stopped at 4 of 8 on a 10-core machine.
-        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-        let expected = (cores - 1).clamp(2, 7);
+        // Four thousand waits of a millisecond are queued, so all eight are
+        // wanted. Without the fix it stopped at 4 of 8.
         assert!(
-            most.load(Ordering::SeqCst) >= expected,
+            most.load(Ordering::SeqCst) == 8,
             "the expensive stage stopped growing at {} workers once `cheap` had finished",
             most.load(Ordering::SeqCst)
         );

@@ -545,12 +545,65 @@ fn a_plain_receiver_does_not_hold_epochs_back() {
     assert!(most_open >= 2, "only {most_open} epoch open at once");
 }
 
-/// `epoch_window(n)` allows exactly `n` open epochs, not `n` rounded up.
+/// `epoch_window(n)` allows exactly `n` open epochs, not `n` rounded up, and
+/// not fewer.
 #[test]
 fn the_window_is_exact() {
-    for window in [1usize, 3, 5] {
-        let run = run_blocks(4, 20, Some(window), 1 << 30, false);
-        eprintln!("window {window}: most open {}", run.most_open);
-        assert!(run.most_open <= window, "window {window}: {} open", run.most_open);
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    for window in [1usize, 2, 3, 5] {
+        let open = Arc::new(AtomicBool::new(false));
+        let mut builder = PipelineGraphBuilder::<u64, String>::new();
+        builder.enable_epochs();
+        builder.epoch_window(window);
+        let input = builder.input();
+        let gate = Arc::clone(&open);
+        let output = builder.add_node(
+            input,
+            inline_node(
+                "gate",
+                || -> Result<(), String> { Ok(()) },
+                move |_: &mut (), x: u64, ctx: &mut NodeContext<u64, String>| {
+                    while !gate.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    ctx.emit(x);
+                    Ok(())
+                },
+            )
+            .fixed_threads(1),
+        );
+        let piper = Piper::start(PiperConfig::default(), builder.finish(output)).unwrap();
+        let mut sender = piper.epoch_sender().unwrap();
+        // Epochs of one item. No epoch can end before the gate opens, so the
+        // source gets as many in as the window lets it.
+        let let_in = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&let_in);
+        let feeder = thread::spawn(move || {
+            for epoch in 0..20u64 {
+                sender.send(epoch).unwrap();
+                count.fetch_add(1, Ordering::AcqRel);
+                sender.close_epoch(epoch).unwrap();
+            }
+        });
+        let since = Instant::now();
+        while let_in.load(Ordering::Acquire) < window as u64 {
+            assert!(since.elapsed() < Duration::from_secs(20), "window {window}: only {let_in:?} epochs let in");
+            thread::sleep(Duration::from_millis(1));
+        }
+        for _ in 0..50 {
+            thread::sleep(Duration::from_millis(1));
+            assert_eq!(let_in.load(Ordering::Acquire), window as u64, "window {window}");
+            assert_eq!(piper.open_epochs(), window, "window {window}");
+        }
+        open.store(true, Ordering::Release);
+        let mut receiver = piper.epoch_receiver();
+        for epoch in 0..20u64 {
+            assert_eq!(receiver.recv_epoch().unwrap(), (epoch, vec![epoch]));
+            assert!(piper.open_epochs() <= window);
+        }
+        feeder.join().unwrap();
+        piper.shutdown();
+        piper.join().unwrap();
     }
 }

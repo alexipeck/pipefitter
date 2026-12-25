@@ -1,3 +1,5 @@
+mod support;
+
 use piper::{
     BufferLease, IntoNodeSpec, NodeThreadPolicyKind, PipelineGraph, PipelineGraphBuilder, Piper,
     PiperConfig, NodeScalePolicy, PiperError, SingleThreadWeightedBranchConfig, Node, NodeContext,
@@ -187,6 +189,30 @@ impl Node for SlowCountingFinal {
     }
 }
 
+/// The same, with the thread the state was made on kept beside the count.
+struct OwnedCount(SlowCountingFinal);
+
+impl Node for OwnedCount {
+    type Input = u32;
+    type Output = u32;
+    type Error = TestError;
+    type State = (std::thread::ThreadId, usize);
+
+    fn init(&self) -> std::result::Result<Self::State, Self::Error> {
+        Ok((std::thread::current().id(), 0))
+    }
+
+    fn process(
+        &self,
+        state: &mut Self::State,
+        input: Self::Input,
+        ctx: &mut NodeContext<Self::Output, Self::Error>,
+    ) -> std::result::Result<(), Self::Error> {
+        assert_eq!(state.0, std::thread::current().id(), "a state is made on the thread that uses it");
+        self.0.process(&mut state.1, input, ctx)
+    }
+}
+
 fn fast_scale_policy() -> NodeScalePolicy {
     NodeScalePolicy {
         initial_threads: 1,
@@ -214,7 +240,7 @@ fn state_returning_final_node_join_returns_worker_states() {
     }
     piper.shutdown();
     for _ in 0..10 {
-        piper.receiver().recv_timeout(Duration::from_secs(1)).unwrap();
+        piper.receiver().recv_timeout(Duration::from_secs(20)).unwrap();
     }
 
     let states = piper.join().unwrap();
@@ -241,7 +267,7 @@ fn state_returning_mergeable_final_node_join_merged_returns_one_state() {
     }
     piper.shutdown();
     for _ in 0..12 {
-        piper.receiver().recv_timeout(Duration::from_secs(1)).unwrap();
+        piper.receiver().recv_timeout(Duration::from_secs(20)).unwrap();
     }
 
     assert_eq!(piper.join_merged().unwrap(), 12);
@@ -249,29 +275,42 @@ fn state_returning_mergeable_final_node_join_merged_returns_one_state() {
 
 #[test]
 fn merge_scale_down_preserves_state_and_runs_on_target_worker() {
+    // Whose state it is goes with the count: a merge while the pipeline runs
+    // has to be done by the worker that keeps the result, since that worker
+    // may be using it.
+    type Owned = (std::thread::ThreadId, usize);
     let processed = Arc::new(AtomicUsize::new(0));
     let merges = Arc::new(AtomicUsize::new(0));
     let merges_for_closure = Arc::clone(&merges);
+    let elsewhere = Arc::new(AtomicUsize::new(0));
+    let elsewhere_for_closure = Arc::clone(&elsewhere);
+    let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopping_for_closure = Arc::clone(&stopping);
     let mut builder = PipelineGraphBuilder::<u32, TestError>::new();
     let input = builder.input();
     let output = builder.add_node(
         input,
         node_with_state_merge(
             "count",
-            SlowCountingFinal {
+            OwnedCount(SlowCountingFinal {
                 processed: Arc::clone(&processed),
-            },
-            move |target: &mut usize, source: usize| {
-                merges_for_closure.fetch_add(1, Ordering::Relaxed);
-                *target += source;
+            }),
+            move |target: &mut Owned, source: Owned| {
+                if !stopping_for_closure.load(Ordering::Acquire) {
+                    if target.0 != std::thread::current().id() {
+                        elsewhere_for_closure.fetch_add(1, Ordering::Relaxed);
+                    }
+                    merges_for_closure.fetch_add(1, Ordering::Relaxed);
+                }
+                target.1 += source.1;
                 Ok(())
             },
         )
         .with_scale_policy(fast_scale_policy()),
     );
-    let piper = piper::PiperWithState::<u32, u32, usize, TestError, true>::start(
+    let piper = piper::PiperWithState::<u32, u32, Owned, TestError, true>::start(
         config(),
-        builder.finish_with_merged_state::<u32, usize>(output),
+        builder.finish_with_merged_state::<u32, Owned>(output),
     )
     .unwrap();
     let receiver = piper.receiver();
@@ -279,7 +318,7 @@ fn merge_scale_down_preserves_state_and_runs_on_target_worker() {
     let received_for_thread = Arc::clone(&received);
     let drainer = std::thread::spawn(move || {
         while received_for_thread.load(Ordering::Relaxed) < 160 {
-            if receiver.recv_timeout(Duration::from_secs(1)).is_ok() {
+            if receiver.recv_timeout(Duration::from_secs(20)).is_ok() {
                 received_for_thread.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -289,7 +328,7 @@ fn merge_scale_down_preserves_state_and_runs_on_target_worker() {
         piper.sender().send(value).unwrap();
     }
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(20);
     let mut saw_scale_up = false;
     while Instant::now() < deadline {
         let active = piper.get_telemetry().nodes[0].active_threads;
@@ -301,7 +340,7 @@ fn merge_scale_down_preserves_state_and_runs_on_target_worker() {
     }
     assert!(saw_scale_up, "node did not scale up before workload completed");
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline && merges.load(Ordering::Relaxed) == 0 {
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -310,9 +349,12 @@ fn merge_scale_down_preserves_state_and_runs_on_target_worker() {
         "node did not perform a merge-down"
     );
 
+    assert_eq!(elsewhere.load(Ordering::Relaxed), 0, "merged by another thread than the target's");
+
+    stopping.store(true, Ordering::Release);
     piper.shutdown();
     drainer.join().unwrap();
-    assert_eq!(piper.join_merged().unwrap(), 160);
+    assert_eq!(piper.join_merged().unwrap().1, 160);
     assert_eq!(processed.load(Ordering::Relaxed), 160);
 }
 
@@ -334,7 +376,7 @@ fn associated_type_stages_stream_outputs_and_default_cleanup_is_optional() {
 
     let mut outputs = Vec::new();
     for _ in 0..3 {
-        outputs.push(receiver.recv_timeout(Duration::from_secs(1)).unwrap());
+        outputs.push(receiver.recv_timeout(Duration::from_secs(20)).unwrap());
     }
 
     piper.join().unwrap();
@@ -350,7 +392,6 @@ fn get_telemetry_reports_operational_state() {
     let output = builder.add_node(left, anchor(node("right", Pass)).max_threads(1));
     let piper = Piper::<u32, u32, TestError>::start(config(), builder.finish(output)).unwrap();
 
-    std::thread::sleep(Duration::from_millis(20));
     let telemetry = piper.get_telemetry();
 
     assert_eq!(telemetry.links.len(), 3);
@@ -395,7 +436,6 @@ fn fixed_anchor_does_not_reserve_parked_worker() {
     )
     .unwrap();
 
-    std::thread::sleep(Duration::from_millis(20));
     let telemetry = piper.get_telemetry();
 
     assert_eq!(telemetry.nodes.len(), 1);
@@ -495,7 +535,7 @@ fn fork_join_graph_work_shares_and_merges_outputs() {
     for _ in 0..100 {
         piper
             .receiver()
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(20))
             .unwrap();
     }
 
@@ -539,7 +579,7 @@ fn external_node_bridges_user_loop_into_managed_node() {
     assert_eq!(
         piper
             .receiver()
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(20))
             .unwrap(),
         42
     );
@@ -590,7 +630,7 @@ fn external_node_acquires_reusable_output_buffer() {
     piper.sender().send(1).unwrap();
     let first = piper
         .receiver()
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(20))
         .unwrap();
     assert_eq!(&*first, &[1]);
     drop(first);
@@ -598,7 +638,7 @@ fn external_node_acquires_reusable_output_buffer() {
     piper.sender().send(2).unwrap();
     let second = piper
         .receiver()
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(20))
         .unwrap();
     assert_eq!(&*second, &[2]);
     drop(second);
@@ -692,11 +732,20 @@ fn external_node_telemetry_uses_link_rates() {
     let external = piper.take_external_node(external_token);
 
     piper.sender().send(7).unwrap();
-    let value = external.recv_timeout(Duration::from_secs(1)).unwrap();
+    let value = external.recv_timeout(Duration::from_secs(20)).unwrap();
     external.send(value + 1).unwrap();
-    std::thread::sleep(Duration::from_millis(20));
 
-    let telemetry = piper.get_telemetry();
+    let rates = |telemetry: &piper::PiperSnapshot| {
+        let stage = telemetry.node("external").unwrap();
+        (stage.external_input_rate, stage.external_output_rate)
+    };
+    let mut telemetry = piper.get_telemetry();
+    let since = Instant::now();
+    while rates(&telemetry).0 <= 0.0 || rates(&telemetry).1 <= 0.0 {
+        assert!(since.elapsed() < Duration::from_secs(20), "rates {:?}", rates(&telemetry));
+        std::thread::sleep(Duration::from_millis(1));
+        telemetry = piper.get_telemetry();
+    }
     let external_stage = telemetry
         .nodes
         .iter()
@@ -713,7 +762,7 @@ fn external_node_telemetry_uses_link_rates() {
     assert_eq!(
         piper
             .receiver()
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(20))
             .unwrap(),
         8
     );
@@ -789,7 +838,7 @@ fn telemetry_log_writes_manifest_header_and_samples() {
     assert_eq!(
         piper
             .receiver()
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(20))
             .unwrap(),
         1
     );
@@ -866,7 +915,7 @@ fn telemetry_log_manifest_classifies_fork_and_join_links() {
     assert_eq!(
         piper
             .receiver()
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(20))
             .unwrap(),
         1
     );
@@ -993,7 +1042,7 @@ fn weighted_branch_routes_each_input_exactly_once() {
     for _ in 0..100 {
         piper
             .receiver()
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(20))
             .unwrap();
     }
 
@@ -1007,47 +1056,49 @@ fn weighted_branch_routes_each_input_exactly_once() {
 
 #[test]
 fn weighted_branch_routes_more_to_faster_downstream_after_backlog() {
-    let left = Arc::new(AtomicUsize::new(0));
-    let right = Arc::new(AtomicUsize::new(0));
-    let piper = Piper::<u32, u32, TestError>::start(
-        PiperConfig {
-            sample_interval: Duration::from_millis(2),
-            ..config()
-        },
-        weighted_branch_graph(
-            Arc::clone(&left),
-            Arc::clone(&right),
-            node(
-                "slow",
-                SlowCount {
-                    count: Arc::clone(&left),
-                },
+    support::load_sensitive("the faster side gets more", || {
+        let left = Arc::new(AtomicUsize::new(0));
+        let right = Arc::new(AtomicUsize::new(0));
+        let piper = Piper::<u32, u32, TestError>::start(
+            PiperConfig {
+                sample_interval: Duration::from_millis(2),
+                ..config()
+            },
+            weighted_branch_graph(
+                Arc::clone(&left),
+                Arc::clone(&right),
+                node(
+                    "slow",
+                    SlowCount {
+                        count: Arc::clone(&left),
+                    },
+                ),
+                node(
+                    "fast",
+                    CountPass {
+                        count: Arc::clone(&right),
+                    },
+                ),
             ),
-            node(
-                "fast",
-                CountPass {
-                    count: Arc::clone(&right),
-                },
-            ),
-        ),
-    )
-    .unwrap();
+        )
+        .unwrap();
 
-    for value in 0..400 {
-        piper.sender().send(value).unwrap();
-        if value % 4 == 3 {
-            std::thread::sleep(Duration::from_millis(2));
+        for value in 0..400 {
+            piper.sender().send(value).unwrap();
+            if value % 4 == 3 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
         }
-    }
-    std::thread::sleep(Duration::from_secs(2));
-    piper.shutdown();
-    piper.join().unwrap();
+        piper.shutdown();
+        piper.join().unwrap();
 
-    let left_count = left.load(Ordering::Relaxed);
-    let right_count = right.load(Ordering::Relaxed);
-    assert_eq!(left_count + right_count, 400);
-    assert!(right_count > left_count);
-    assert!(right_count > left_count + left_count / 4);
+        let left_count = left.load(Ordering::Relaxed);
+        let right_count = right.load(Ordering::Relaxed);
+        assert_eq!(left_count + right_count, 400);
+        support::expect(right_count > left_count + left_count / 4, || {
+            format!("{left_count} to the slow side, {right_count} to the fast one")
+        })
+    });
 }
 
 #[test]
@@ -1075,7 +1126,6 @@ fn weighted_branch_snapshot_reports_output_links() {
     )
     .unwrap();
 
-    std::thread::sleep(Duration::from_millis(20));
     let telemetry = piper.get_telemetry();
     let branch = telemetry
         .nodes
@@ -1248,12 +1298,12 @@ mod feeder_tests {
         let external = piper.take_external_node(external_token);
 
         piper.sender().send(3).unwrap();
-        let value = external.recv_timeout(Duration::from_secs(1)).unwrap();
+        let value = external.recv_timeout(Duration::from_secs(20)).unwrap();
         external.send(value + 1).unwrap();
         assert_eq!(
             piper
                 .receiver()
-                .recv_timeout(Duration::from_secs(1))
+                .recv_timeout(Duration::from_secs(20))
                 .unwrap(),
             4
         );
@@ -1283,7 +1333,7 @@ mod feeder_tests {
 
         let worker = std::thread::spawn(move || {
             loop {
-                match external_a.recv_timeout(Duration::from_secs(1)) {
+                match external_a.recv_timeout(Duration::from_secs(20)) {
                     Ok(value) => {
                         external_a.send(value + 100).unwrap();
                     }
@@ -1295,7 +1345,7 @@ mod feeder_tests {
         });
 
         loop {
-            match external_b.recv_timeout(Duration::from_secs(1)) {
+            match external_b.recv_timeout(Duration::from_secs(20)) {
                 Ok(value) => {
                     external_b.send(value + 100).unwrap();
                 }
@@ -1309,7 +1359,7 @@ mod feeder_tests {
         let mut outputs = Vec::new();
         let receiver = piper.receiver();
         while outputs.len() < ITEMS as usize {
-            outputs.push(receiver.recv_timeout(Duration::from_secs(1)).unwrap());
+            outputs.push(receiver.recv_timeout(Duration::from_secs(20)).unwrap());
         }
         outputs.sort_unstable();
         let expected: Vec<u32> = (0..ITEMS).map(|value| value + 100).collect();
@@ -1340,12 +1390,12 @@ mod feeder_tests {
         let external = piper.take_external_node(external_token);
 
         piper.sender().send(5).unwrap();
-        let value = external.recv_timeout(Duration::from_secs(1)).unwrap();
+        let value = external.recv_timeout(Duration::from_secs(20)).unwrap();
         external.send(value).unwrap();
         assert_eq!(
             piper
                 .receiver()
-                .recv_timeout(Duration::from_secs(1))
+                .recv_timeout(Duration::from_secs(20))
                 .expect("pipeline output"),
             5
         );
@@ -1439,7 +1489,6 @@ fn scalable_non_anchor_node_is_not_marked_anchor() {
         one_stage_graph(node("pass", Pass).scalable_threads(2, 4)),
     )
     .unwrap();
-    std::thread::sleep(Duration::from_millis(20));
     let telemetry = piper.get_telemetry();
     assert!(!telemetry.nodes[0].is_anchor);
     assert_eq!(
@@ -1457,7 +1506,6 @@ fn max_threads_without_anchor_does_not_create_anchor() {
         one_stage_graph(node("pass", Pass).max_threads(2)),
     )
     .unwrap();
-    std::thread::sleep(Duration::from_millis(20));
     let telemetry = piper.get_telemetry();
     assert!(!telemetry.nodes[0].is_anchor);
     assert_eq!(telemetry.anchors.len(), 0);
@@ -1472,7 +1520,6 @@ fn anchor_without_explicit_policy_gets_default_scalable() {
         one_stage_graph(anchor(node("pass", Pass))),
     )
     .unwrap();
-    std::thread::sleep(Duration::from_millis(20));
     let telemetry = piper.get_telemetry();
     assert!(telemetry.nodes[0].is_anchor);
     assert_eq!(
@@ -1502,7 +1549,7 @@ fn telemetry_v2_manifest_uses_nodes_and_node_columns() {
     )
     .unwrap();
     piper.sender().send(1).unwrap();
-    let _ = piper.receiver().recv_timeout(Duration::from_secs(1)).unwrap();
+    let _ = piper.receiver().recv_timeout(Duration::from_secs(20)).unwrap();
     piper.shutdown();
     piper.join().unwrap();
 

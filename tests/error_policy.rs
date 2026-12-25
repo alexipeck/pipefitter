@@ -143,7 +143,9 @@ fn unread_reports_are_counted_not_queued() {
     for x in 1..=3_000u64 {
         sender.send(x).unwrap();
     }
+    let since = std::time::Instant::now();
     while piper.error_counts()[0].skipped < 3_000 {
+        assert!(since.elapsed() < Duration::from_secs(30), "{:?}", piper.error_counts());
         std::thread::sleep(Duration::from_millis(5));
     }
     let count = piper.error_counts().remove(0);

@@ -129,14 +129,30 @@ fn a_following_budget_shrinks_and_grows_with_available_memory() {
 #[test]
 fn a_following_budget_counts_its_own_charges_back_in() {
     let Some(_) = available_memory_bytes() else { return };
+    let _alone = support::alone();
     let budget = Budget::new("own", 0);
     budget.follow_available_memory(0.5, 0, u64::MAX, Duration::from_millis(20));
     assert!(wait_for("a first capacity", Duration::from_secs(2), || budget.capacity() > 0));
-    let charge = budget.charge(64 * MIB).unwrap();
-    std::thread::sleep(Duration::from_millis(100));
-    // Capacity covers what is charged plus half of what is free.
-    assert!(budget.capacity() >= 64 * MIB);
+    let before = budget.capacity();
+    // A quarter of what is available, reserved and not allocated: what is
+    // available stays as it is. Counted back in, half of the charge comes on
+    // top of the capacity; not counted, nothing does.
+    let taken = before / 2;
+    let charge = budget.charge(taken).unwrap();
+    assert!(
+        wait_for("the charge to be counted back in", Duration::from_secs(5), || budget.capacity() >= before + taken / 4),
+        "capacity {} MiB with {} MiB charged, {} MiB before",
+        budget.capacity() / MIB,
+        taken / MIB,
+        before / MIB
+    );
     drop(charge);
+    assert!(
+        wait_for("the capacity to come down again", Duration::from_secs(5), || budget.capacity() < before + taken / 4),
+        "capacity stayed at {} MiB, {} MiB before",
+        budget.capacity() / MIB,
+        before / MIB
+    );
 }
 
 #[test]
@@ -145,6 +161,11 @@ fn ceiling_and_floor_bound_a_following_budget() {
     let budget = Budget::new("bounded", 0);
     budget.follow_available_memory(1.0, 10 * MIB, 20 * MIB, Duration::from_millis(10));
     assert!(wait_for("the ceiling", Duration::from_secs(2), || budget.capacity() == 20 * MIB));
+
+    // A share so small that it is under the floor on any machine.
+    let budget = Budget::new("floored", 0);
+    budget.follow_available_memory(1e-9, 10 * MIB, 20 * MIB, Duration::from_millis(10));
+    assert!(wait_for("the floor", Duration::from_secs(2), || budget.capacity() == 10 * MIB));
 }
 
 /// Memory a budget holds and has really allocated must not make it grow:

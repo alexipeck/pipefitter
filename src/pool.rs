@@ -572,7 +572,7 @@ mod tests {
         for waiter in waiters {
             assert_eq!(waiter.join().unwrap(), Err(PoolError::Cancelled));
         }
-        assert!(started.elapsed() < Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

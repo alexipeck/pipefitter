@@ -237,10 +237,10 @@ fn data_in_flight_is_dropped_when_the_pipeline_stops() {
         }
         if abort {
             piper.abort();
-            let _ = piper.join();
+            piper.join().unwrap();
         } else {
             piper.shutdown();
-            let _ = piper.join();
+            piper.join().unwrap();
         }
         drop(sender);
         let held: Vec<usize> = steps.iter().map(Arc::strong_count).collect();
