@@ -3,7 +3,7 @@ use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 use syn::{
     Expr, Ident, Result, Token, Type, Visibility, braced,
-    parse_macro_input,
+    parenthesized, parse_macro_input,
 };
 
 // ---------------------------------------------------------------------------
@@ -14,6 +14,22 @@ struct DescribeStage {
     name: Ident,
     input: Type,
     output: Type,
+}
+
+/// What the `describe!` of the main crate hands over: its own path in
+/// parentheses, as `$crate`, then what the user wrote. The path is what makes
+/// the macro work where the dependency has another name.
+struct Described {
+    krate: syn::Path,
+    input: DescribeInput,
+}
+
+impl Parse for Described {
+    fn parse(input: ParseStream<'_>) -> Result<Self> {
+        let krate;
+        parenthesized!(krate in input);
+        Ok(Described { krate: krate.parse()?, input: input.parse()? })
+    }
 }
 
 struct DescribeInput {
@@ -173,11 +189,12 @@ impl Parse for DescribeInput {
     }
 }
 
-/// Declares a pipeline as a chain of named stages with their types, and what
-/// is wanted from running it. See `piper::describe!` for the full
-/// documentation.
+/// The part of `describe!` that writes the code. The macro to use, with its
+/// documentation, is the one of the main crate.
+#[doc(hidden)]
 #[proc_macro]
 pub fn describe(input: TokenStream) -> TokenStream {
+    let Described { krate, input } = parse_macro_input!(input as Described);
     let DescribeInput {
         attrs,
         vis,
@@ -189,7 +206,7 @@ pub fn describe(input: TokenStream) -> TokenStream {
         profile,
         batching,
         backlog_limit,
-    } = parse_macro_input!(input as DescribeInput);
+    } = input;
 
     let error = error.unwrap_or_else(|| syn::parse_quote!(::std::string::String));
     let pipeline_input = stages[0].input.clone();
@@ -216,7 +233,7 @@ pub fn describe(input: TokenStream) -> TokenStream {
     let bounds = stages.iter().zip(&params).map(|(stage, param)| {
         let (input, output) = (&stage.input, &stage.output);
         quote! {
-            #param: ::piper::IntoNodeSpec<#error, Input = #input, Output = #output>
+            #param: #krate::IntoNodeSpec<#error, Input = #input, Output = #output>
         }
     });
     let bounds: Vec<_> = bounds.collect();
@@ -227,14 +244,14 @@ pub fn describe(input: TokenStream) -> TokenStream {
     let params_with_defaults = stages.iter().zip(&params).map(|(stage, param)| {
         let (input, output) = (&stage.input, &stage.output);
         quote! {
-            #param = ::piper::NodeSpec<#input, #output, #error>
+            #param = #krate::NodeSpec<#input, #output, #error>
         }
     });
     let add_stages = stages.iter().map(|stage| {
         let field = &stage.name;
         let text = field.to_string();
         quote! {
-            .stage(::piper::IntoNodeSpec::into_node_spec(self.#field).named(#text))
+            .stage(#krate::IntoNodeSpec::into_node_spec(self.#field).named(#text))
         }
     });
     // Each stage must take what the stage before it gives. Written so that a
@@ -281,9 +298,9 @@ pub fn describe(input: TokenStream) -> TokenStream {
             /// for already set. Use it to set what is only known at run time
             /// (`in_flight`, `profile`, `batching`, `backlog_limit`, `config`, budgets through
             /// `builder`).
-            pub fn describe(self) -> ::piper::Description<#pipeline_input, #pipeline_output, #error> {
+            pub fn describe(self) -> #krate::Description<#pipeline_input, #pipeline_output, #error> {
                 #(#link_checks)*
-                ::piper::describe::<#pipeline_input, #error>()
+                #krate::describe::<#pipeline_input, #error>()
                     #(#add_stages)*
                     #ordered
                     #in_flight
@@ -296,11 +313,11 @@ pub fn describe(input: TokenStream) -> TokenStream {
             #[allow(clippy::type_complexity)]
             pub fn start(
                 self,
-            ) -> ::piper::Result<
+            ) -> #krate::Result<
                 (
-                    ::piper::Feed<#pipeline_input>,
-                    ::piper::Outputs<#pipeline_output>,
-                    ::piper::Run<#pipeline_input, #pipeline_output, #error>,
+                    #krate::Feed<#pipeline_input>,
+                    #krate::Outputs<#pipeline_output>,
+                    #krate::Run<#pipeline_input, #pipeline_output, #error>,
                 ),
                 #error,
             > {
@@ -312,7 +329,7 @@ pub fn describe(input: TokenStream) -> TokenStream {
             pub fn run<__PiperInputs>(
                 self,
                 inputs: __PiperInputs,
-            ) -> ::piper::Result<::std::vec::Vec<#pipeline_output>, #error>
+            ) -> #krate::Result<::std::vec::Vec<#pipeline_output>, #error>
             where
                 __PiperInputs: ::std::iter::IntoIterator<Item = #pipeline_input>,
             {
@@ -324,7 +341,7 @@ pub fn describe(input: TokenStream) -> TokenStream {
             pub fn train<__PiperInputs>(
                 self,
                 sample: __PiperInputs,
-            ) -> ::piper::Result<::piper::Profile, #error>
+            ) -> #krate::Result<#krate::Profile, #error>
             where
                 __PiperInputs: ::std::iter::IntoIterator<Item = #pipeline_input>,
             {
@@ -345,4 +362,60 @@ fn type_text(ty: &Type) -> String {
         .replace("< ", "<")
         .replace(" ,", ",")
         .replace("& ", "&")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the macro says to `text`, or the names of its stages.
+    fn parse(text: &str) -> std::result::Result<Vec<String>, String> {
+        syn::parse_str::<DescribeInput>(text)
+            .map(|input| input.stages.iter().map(|stage| stage.name.to_string()).collect())
+            .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn a_full_declaration_is_read() {
+        let stages = parse(
+            "pub struct Work {
+                first: Vec<u8> => (u32, String),
+                second: (u32, String) => u64,
+                ordered;
+                in_flight = 4 * 8;
+                profile = path();
+                batching = Batching::Off;
+                backlog_limit = BacklogLimit::Inputs(10);
+                type Error = MyError;
+            }",
+        );
+        assert_eq!(stages.unwrap(), ["first", "second"]);
+        // The last comma may be left out.
+        assert_eq!(parse("struct Work { only: u8 => u8 }").unwrap(), ["only"]);
+    }
+
+    #[test]
+    fn what_is_wrong_is_said() {
+        for (text, says) in [
+            ("struct Work { }", "at least one stage"),
+            ("struct Work { ordered; }", "at least one stage"),
+            ("struct Work { a: u8 => u8, a: u8 => u8 }", "two stages are named `a`"),
+            ("struct Work { a: u8 => u8, ordered; b: u8 => u8 }", "stages come before"),
+            ("struct Work { a: u8 => u8, in_flight = 1; b: u8 => u8 }", "stages come before"),
+            ("struct Work { a: u8 => u8, ordered; ordered; }", "`ordered` is given twice"),
+            ("struct Work { a: u8 => u8, in_flight = 1; in_flight = 2; }", "`in_flight` is given twice"),
+            ("struct Work { a: u8 => u8, profile = 1; profile = 2; }", "`profile` is given twice"),
+            ("struct Work { a: u8 => u8, batching = 1; batching = 2; }", "`batching` is given twice"),
+            ("struct Work { a: u8 => u8, backlog_limit = 1; backlog_limit = 2; }", "`backlog_limit` is given twice"),
+            ("struct Work { a: u8 => u8, type Error = A; type Error = B; }", "`Error` is given twice"),
+            ("struct Work { a: u8 => u8, type Input = A; }", "expected `type Error = ..;`"),
+            ("struct Work { a: u8 => u8, orderly; }", "expected a stage"),
+            ("struct Work { a: u8 }", "expected `=>`"),
+            ("struct Work { a: u8 => u8 } struct More { }", "takes one `struct Name"),
+            ("enum Work { a: u8 => u8 }", "expected `struct`"),
+        ] {
+            let said = parse(text).expect_err(text);
+            assert!(said.contains(says), "{text}: {said}");
+        }
+    }
 }

@@ -51,6 +51,9 @@ Fixed, device nodes (feature `device`):
 - A larger size at which submissions no longer kept the device full was dropped as unmeasured even when it was faster, and was tried again and again. It is now judged by its throughput, and a probe that could not be measured is followed by a longer pause.
 - `TuneConfig` values that switched the tuner off without a word are raised to the least that works: a `dwell` below 3, and a `dead_band` that is negative or not a number.
 
+Fixed, `describe!`:
+- It did not compile where the dependency has another name than `piper` (`package = ..` in `Cargo.toml`, or a re-export by another crate). It now finds the crate by itself.
+
 Changed (breaking):
 - `PiperControl::set_worker_limits` on an external node or a weighted branch returns the new `ControlError::NotScaled`. It used to return `Ok` and do nothing.
 - `Piper::start` returns `PiperError::InvalidGraph` for a scaling policy with a figure that cannot work (not a number, negative, a ratio outside its range). It used to run with it.

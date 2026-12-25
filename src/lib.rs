@@ -278,7 +278,15 @@ pub use parking_lot;
 /// Chains only. A graph that forks or joins, or has an external or device
 /// node, is built with [`PipelineGraphBuilder`], where
 /// profiles work too ([`PipelineGraphBuilder::seed_profile`]).
-pub use piper_macros::describe;
+#[macro_export]
+macro_rules! describe {
+    ($($declaration:tt)*) => {
+        $crate::__describe! { ($crate) $($declaration)* }
+    };
+}
+
+#[doc(hidden)]
+pub use piper_macros::describe as __describe;
 
 /// Counts the items waiting in a pipeline's links at the moment it is
 /// called: those sent into a link and not yet taken from it, the output link
