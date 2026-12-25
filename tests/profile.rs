@@ -256,7 +256,7 @@ impl Gate {
     }
 }
 
-fn start_gated(seed: Option<&Profile>, sticky: bool) -> Piper<u64, u64, String> {
+fn start_gated(seed: Option<&Profile>, sticky: bool, cap: usize) -> Piper<u64, u64, String> {
     let gate = std::sync::Arc::new(Gate {
         sticky,
         free: std::sync::Mutex::new(vec![None; 8]),
@@ -280,29 +280,79 @@ fn start_gated(seed: Option<&Profile>, sticky: bool) -> Piper<u64, u64, String> 
         )
         .into_node_spec(),
     );
-    Piper::start(PiperConfig::default(), builder.finish(call)).unwrap()
+    Piper::start(PiperConfig::default().global_worker_cap(cap), builder.finish(call)).unwrap()
 }
+
+/// Worker caps the seeded runs are tried with: what machines of 10 and of 32
+/// cores have by default. The more there are, the fewer of them finish an
+/// item in a sample.
+const CAPS: [usize; 2] = [160, 512];
 
 /// Feeds the gated chain flat out for `for_millis` and returns its profile
 /// and the workers the gated node held at the end.
-fn gated_workers(seed: Option<&Profile>, sticky: bool, for_millis: u64) -> (Profile, usize) {
-    let piper = start_gated(seed, sticky);
+fn gated_workers(cap: usize, for_millis: u64) -> (Profile, usize) {
+    with_gated(None, false, cap, |_| std::thread::sleep(Duration::from_millis(for_millis)))
+}
+
+/// Starts the gated chain from `seed` and waits until its gated node, having
+/// had more than `most` workers, is down to that many. They leave as they
+/// come to the end of an item, so how long it takes depends on how many calls
+/// the machine makes: a second and a half from 512 workers on a quiet one.
+fn shrinks_to(seed: &Profile, sticky: bool, cap: usize, most: usize) -> Result<(), String> {
+    const LIMIT: Duration = Duration::from_secs(20);
+    let mut peak = 0;
+    let mut now = 0;
+    with_gated(Some(seed), sticky, cap, |piper| {
+        let since = Instant::now();
+        while since.elapsed() < LIMIT && (peak <= most || now > most) {
+            std::thread::sleep(Duration::from_millis(10));
+            now = piper.get_telemetry().node("call").unwrap().active_threads;
+            peak = peak.max(now);
+        }
+    });
+    support::expect(peak > most && now <= most, || {
+        format!("cap {cap}, eight calls at once: from {peak} workers to {now} in {LIMIT:?}, not to {most}")
+    })
+}
+
+/// Keeps the gated chain's queue full while `body` runs: far more than the
+/// gate lets through, but not without end, or the queue is gigabytes after
+/// some seconds.
+fn with_gated(
+    seed: Option<&Profile>,
+    sticky: bool,
+    cap: usize,
+    body: impl FnOnce(&Piper<u64, u64, String>),
+) -> (Profile, usize) {
+    let piper = start_gated(seed, sticky, cap);
     assert_eq!(piper.seeded(), seed.is_some());
     let (sender, receiver) = (piper.sender(), piper.receiver());
+    // The items that came out; `u64::MAX` once the run is over.
+    let done = Arc::new(AtomicU64::new(0));
+    let came_out = done.clone();
     let feeder = std::thread::spawn(move || {
         for x in 0u64.. {
+            while x > came_out.load(Ordering::Relaxed).saturating_add(200_000) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             if sender.send(x).is_err() {
                 break;
             }
         }
     });
-    let drain = std::thread::spawn(move || while receiver.recv().is_ok() {});
-    std::thread::sleep(Duration::from_millis(for_millis));
+    let count = done.clone();
+    let drain = std::thread::spawn(move || {
+        while receiver.recv().is_ok() {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    body(&piper);
     let workers = piper.get_telemetry().node("call").unwrap().active_threads;
     let profile = piper.profile();
     piper.abort();
-    feeder.join().unwrap();
     drain.join().unwrap();
+    done.store(u64::MAX, Ordering::Relaxed);
+    feeder.join().unwrap();
     piper.join().unwrap();
     (profile, workers)
 }
@@ -325,16 +375,14 @@ fn a_seeded_node_gives_back_workers_that_bring_nothing() {
     // every thread there is. The step is judged afterwards against the
     // profile's own time per item, and the workers that only queue for the
     // gate are given back, as they are in a run with no profile.
-    let (profile, _) = gated_workers(None, false, 1_200);
-    assert!(profile.is_measured());
-    support::load_sensitive("a seeded node is judged after its step", || {
-        let (_, cold) = gated_workers(None, false, 1_500);
-        let (_, seeded) = gated_workers(Some(&profile), false, 1_500);
-        let most = gated_most(&profile).max(2 * cold.max(16));
-        support::expect(seeded <= most, || {
-            format!("eight calls at once: seeded holds {seeded} workers after 1.5 s, cold {cold}, at most {most} expected")
-        })
-    });
+    for cap in CAPS {
+        let (profile, _) = gated_workers(cap, 1_200);
+        assert!(profile.is_measured());
+        support::load_sensitive("a seeded node is judged after its step", || {
+            let (_, cold) = gated_workers(cap, 1_500);
+            shrinks_to(&profile, false, cap, gated_most(&profile).max(2 * cold.max(16)))
+        });
+    }
 }
 
 #[test]
@@ -343,14 +391,12 @@ fn workers_held_up_in_an_item_do_not_keep_a_node_from_shrinking() {
     // As above, with the workers that are asked to leave stuck behind the
     // ones that are not. The request has to go to a worker that gets to the
     // end of an item.
-    let (profile, _) = gated_workers(None, false, 1_200);
-    support::load_sensitive("a node shrinks past workers that are held up", || {
-        let (_, seeded) = gated_workers(Some(&profile), true, 1_500);
-        let most = gated_most(&profile).max(32);
-        support::expect(seeded <= most, || {
-            format!("{seeded} workers after 1.5 s for eight calls at once, at most {most} expected")
-        })
-    });
+    for cap in CAPS {
+        let (profile, _) = gated_workers(cap, 1_200);
+        support::load_sensitive("a node shrinks past workers that are held up", || {
+            shrinks_to(&profile, true, cap, gated_most(&profile).max(32))
+        });
+    }
 }
 
 #[test]

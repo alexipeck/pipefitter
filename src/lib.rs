@@ -11856,7 +11856,7 @@ fn update_flow_targets(
                 items: control.last_sample_processed,
                 cpu_nanos: control.last_sample_cpu_nanos,
                 cpu_items: control.last_sample_cpu_items,
-                service_secs: occupied_service_secs(control),
+                busy_secs: control.last_sample_occupied_nanos / 1e9,
                 settling: control.settling,
             },
             now,

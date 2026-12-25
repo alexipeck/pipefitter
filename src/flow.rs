@@ -315,8 +315,14 @@ const CPU_ALPHA: f64 = 0.30;
 /// Items a profile's processor time per item counts as when a seeded node's
 /// own first samples are averaged in.
 const SEED_CPU_ITEMS: f64 = 16.0;
-/// Samples of steady work before an added worker's effect is judged.
+/// Samples of steady work before an added worker's effect is judged: samples
+/// in which an item was finished. They also have to hold a round, one item
+/// for each worker of the node: where most of many workers queue for a lock
+/// or are in the middle of a long item, a few samples say little.
 const PROBE_SAMPLES: u32 = 5;
+/// Share of the sums behind [`Steady::service_secs`] kept over a round, or
+/// over a sample if that holds more than one.
+const STEADY_KEEP: f64 = 0.7;
 /// A node counts as waiting when its workers are off the processors for more
 /// than this share of an item's time. Below it the time off a processor is
 /// put down to the machine being busy and the node is planned from its
@@ -346,7 +352,7 @@ const CEILING_MAX_HOLD: Duration = Duration::from_secs(60);
 /// away again and seeing whether the node gets slower.
 const CHECK_STEP: f64 = 0.5;
 /// Samples of steady work at the lower count before the comparison; more
-/// than for a probe, because the measured time per item trails a change.
+/// than for a probe, because workers are taken away on the strength of it.
 const CHECK_SAMPLES: u32 = 8;
 const CHECK_MAX_AGE: Duration = Duration::from_secs(3);
 
@@ -557,6 +563,57 @@ struct Check {
     started: Instant,
 }
 
+/// What a node has done since its worker count last changed. Steps are judged
+/// on this alone. The time per item the node is planned from is smoothed
+/// across such changes, and after a large step it tells of the node before
+/// the step for as long as its workers take to finish a few items each: a
+/// step judged by it can pass although it brought nothing, and the next one
+/// is then larger.
+#[derive(Clone, Copy, Debug, Default)]
+struct Steady {
+    workers: usize,
+    /// Samples in which an item was finished.
+    samples: u32,
+    /// Items finished per worker, a sample counting for one at most.
+    rounds: f64,
+    /// Seconds the workers were taken up and the items they finished, faded
+    /// by [`STEADY_KEEP`].
+    busy_secs: f64,
+    items: f64,
+    /// Seconds taken up since the last sample that finished an item.
+    pending_secs: f64,
+}
+
+impl Steady {
+    fn new(workers: usize) -> Self {
+        Self { workers, ..Self::default() }
+    }
+
+    fn observe(&mut self, busy_secs: f64, items: u64) {
+        self.pending_secs += busy_secs;
+        if items == 0 {
+            return;
+        }
+        let round = (items as f64 / self.workers.max(1) as f64).min(1.0);
+        let keep = STEADY_KEEP.powf(round);
+        self.samples = self.samples.saturating_add(1);
+        self.rounds += round;
+        self.busy_secs = self.busy_secs * keep + std::mem::take(&mut self.pending_secs);
+        self.items = self.items * keep + items as f64;
+    }
+
+    /// Whether there is enough to judge a step by. Less than a round by a
+    /// hair is one: the shares of a round add up to a little under it.
+    fn is_enough(&self, samples: u32) -> bool {
+        self.samples >= samples && self.rounds >= 0.999 && self.service_secs() > 0.0
+    }
+
+    /// Seconds a worker is taken up per item, zero while unknown.
+    fn service_secs(&self) -> f64 {
+        if self.items > 0.0 { (self.busy_secs / self.items).max(0.0) } else { 0.0 }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct NodeState {
     cpu_secs: f64,
@@ -567,8 +624,7 @@ struct NodeState {
     /// The last per-run measurements behind `off_cpu_secs`, in seconds.
     off_cpu_window: std::collections::VecDeque<f64>,
     probe: Option<Probe>,
-    steady_workers: usize,
-    steady_samples: u32,
+    steady: Steady,
     ceiling: Option<Ceiling>,
     ceiling_hold: Duration,
     over_target_since: Option<Instant>,
@@ -612,9 +668,10 @@ pub(crate) struct NodeSampleInput {
     /// of the same stretches.
     pub(crate) cpu_nanos: u64,
     pub(crate) cpu_items: u64,
-    /// Smoothed seconds a worker is taken up per item (wall clock, without
-    /// waiting for input or for room in the output), zero while unknown.
-    pub(crate) service_secs: f64,
+    /// Seconds the node's workers were taken up this tick, added up (wall
+    /// clock, without waiting for input or for room in the output). Not
+    /// counted while `settling`.
+    pub(crate) busy_secs: f64,
     pub(crate) settling: bool,
 }
 
@@ -634,8 +691,7 @@ impl State {
                     off_cpu_secs: None,
                     off_cpu_window: std::collections::VecDeque::new(),
                     probe: None,
-                    steady_workers: 0,
-                    steady_samples: 0,
+                    steady: Steady::default(),
                     ceiling: None,
                     ceiling_hold: CEILING_FIRST_HOLD,
                     over_target_since: None,
@@ -764,7 +820,7 @@ impl State {
         if state.ceiling.is_some_and(|ceiling| ceiling.check.is_some()) {
             state.ceiling = None;
         }
-        state.steady_samples = 0;
+        state.steady = Steady::new(state.steady.workers);
     }
 
     /// Whether the node still runs on a profile's figures: it has not yet
@@ -781,7 +837,7 @@ impl State {
     /// stages before it are still starting) does not end it.
     pub(crate) fn at_target(&mut self, node: usize) {
         let state = &mut self.nodes[node];
-        if state.trusted && state.steady_samples >= PROBE_SAMPLES {
+        if state.trusted && state.steady.is_enough(PROBE_SAMPLES) {
             state.trusted = false;
         }
     }
@@ -849,13 +905,13 @@ impl State {
             state.ceiling = None;
         }
 
-        if sample.workers != state.steady_workers || sample.settling {
-            state.steady_workers = sample.workers;
-            state.steady_samples = 0;
-        } else if sample.items > 0 {
-            state.steady_samples = state.steady_samples.saturating_add(1);
+        if sample.workers != state.steady.workers || sample.settling {
+            state.steady = Steady::new(sample.workers);
+        } else {
+            state.steady.observe(sample.busy_secs, sample.items);
         }
-        let steady = state.steady_samples >= PROBE_SAMPLES && sample.service_secs > 0.0;
+        let steady = state.steady.is_enough(PROBE_SAMPLES);
+        let service_secs = state.steady.service_secs();
 
         // Check a suspected ceiling once the node has stepped down.
         if let Some(Ceiling {
@@ -863,8 +919,8 @@ impl State {
         }) = state.ceiling
         {
             let stepped_down = sample.workers <= check.step_to && sample.workers > 0;
-            if stepped_down && steady && state.steady_samples >= CHECK_SAMPLES {
-                let capacity = sample.workers as f64 / sample.service_secs;
+            if stepped_down && state.steady.is_enough(CHECK_SAMPLES) {
+                let capacity = sample.workers as f64 / service_secs;
                 let removed =
                     (check.from_workers - sample.workers) as f64 / check.from_workers as f64;
                 // Halfway between "no slower" and "slower in proportion".
@@ -891,11 +947,11 @@ impl State {
                 // The profile took this for a node that computes: it says
                 // nothing about how the node's waiting scales.
                 state.trusted = false;
-            } else if sample.service_secs > promised * TRUST_MAX_SLOWDOWN {
+            } else if service_secs > promised * TRUST_MAX_SLOWDOWN {
                 state.trusted = false;
-                let capacity = sample.workers as f64 / sample.service_secs;
+                let capacity = sample.workers as f64 / service_secs;
                 // The workers that would do the same at the profile's pace.
-                let worth = sample.workers as f64 * promised / sample.service_secs;
+                let worth = sample.workers as f64 * promised / service_secs;
                 let workers = (worth.round() as usize).clamp(1, sample.workers - 1);
                 let step = ((sample.workers as f64 * CHECK_STEP).ceil() as usize).max(1);
                 state.ceiling = Some(Ceiling {
@@ -933,7 +989,7 @@ impl State {
         if !Self::waiting(state) {
             return;
         }
-        let capacity = sample.workers as f64 / sample.service_secs;
+        let capacity = sample.workers as f64 / service_secs;
         let gain = capacity / (probe.base_workers as f64 / probe.base_service);
         let added = (sample.workers - probe.base_workers) as f64;
         let needed = 1.0 + PROBE_MIN_GAIN * added / probe.base_workers as f64;
@@ -1269,7 +1325,7 @@ mod tests {
             // 10 µs of processor time per item: the node mostly waits.
             cpu_nanos: 1_000_000,
             cpu_items: 100,
-            service_secs: service_micros / 1e6,
+            busy_secs: 100.0 * service_micros / 1e6,
             settling: false,
         }
     }
@@ -1282,7 +1338,7 @@ mod tests {
             items,
             cpu_nanos: items * micros_each * 1_000,
             cpu_items: items,
-            service_secs: 1e-3,
+            busy_secs: items as f64 * 1e-3,
             settling: false,
         };
         // A new node's first item carries its thread's start: a millisecond.
@@ -1368,6 +1424,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_step_is_judged_when_the_workers_have_been_round() {
+        // 512 workers behind something that lets 40 items a sample through.
+        // Those that wait are taken up all the time: 128 ms per item.
+        let (mut state, mut at) = seeded_waiting();
+        let mut feed = |state: &mut State, samples: usize| {
+            for _ in 0..samples {
+                at += Duration::from_millis(10);
+                state.observe_off_cpu(0, &[990_000]);
+                let sample = NodeSampleInput { items: 40, busy_secs: 5.12, ..steady(512, 0.0) };
+                state.observe_node(0, sample, at);
+                state.at_target(0);
+            }
+        };
+        // The first sample at a new count only marks the change.
+        feed(&mut state, 1 + 12);
+        assert!(state.trusted(0), "480 items are less than one each");
+        feed(&mut state, 1);
+        assert!(!state.trusted(0));
+        assert_eq!(state.ceiling(0), Some(256));
+    }
+
+    #[test]
+    fn a_step_is_not_judged_by_the_time_before_it() {
+        // One worker, 1 ms an item for a while. Then 40 of them, who bring
+        // nothing: an item takes 40 ms.
+        let mut state = State::new(1, 2);
+        let mut at = Instant::now();
+        run_steady(&mut state, &mut at, 1, 1_000.0, 100);
+        state.workers_added(0, 1, 1e-3, at);
+        run_steady(&mut state, &mut at, 40, 40_000.0, PROBE_SAMPLES + 1);
+        assert!(state.ceiling(0).is_some());
+    }
+
     /// A node seeded as waiting at 1 ms per item (a message of 16 inputs at
     /// 62.5 µs each, say) that has taken 40 workers in one step.
     fn seeded_waiting() -> (State, Instant) {
@@ -1408,7 +1498,10 @@ mod tests {
         // does not do what its profile saw.
         run_steady(&mut state, &mut at, 40, 8_000.0, PROBE_SAMPLES + 1);
         assert!(!state.trusted(0));
-        assert_eq!(state.ceiling(0), Some(20));
+        // Judged as soon as the average is past the limit, before all of it
+        // is from the slower items: between 20 workers and 40 / 1.5.
+        let ceiling = state.ceiling(0).unwrap();
+        assert!((20..=27).contains(&ceiling), "{ceiling}");
     }
 
     #[test]
@@ -1546,7 +1639,7 @@ mod tests {
             at += Duration::from_millis(10);
             state.observe_node(0, sample, at);
             // Nearly all of an item's time is spent off the processors.
-            state.observe_off_cpu(0, &[(sample.service_secs * 0.9e9) as u64]);
+            state.observe_off_cpu(0, &[(sample.busy_secs / sample.items as f64 * 0.9e9) as u64]);
         };
         let mut state = State::new(1, 2);
         for _ in 0..10 {
@@ -1617,7 +1710,7 @@ mod tests {
             items: 100,
             cpu_nanos: (cpu_micros * 100_000.0) as u64,
             cpu_items: 100,
-            service_secs: service_micros / 1e6,
+            busy_secs: 100.0 * service_micros / 1e6,
             settling: false,
         }
     }

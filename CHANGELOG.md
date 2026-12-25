@@ -31,6 +31,7 @@ Fixed, crashes:
 Fixed, scaling:
 - Behind a bounded, byte-bounded or feeder link, anchor scaling saw no demand and left the node at its starting workers. In `examples/scaler_bench.rs` with bounded links, a load that moves between stages took 1.2 s where it took 2.3 to 4.0 s.
 - Items that take longer than a sample were measured short, so flow scaling added workers late or took them away with work still queued. Waits for input and for room in the output no longer count as time per item.
+- Flow scaling judged a step up by a time per item that still held samples from before it. With many workers and few items finished in a sample (most of them queueing for a lock), a step that brought nothing could pass, and the node grew to the worker cap and stayed there. A step is now judged on what was measured since it.
 - `set_worker_limits` could not raise an anchor above the maximum in its graph, and a `fixed_threads` node did not get its workers back after a cap or limit was lifted.
 - A device node waited on its oldest slot while others stood finished. It now refills those (feature `device`).
 
